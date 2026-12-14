@@ -139,9 +139,7 @@ export default function StatusNotice({ editor }: { editor: BillEditor }) {
             onClose={() => setMarking(false)}
             onMark={() => editor.recheck(true)}
             supplier={editor.supplierName(bill.supplier_list_id)}
-            refNumber={bill.ref_number}
-            total={bill.total_cents}
-            credit={bill.doc_type === "credit"}
+            bill={bill}
           />
         </div>
       );

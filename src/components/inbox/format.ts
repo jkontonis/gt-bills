@@ -2,7 +2,7 @@
  * Small wording helpers for the inbox. Everything here gives the same answer on the server and in the browser (no
  * locale-dependent text), so a list drawn on the server matches the one the browser draws over it.
  */
-import { reckonCheckNote } from "@/lib/bills/inReckon";
+import { needsAdmin, reckonCheckNote } from "@/lib/bills/inReckon";
 import { formatAuDate, melbourneToday } from "@/lib/dates";
 import { formatMoney } from "@/lib/money";
 import { BILL_STATUS } from "@/lib/status";
@@ -61,6 +61,27 @@ export function formatDay(iso: string | null | undefined): string {
 /** "1 bill", "3 bills". */
 export function count(n: number, one: string, many: string = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * The note above the bills that are with Reckon (Sending and problems). Usually there is nothing to do: the app keeps
+ * asking Reckon. But a bill Reckon keeps refusing to look up waits until an admin settles it, and the note says so
+ * rather than "nothing you need to do".
+ */
+export function withReckonNote(bills: ReadonlyArray<Pick<BillListItem, "status" | "post_error">>): { text: string; adminNeeded: number } {
+  const unconfirmed = bills.filter((b) => b.status === "post_unknown");
+  const adminNeeded = unconfirmed.filter(needsAdmin).length;
+  if (adminNeeded > 0) {
+    const one = adminNeeded === 1;
+    return {
+      adminNeeded,
+      text: `The app is checking with Reckon and will not send anything twice. This page updates by itself, but ${one ? "1 bill needs" : `${adminNeeded} bills need`} an admin: Reckon keeps answering with an error when asked about ${one ? "it" : "them"}, so the app cannot settle ${one ? "it" : "them"} by itself. An admin should open ${one ? "it" : "each one"} and use Mark as not sent.`,
+    };
+  }
+  return {
+    adminNeeded,
+    text: `The app is checking with Reckon and will not send anything twice. This page updates by itself; there is nothing you need to do.${unconfirmed.length > 0 ? " If a bill has been Checking with Reckon for a while, Check with Reckon again asks straight away." : ""}`,
+  };
 }
 
 /** Where a bill is opened to be checked or fixed. */

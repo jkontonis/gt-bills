@@ -12,7 +12,7 @@ import { api, apiErrorMessage } from "@/lib/api/client";
 import type { RecheckBody, RecheckResponse } from "@/lib/api/types";
 import { afterRecheck } from "@/lib/status";
 import BillsTable from "./BillsTable";
-import { billHref, count, supplierLabel } from "./format";
+import { billHref, count, supplierLabel, withReckonNote } from "./format";
 import { ReckonNotReady, useReckonReadiness } from "./ReckonReadiness";
 import SendConfirm from "./SendConfirm";
 import { useSendJob } from "./sendStore";
@@ -28,7 +28,9 @@ import type { InboxBill } from "./tabs";
  * - Sending: nothing to press. The header's watcher keeps asking Reckon and refreshes the page when it settles.
  * - Checking with Reckon: the watcher keeps asking as well, and "Check with Reckon again" asks straight away (the same
  *   POST /api/bills/[id]/recheck the bill's own page uses, in the same words). It only ever looks in Reckon; it never
- *   sends. "Mark as not sent" is on the bill's own page only, because it needs a careful look at the bill first.
+ *   sends. "Mark as not sent" is on the bill's own page only, because it needs a careful look at the bill first. When
+ *   a listed bill is one Reckon keeps refusing to look up, the note above says an admin is needed (withReckonNote),
+ *   not that there is nothing to do.
  */
 export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
   const [confirming, setConfirming] = useState<InboxBill[] | null>(null);
@@ -40,7 +42,8 @@ export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
   const sending = job?.state === "sending";
   const failed = bills.filter((b) => b.status === "post_failed");
   const inFlight = bills.length - failed.length;
-  const unconfirmed = bills.filter((b) => b.status === "post_unknown").length;
+  // usually nothing to do; but a bill Reckon keeps refusing to look up waits for an admin, and the note says so
+  const withReckon = withReckonNote(bills);
   const { readiness, recheck, rechecking } = useReckonReadiness(failed.length > 0, job ? `${job.seq}:${job.state}` : "");
   const blocked = readiness.phase === "blocked";
   const cannotSend = sending || blocked || readiness.phase === "checking";
@@ -71,9 +74,8 @@ export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
   return (
     <div className="space-y-3">
       {inFlight > 0 && (
-        <Banner kind="info" title={`${count(inFlight, "bill")} ${inFlight === 1 ? "is" : "are"} with Reckon now`}>
-          The app is checking with Reckon and will not send anything twice. This page updates by itself; there is nothing you need to do.
-          {unconfirmed > 0 && " If a bill has been Checking with Reckon for a while, Check with Reckon again asks straight away."}
+        <Banner kind={withReckon.adminNeeded > 0 ? "warn" : "info"} title={`${count(inFlight, "bill")} ${inFlight === 1 ? "is" : "are"} with Reckon now`}>
+          {withReckon.text}
           {asking && <span className="block mt-1" aria-live="polite">Asking Reckon now. This can take a few minutes.</span>}
         </Banner>
       )}
