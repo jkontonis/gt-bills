@@ -100,14 +100,52 @@ function readHeader(inv: ExtractedInvoice): Header {
     if (lineSum < 0) lineSign = -1;
   }
 
-  // When exactly one of the three is missing it follows from the other two. A negative answer would be nonsense, so it stays missing.
-  const missing = [subtotal, gst, total].filter((v) => v === null).length;
-  if (missing === 1) {
-    if (total === null) total = subtotal! + gst!;
-    else if (gst === null) gst = total - subtotal! >= 0 ? total - subtotal! : null;
-    else if (subtotal === null) subtotal = total - gst >= 0 ? total - gst : null;
-  }
+  // The three figures are the document's own and nothing else. A GST the document does not print is never taken to be
+  // the total less the subtotal: that difference is as often freight, a levy or a deposit, and a GST made up from it
+  // would be claimed from the tax office on the strength of nothing. It stays missing, and the reviewer is asked. A
+  // missing subtotal stays missing too (nothing is built from it).
+  // One figure is worked out, because no bill can be built without it: a total the reader did not find, as the
+  // subtotal plus the GST. It is never passed off as read: validation marks it (total_not_read) and the reviewer has
+  // to confirm it against the document before the bill can go.
+  if (total === null && subtotal !== null && gst !== null) total = subtotal + gst;
   return { docType: isCredit ? "credit" : "bill", subtotal, gst, total, lineSign };
+}
+
+/** The figures the reader found on a document, in cents, as amounts (a credit's minus signs taken off). Null: not found. */
+export interface FiguresRead {
+  subtotalCents: Cents | null;
+  gstCents: Cents | null;
+  totalCents: Cents | null;
+  /** The amount still to pay, which the reader gives only when the document prints one that is not the total. */
+  amountDueCents: Cents | null;
+  /** True when at least one line has a GST amount other than zero printed against it. */
+  gstOnLines: boolean;
+}
+
+/**
+ * What the stored reading itself says the document shows: its three totals, its amount due and whether any line has
+ * GST printed against it. Nothing here is worked out. Null when there is no reading to ask (a bill entered by hand).
+ *
+ * Validation holds a bill's figures against this, so that a figure the reader never found (worked out here, typed in
+ * by a person, or stored by an earlier version of the app) is never taken for one read from the document.
+ */
+export function figuresRead(inv: unknown): FiguresRead | null {
+  if (!inv || typeof inv !== "object" || Array.isArray(inv)) return null;
+  const reading = inv as ExtractedInvoice;
+  const amount = (v: unknown): Cents | null => {
+    const cents = readCents(v);
+    return cents === null ? null : Math.abs(cents);
+  };
+  return {
+    subtotalCents: amount(reading.subtotal_ex_gst),
+    gstCents: amount(reading.gst_total),
+    totalCents: amount(reading.total_inc_gst),
+    amountDueCents: amount(reading.amount_due),
+    gstOnLines: readableLines(reading).some((l) => {
+      const gst = readCents(l.gst_amount);
+      return gst !== null && gst !== 0;
+    }),
+  };
 }
 
 function readableLines(inv: ExtractedInvoice): ExtractedLine[] {
