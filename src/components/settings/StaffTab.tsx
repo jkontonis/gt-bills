@@ -2,47 +2,49 @@
 
 import { useId, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Save, Trash2, UserPlus } from "lucide-react";
+import { AlertTriangle, KeyRound, Save, Trash2, UserPlus } from "lucide-react";
 import { useStaff } from "@/components/shell/StaffProvider";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import Spinner from "@/components/ui/Spinner";
 import { useToast } from "@/components/ui/Toast";
-import { supabaseBrowser } from "@/lib/supabase/client";
-import type { Staff } from "@/lib/types";
+import { api, apiErrorMessage } from "@/lib/api/client";
+import {
+  STAFF_EMAIL,
+  signInAction,
+  signInLabel,
+  tidyStaffEmail as tidyEmail,
+  tidyStaffName as tidyName,
+  type AddStaffBody,
+  type SaveStaffBody,
+  type StaffChangeResult,
+  type StaffList,
+  type StaffMember,
+  type StaffRemoveResult,
+  type StaffRole as Role,
+} from "@/lib/staff/types";
 
-type Role = Staff["role"];
-type Draft = Partial<Pick<Staff, "full_name" | "email" | "role" | "active">>;
-
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const tidyName = (s: string) => s.replace(/\s+/g, " ").trim();
-const tidyEmail = (s: string) => s.trim().toLowerCase();
-
-/** The database's own wording is for developers; these are the cases staff can do something about. */
-function friendly(message: string | null | undefined, doing: "add" | "save" | "remove"): string {
-  const m = message ?? "";
-  if (/duplicate key|already exists|unique/i.test(m)) return "That email address is already on the list.";
-  if (/foreign key|violates/i.test(m) && doing === "remove") return "This person has handled bills, so they cannot be removed. Untick Active to stop them signing in.";
-  if (/row-level security|permission denied|not authori[sz]ed/i.test(m)) return "Only an admin can change the staff list.";
-  if (/failed to fetch|network|load failed/i.test(m)) return "Could not reach the server. Check the internet connection and try again.";
-  if (/jwt|token|session/i.test(m)) return "Your sign-in has run out. Sign in again, then try that once more.";
-  return doing === "add" ? "The person was not added. Try again." : doing === "remove" ? "The person was not removed. Try again." : "The change was not saved. Try again.";
-}
+type Draft = Partial<Pick<StaffMember, "full_name" | "email" | "role" | "active">>;
 
 /**
- * Settings, "Staff": the sign-in allow-list. Only people on it can sign in; admins also see Settings.
+ * Settings, "Staff": who can sign in. Only people on this list can sign in, with a code emailed to them (there are no
+ * passwords); admins also see Settings.
  *
- * Unlike everything else in the app, this list is written straight to the database from the browser
- * (supabaseBrowser()): the database lets admins, and only admins, add, change and remove staff rows.
+ * Every change goes through the server (/api/staff, lib/staff/service), which keeps each person's sign-in in step with
+ * their row: adding someone makes their sign-in, unticking Active blocks it, removing someone deletes it. The rules
+ * are the server's; this screen only explains them and keeps people from asking for what it would refuse.
  *
  * - Add a person: name, email, role. They can sign in straight away.
  * - Each row: change the name, the role, or untick Active to stop the person signing in (their name stays on the
  *   bills they handled). The email can be corrected until the person has signed in for the first time. Press the
  *   save button on the row.
+ * - "Set up sign-in" / "Fix sign-in" shows on a row whose sign-in does not match it (a row put in with SQL, or a change
+ *   whose sign-in step did not go through).
  * - An admin cannot take away their own admin role or switch themselves off, so there is always someone who can open
  *   Settings.
  * - A person who has never signed in can be removed (a mistyped address); anyone else is switched off instead.
  */
-export default function StaffTab({ rows }: { rows: Staff[] }) {
+export default function StaffTab({ list }: { list: StaffList }) {
+  const rows = list.members;
   const uid = useId();
   const me = useStaff();
   const router = useRouter();
@@ -50,7 +52,7 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
-  const [removing, setRemoving] = useState<Staff | null>(null);
+  const [removing, setRemoving] = useState<StaffMember | null>(null);
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -58,24 +60,19 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
   const [tried, setTried] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
 
-  /** Runs one write, says how it went, and refreshes the list. Only one write runs at a time. */
-  async function run(key: string, doing: "add" | "save" | "remove", okText: string, write: () => PromiseLike<{ error: { message: string } | null }>): Promise<boolean> {
+  /** Runs one change, says how it went, and refreshes the list. Only one change runs at a time. */
+  async function run(key: string, okText: string, call: () => Promise<{ warning: string | null }>): Promise<boolean> {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(key);
     try {
-      const { error } = await write();
-      if (error) {
-        console.error("[gt-bills] staff list:", error.message);
-        toast({ kind: "error", text: friendly(error.message, doing) });
-        return false;
-      }
-      toast({ kind: "ok", text: okText });
+      const { warning } = await call();
+      toast(warning ? { kind: "error", text: warning } : { kind: "ok", text: okText });
       router.refresh();
       return true;
     } catch (e) {
-      console.error("[gt-bills] staff list:", e);
-      toast({ kind: "error", text: friendly(e instanceof Error ? e.message : "", doing) });
+      toast({ kind: "error", text: apiErrorMessage(e) });
+      router.refresh();
       return false;
     } finally {
       busyRef.current = false;
@@ -88,7 +85,7 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
   const newEmail = tidyEmail(email);
   const nameProblem = !newName ? "Enter the person's name." : null;
   const emailProblem = !newEmail ? "Enter the person's email address."
-    : !EMAIL.test(newEmail) ? "That does not look like an email address."
+    : !STAFF_EMAIL.test(newEmail) ? "That does not look like an email address."
     : rows.some((r) => tidyEmail(r.email) === newEmail) ? "That email address is already on the list."
     : null;
 
@@ -96,8 +93,8 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
     e.preventDefault();
     setTried(true);
     if (nameProblem || emailProblem) return;
-    const ok = await run("add", "add", `${newName} was added. They can sign in now.`, () =>
-      supabaseBrowser().from("staff").insert({ email: newEmail, full_name: newName, role }),
+    const ok = await run("add", `${newName} was added. They can sign in now.`, () =>
+      api<StaffChangeResult>("/api/staff", { method: "POST", body: { email: newEmail, full_name: newName, role } satisfies AddStaffBody }),
     );
     if (ok) {
       setName("");
@@ -109,14 +106,14 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
   }
 
   // --- change a row -----------------------------------------------------------------------------------------------------
-  const shown = (s: Staff) => ({ ...s, ...(drafts[s.id] ?? {}) });
+  const shown = (s: StaffMember) => ({ ...s, ...(drafts[s.id] ?? {}) });
   const edit = (id: string, patch: Draft) => setDrafts((d) => ({ ...d, [id]: { ...(d[id] ?? {}), ...patch } }));
   const clear = (id: string) => setDrafts((d) => { const next = { ...d }; delete next[id]; return next; });
 
   /** The fields of a row that really differ from what is stored, ready to save; null when nothing does. */
-  function changes(s0: Staff): Draft | null {
+  function changes(s0: StaffMember): SaveStaffBody | null {
     const s = shown(s0);
-    const out: Draft = {};
+    const out: SaveStaffBody = {};
     if (tidyName(s.full_name) !== s0.full_name) out.full_name = tidyName(s.full_name);
     if (tidyEmail(s.email) !== s0.email) out.email = tidyEmail(s.email);
     if (s.role !== s0.role) out.role = s.role;
@@ -124,16 +121,16 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
     return Object.keys(out).length ? out : null;
   }
 
-  function rowProblem(s0: Staff): string | null {
+  function rowProblem(s0: StaffMember): string | null {
     const s = shown(s0);
     if (!tidyName(s.full_name)) return "Enter a name.";
     const address = tidyEmail(s.email);
-    if (!EMAIL.test(address)) return "That does not look like an email address.";
+    if (!STAFF_EMAIL.test(address)) return "That does not look like an email address.";
     if (rows.some((r) => r.id !== s0.id && tidyEmail(r.email) === address)) return "Someone else on the list has that email address.";
     return null;
   }
 
-  async function saveRow(s0: Staff) {
+  async function saveRow(s0: StaffMember) {
     const patch = changes(s0);
     if (!patch || rowProblem(s0)) return;
     const s = shown(s0);
@@ -141,23 +138,40 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
       : patch.active === true ? `${tidyName(s.full_name)} can sign in again.`
       : patch.role ? `${tidyName(s.full_name)} is now ${patch.role === "admin" ? "an admin" : "staff"}.`
       : "Saved.";
-    const ok = await run(s0.id, "save", what, () => supabaseBrowser().from("staff").update(patch).eq("id", s0.id));
+    const ok = await run(s0.id, what, () => api<StaffChangeResult>(`/api/staff/${s0.id}`, { method: "PATCH", body: patch }));
     if (ok) clear(s0.id);
   }
 
-  async function remove(s0: Staff) {
-    const ok = await run(`remove-${s0.id}`, "remove", `${s0.full_name} was removed from the list.`, () => supabaseBrowser().from("staff").delete().eq("id", s0.id));
+  async function fixSignIn(s0: StaffMember) {
+    const what = s0.active ? `${s0.full_name} can sign in now.` : `${s0.full_name} can no longer sign in.`;
+    await run(`sign-in-${s0.id}`, what, () => api<StaffChangeResult>(`/api/staff/${s0.id}/sign-in`, { method: "POST" }));
+  }
+
+  async function remove(s0: StaffMember) {
+    const ok = await run(`remove-${s0.id}`, `${s0.full_name} was removed from the list.`, () =>
+      api<StaffRemoveResult>(`/api/staff/${s0.id}`, { method: "DELETE" }),
+    );
     if (ok) {
       clear(s0.id);
       setRemoving(null);
     }
   }
 
-  const sorted = [...rows].sort((a, b) => Number(b.active) - Number(a.active) || a.full_name.localeCompare(b.full_name, "en-AU", { sensitivity: "base" }));
   const working = busy !== null;
 
   return (
     <div className="space-y-3">
+      {list.sign_ups_open === true && (
+        <div className="card p-3 sm:p-4 flex gap-2.5 items-start" role="alert">
+          <AlertTriangle size={18} className="text-warn shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-sm">
+            <strong>Supabase still lets anyone make a sign-in for themselves.</strong> In the Supabase dashboard, open
+            Authentication, then Sign In / Providers, and switch off &ldquo;Allow new users to sign up&rdquo;. People on this list
+            keep signing in as before.
+          </p>
+        </div>
+      )}
+
       <form className="card p-3 sm:p-4" onSubmit={(e) => void add(e)} noValidate aria-labelledby={`${uid}-add-title`}>
         <h2 id={`${uid}-add-title`} className="font-semibold text-sm mb-2.5">Add a person</h2>
         <div className="flex flex-wrap items-start gap-x-2 gap-y-3">
@@ -189,9 +203,10 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
       </form>
 
       <p className="text-xs text-muted max-w-4xl">
-        Only people on this list can sign in. Admins can also open Settings: connect Reckon, change how bills are sent and manage this list.
+        Only people on this list can sign in. They sign in with a code emailed to them: there are no passwords. Admins can also open Settings: connect Reckon, change how bills are sent and manage this list.
         Change a name or role, or untick Active to stop someone signing in, then press the save button on that row. Their name stays on the bills they handled.
         An email address can be corrected until the person has signed in for the first time.
+        {!list.sign_ins_checked && " The sign-in service could not be checked just now, so who has signed in is not shown. Refresh the page in a minute."}
       </p>
 
       <div className="card overflow-auto">
@@ -208,13 +223,15 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
             </tr>
           </thead>
           <tbody>
-            {sorted.map((s0) => {
+            {rows.map((s0) => {
               const s = shown(s0);
               const mine = s0.id === me.id;
-              const linked = !!s0.user_id;
+              // not known (the sign-in service did not answer) counts as signed in: the server would refuse anyway
+              const signedIn = s0.signed_in !== false;
               const dirty = changes(s0) !== null;
               const trouble = dirty ? rowProblem(s0) : null;
               const saving = busy === s0.id;
+              const action = signInAction(s0);
               return (
                 <tr key={s0.id} className={s0.active ? "" : "opacity-70"}>
                   <td className="min-w-[11rem]">
@@ -222,7 +239,7 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
                     {mine && <div className="text-xs text-muted mt-1">This is you</div>}
                   </td>
                   <td className="min-w-[14rem]">
-                    {linked
+                    {signedIn
                       ? <span className="text-ink-2 break-all" title="The address cannot be changed once the person has signed in. Add them again under the new address and untick Active here.">{s0.email}</span>
                       : <input className="field field-sm" type="email" inputMode="email" value={s.email} onChange={(e) => edit(s0.id, { email: e.target.value })} disabled={working} autoCapitalize="off" spellCheck={false} aria-label={`Email address of ${s0.full_name}`} />}
                     {trouble && <div className="text-xs text-danger mt-1" role="alert">{trouble}</div>}
@@ -240,7 +257,16 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
                       <option value="admin">Admin</option>
                     </select>
                   </td>
-                  <td className="text-sm text-muted whitespace-nowrap">{linked ? "Yes" : "Not yet"}</td>
+                  <td className="text-sm text-muted whitespace-nowrap">
+                    <span className={s0.sign_in === "not_set_up" || s0.sign_in === "out_of_step" ? "text-warn" : undefined}>{signInLabel(s0)}</span>
+                    {action && (
+                      <div className="mt-1">
+                        <button type="button" className="btn btn-sm" disabled={working} onClick={() => void fixSignIn(s0)} aria-busy={busy === `sign-in-${s0.id}` || undefined} aria-label={`${action} for ${s0.full_name}`}>
+                          {busy === `sign-in-${s0.id}` ? <Spinner size={14} /> : <KeyRound size={14} aria-hidden="true" />} {action}
+                        </button>
+                      </div>
+                    )}
+                  </td>
                   <td>
                     <input
                       type="checkbox"
@@ -259,9 +285,9 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost text-muted hover:text-danger"
-                        disabled={linked || mine || working}
+                        disabled={signedIn || mine || working}
                         onClick={() => setRemoving(s0)}
-                        title={mine ? "You cannot remove yourself" : linked ? "Has signed in: untick Active instead" : "Remove from the list"}
+                        title={mine ? "You cannot remove yourself" : signedIn ? "Has signed in: untick Active instead" : "Remove from the list"}
                         aria-label={`Remove ${s0.full_name} from the list`}
                       >
                         <Trash2 size={14} aria-hidden="true" />
@@ -271,7 +297,7 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
                 </tr>
               );
             })}
-            {sorted.length === 0 && (
+            {rows.length === 0 && (
               <tr><td colSpan={6} className="text-center text-muted py-6">Nobody is on the list yet.</td></tr>
             )}
           </tbody>
@@ -283,7 +309,7 @@ export default function StaffTab({ rows }: { rows: Staff[] }) {
         onClose={() => setRemoving(null)}
         onConfirm={async () => { if (removing) await remove(removing); }}
         title={removing ? `Remove ${removing.full_name}?` : "Remove this person?"}
-        body={removing ? `${removing.email} comes off the list and will not be able to sign in. They can be added again later.` : undefined}
+        body={removing ? `${removing.email} comes off the list and their sign-in is deleted, so they cannot sign in. They can be added again later.` : undefined}
         confirmLabel="Remove"
         danger
       />

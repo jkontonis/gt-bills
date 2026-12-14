@@ -5,8 +5,11 @@ import SettingsScreen from "@/components/settings/SettingsScreen";
 import { settingsTab } from "@/components/settings/tabs";
 import { connectNoticeText } from "@/app/api/reckon/connectNotices";
 import { serverRepo } from "@/lib/repo";
-import { currentStaff, supabaseServer } from "@/lib/supabase/server";
-import type { AppSettings, Staff } from "@/lib/types";
+import { listStaff } from "@/lib/staff/service";
+import { supabaseStaffDeps } from "@/lib/staff/supabase";
+import type { StaffList } from "@/lib/staff/types";
+import { currentStaff } from "@/lib/supabase/server";
+import type { AppSettings } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Settings" };
@@ -23,7 +26,8 @@ const first = (v: Param) => (Array.isArray(v) ? v[0] : v);
  * fetches what the open tab needs and hands it to SettingsScreen (components/settings):
  *
  *   Bills   the app settings, read fresh (the copy every screen shares was loaded when the page frame was)
- *   Staff   the sign-in list, read as the signed-in admin (the database shows it to staff and lets admins change it)
+ *   Staff   the staff list with each person's sign-in (lib/staff/service: read with the secret key, which only the
+ *           server holds, because who has signed in is known only to Supabase Auth's admin side)
  *
  * The Reckon connection and Reckon log tabs fetch their own data from /api/reckon/status and /api/reckon/log.
  */
@@ -39,14 +43,11 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
   const tab = settingsTab(first(sp.tab));
 
   let settings: AppSettings | null = null;
-  let people: Staff[] | null = null;
+  let people: StaffList | null = null;
   if (tab === "bills") {
     settings = await serverRepo().getSettings();
   } else if (tab === "staff") {
-    const supabase = await supabaseServer();
-    const { data, error } = await supabase.from("staff").select("*").order("full_name");
-    if (error) throw new Error(`The staff list could not be read: ${error.message}`);
-    people = (data as Staff[] | null) ?? [];
+    people = await listStaff(supabaseStaffDeps());
   }
 
   const failed = first(sp.reckon_error);

@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Tabs from "@/components/ui/Tabs";
-import type { AppSettings, Staff } from "@/lib/types";
+import type { StaffList } from "@/lib/staff/types";
+import type { AppSettings } from "@/lib/types";
 import BillSettingsTab from "./BillSettingsTab";
 import ReckonConnectionTab, { type ConnectResult } from "./ReckonConnectionTab";
 import ReckonLogTab from "./ReckonLogTab";
@@ -15,8 +16,8 @@ export interface SettingsScreenProps {
   tab: SettingsTabId;
   /** The app settings, read fresh by the page. Only sent for the Bills tab. */
   settings: AppSettings | null;
-  /** The sign-in list. Only sent for the Staff tab. */
-  staff: Staff[] | null;
+  /** The staff list with each person's sign-in. Only sent for the Staff tab. */
+  staff: StaffList | null;
   /** What Reckon's sign-in page sent the admin back with (?reckon=connected or ?reckon_error=...), if anything. */
   connectResult: ConnectResult | null;
 }
@@ -56,7 +57,7 @@ export default function SettingsScreen({ tab, settings, staff, connectResult }: 
 
       {tab === "reckon" && <ReckonConnectionTab connectResult={shownResult} onDismissConnectResult={() => setShownResult(null)} />}
       {tab === "bills" && settings && <BillSettingsTab settings={settings} />}
-      {tab === "staff" && staff && <StaffTab rows={staff} />}
+      {tab === "staff" && staff && <StaffTab list={staff} />}
       {tab === "log" && <ReckonLogTab />}
     </div>
   );
