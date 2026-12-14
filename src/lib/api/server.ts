@@ -15,6 +15,7 @@
  */
 import { NextResponse } from "next/server";
 import { z, ZodError } from "zod";
+import { storableDeep } from "@/lib/outsideText";
 import type {
   ApiError,
   ApproveBody,
@@ -298,7 +299,8 @@ export async function readBody<T>(request: Request, schema: z.ZodType<T>, opts: 
     value = {};
   } else {
     try {
-      value = JSON.parse(text);
+      // text a browser sends is text from outside: what the database cannot hold is taken out here (see lib/outsideText)
+      value = storableDeep(JSON.parse(text));
     } catch {
       throw badRequest(COULD_NOT_ACCEPT);
     }

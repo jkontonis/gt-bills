@@ -204,6 +204,13 @@ function optIsoDate(v: unknown, name: string): string | null {
   return v as string;
 }
 
+/** A date that has to be given: yyyy-mm-dd and a day that exists. */
+export function checkedIsoDate(v: unknown, name: string): string {
+  const date = optIsoDate(v, name);
+  if (date === null) bad(`${name} must be a date written yyyy-mm-dd.`);
+  return date;
+}
+
 const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-](\d{2})(?::?\d{2})?)$/;
 /** Postgres takes a time zone offset of up to 15:59 either side of UTC (no clock on Earth is further out than 14:00). */
 const MAX_OFFSET_HOURS = 15;

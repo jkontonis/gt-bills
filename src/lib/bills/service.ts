@@ -20,10 +20,11 @@ import { isCents } from "@/lib/money";
 import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPatch } from "@/lib/repo";
 import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
 import { deriveLines } from "./derive";
+import { billsToCheckAgainst } from "./duplicates";
 import { aliasFromBill, rulesFromBill } from "./learn";
 import { duplicateInReckonIssue } from "./posting";
-import { matchSupplier } from "./supplierMatch";
-import { canApprove, validateBill } from "./validate";
+import { matchSupplier, ownBusinessFrom } from "./supplierMatch";
+import { canApprove, likelyDuplicates, validateBill } from "./validate";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Refusals
@@ -122,22 +123,24 @@ async function mustGetBill(ctx: Ctx, id: string): Promise<BillWithLines> {
 /** Runs every check on the bill as it is stored right now. Nothing is remembered between calls. */
 async function check(ctx: Ctx, bill: BillWithLines) {
   const { repo } = ctx;
-  const [refData, settings, supplierSettings, duplicates] = await Promise.all([
+  const [refData, settings, supplierSettings, others] = await Promise.all([
     repo.getRefData({ includeInactive: true }), // inactive entries included, so "inactive" can be told from "unknown"
     repo.getSettings(),
     bill.supplier_list_id ? repo.getSupplierSettings(bill.supplier_list_id) : Promise.resolve(null),
-    bill.supplier_list_id && bill.ref_number?.trim()
-      ? repo.findBillsBySupplierRef(bill.supplier_list_id, bill.ref_number, bill.id)
-      : Promise.resolve([] as Bill[]),
+    // the supplier's same-numbered and recent bills, so the same invoice under a reworked Ref No. is noticed too
+    billsToCheckAgainst(ctx, bill),
   ]);
   const issues = validateBill(bill, {
     refData,
     settings,
     supplierSettings,
-    duplicates,
+    duplicates: others,
     today: melbourneToday(ctx.now()),
-    businessName: ctx.env.BUSINESS_NAME?.trim() || undefined,
+    businessName: ownBusinessFrom(ctx.env).businessName ?? undefined,
   });
+  // What the screen lists as "other documents like this one" is exactly what the warning is about, no more.
+  const { exact, alike } = likelyDuplicates(bill, others);
+  const duplicates: Bill[] = [...exact, ...alike];
   // A bill held back because Reckon already has one with the same supplier and Ref No. carries one more warning.
   // Ticking it is what lets lib/bills/posting send the bill regardless (see duplicateInReckonIssue there).
   const heldBack = duplicateInReckonIssue(bill);
@@ -181,7 +184,7 @@ export async function getBillDetail(ctx: Ctx, store: DocStore, id: string): Prom
   let candidates: BillDetail["candidates"] = [];
   if (!bill.supplier_list_id) {
     const reading = readingOf(bill) ?? ({ supplier_name: bill.supplier_name_printed, supplier_abn: bill.supplier_abn_printed, supplier_list_id: null } as ExtractedInvoice);
-    const match = matchSupplier(reading, checked.refData.suppliers, await repo.listAliases());
+    const match = matchSupplier(reading, checked.refData.suppliers, await repo.listAliases(), ownBusinessFrom(ctx.env));
     candidates = match.candidates.map((c) => ({ list_id: c.listId, name: c.name, score: c.score }));
   }
 
@@ -403,8 +406,11 @@ export async function rederiveBill(ctx: Ctx, id: string, body: RederiveBody, sta
 const digits = (s: string | null | undefined) => (s ?? "").replace(/\D/g, "");
 const bsbWords = (d: string) => (d.length === 6 ? `${d.slice(0, 3)}-${d.slice(3)}` : d);
 
-/** The warnings of lib/bills/validate in a few words each, for the history line written when a bill is approved. */
-const WARNING_WORDS: Record<string, string> = {
+/**
+ * The warnings of lib/bills/validate in a few words each, for the history line written when a bill is approved.
+ * Every warning code has an entry (tests/service/issue-words.test.ts holds this table to the checks themselves).
+ */
+export const WARNING_WORDS: Record<string, string> = {
   duplicate_in_app: "possible duplicate",
   duplicate_in_reckon: "same Ref No. already in Reckon",
   bank_details_changed: "changed bank details",
@@ -414,6 +420,8 @@ const WARNING_WORDS: Record<string, string> = {
   invoice_date_future: "invoice date in the future",
   invoice_date_old: "old invoice date",
   totals_inconsistent: "totals that do not agree",
+  reading_lines_mismatch: "lines read from the document that do not add up to the total",
+  currency_unclear: "currency not clearly Australian dollars",
   gst_override_may_be_ignored: "GST rounding",
   line_zero_amount: "line of zero",
   low_confidence: "reader not confident",
@@ -433,7 +441,8 @@ async function learn(ctx: Ctx, bill: BillWithLines, bankChangeConfirmed: boolean
   if (!supplierListId) return;
   try {
     for (const rule of rulesFromBill(bill)) await repo.upsertLineRule(rule);
-    const alias = aliasFromBill(bill);
+    // (never the business's own name or ABN: remembering either would send the next misread document to this supplier)
+    const alias = aliasFromBill(bill, ownBusinessFrom(ctx.env));
     if (alias) await repo.upsertAlias(alias);
 
     const bsb = digits(bill.bank_bsb_printed);

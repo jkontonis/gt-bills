@@ -29,8 +29,12 @@ export function lineFieldId(key: string, part: LinePart): string {
   return `bill-line-${key}-${part}`;
 }
 
-/** Which box a check about one line is really about. Anything not listed lands on the line's description. */
-const LINE_PART_BY_CODE: Record<string, LinePart> = {
+/**
+ * Which box a check about one line is really about. Every check lib/bills/validate makes about a line is listed
+ * (tests/service/issue-words.test.ts holds this table to the checks themselves); a code this table has never heard
+ * of lands on the line's description.
+ */
+export const LINE_PART_BY_CODE: Record<string, LinePart> = {
   line_no_account: "coding",
   line_account_unknown: "coding",
   line_account_inactive: "coding",

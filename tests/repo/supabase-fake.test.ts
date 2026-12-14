@@ -377,6 +377,31 @@ describe("Supabase Repo: what is never sent", () => {
     ]);
   });
 
+  it("lists a supplier's recent bills without asking for the AI's reading, and asks nothing with no supplier", async () => {
+    const { client, requests } = fakeClient(() => ({ data: [billJson({ supplier_list_id: "S-1", invoice_date: "2026-12-01" })], count: 1 }));
+    const repo = createSupabaseRepo(client);
+    const found = await repo.listSupplierBillsSince("S-1", "2025-11-10", { excludeBillId: ID.toUpperCase(), limit: 50 });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: ID, extraction: null, total_cents: 11000 });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].table).toBe("bills");
+    const [columns] = step(requests[0], "select") as [string];
+    expect(columns.split(",")).not.toContain("extraction");
+    expect(columns.split(",")).toEqual(expect.arrayContaining(["id", "status", "supplier_list_id", "ref_number", "invoice_number", "invoice_date", "total_cents", "posted_at", "doc_type"]));
+    expect(columns).not.toContain("*");
+    expect(step(requests[0], "eq")).toEqual(["supplier_list_id", "S-1"]);
+    expect(requests[0].steps).toContainEqual(["neq", ["status", "discarded"]]);
+    expect(requests[0].steps).toContainEqual(["neq", ["id", ID.toUpperCase()]]);
+    expect(step(requests[0], "or")).toEqual(["invoice_date.gte.2025-11-10,invoice_date.is.null"]);
+    expect(step(requests[0], "range")).toEqual([0, 49]);
+
+    expect(await repo.listSupplierBillsSince("", "2025-11-10")).toEqual([]);
+    expect(await repo.listSupplierBillsSince("S\u0000", "2025-11-10")).toEqual([]);
+    expect(await repo.listSupplierBillsSince("S-1", "2025-11-10", { limit: 0 })).toEqual([]);
+    await expect(repo.listSupplierBillsSince("S-1", "10/11/2025")).rejects.toBeInstanceOf(RepoInputError);
+    expect(requests).toHaveLength(1); // none of those reached the database
+  });
+
   it("never sends the actor's name with an event: the database takes it from the staff list", async () => {
     const { client, requests } = fakeClient(() => ({}));
     const repo = createSupabaseRepo(client);

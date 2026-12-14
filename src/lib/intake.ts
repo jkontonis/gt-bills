@@ -17,9 +17,10 @@ import type { Ctx } from "@/lib/app/ctx";
 import type { ReadDocumentResponse, RegisterDocumentBody } from "@/lib/api/types";
 import { deriveBill } from "@/lib/bills/derive";
 import { Refusal } from "@/lib/bills/service";
-import { matchSupplier, type SupplierMatch } from "@/lib/bills/supplierMatch";
+import { matchSupplier, ownBusinessFrom, type SupplierMatch } from "@/lib/bills/supplierMatch";
 import { melbourneToday } from "@/lib/dates";
 import { readDocument } from "@/lib/extract";
+import { storableDeep, storableText } from "@/lib/outsideText";
 import { ReaderError, type ExtractedInvoice, type Extraction, type ReaderContext } from "@/lib/extract/types";
 import { RepoDatabaseError, type Repo } from "@/lib/repo";
 import { BUCKET, downloadDocument, sha256Hex, signedUrl } from "@/lib/storage";
@@ -95,7 +96,8 @@ export type RegisterOutcome =
 /** What the person called the file, on one line and without any folder in front of it. */
 function displayName(fileName: unknown, storagePath: string): string {
   const typed = typeof fileName === "string" ? fileName : "";
-  const lastPart = (typed.split(/[\\/]/).pop() ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  // (a control character becomes a space; half of a two-part character, which the database cannot hold, is dropped)
+  const lastPart = storableText((typed.split(/[\\/]/).pop() ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ")).replace(/\s+/g, " ").trim();
   // with no usable name, the stored one: everything after "yyyy/mm/<uuid>-"
   return (lastPart || storagePath.slice(storagePath.lastIndexOf("/") + 38) || "document").slice(0, 255);
 }
@@ -299,10 +301,11 @@ export async function readDocumentIntoBills(ctx: Ctx, store: DocStore, documentI
     ]);
     const settingsFor = new Map(supplierSettings.map((s) => [s.supplier_list_id, s]));
     const today = melbourneToday(ctx.now());
+    const own = ownBusinessFrom(ctx.env);
     const readerCtx: ReaderContext = {
       // left empty when it is not set: the reader refuses to guess who "we" are, and says so in words for staff
-      businessName: ctx.env.BUSINESS_NAME?.trim() ?? "",
-      businessAbn: ctx.env.BUSINESS_ABN?.trim() || null,
+      businessName: own.businessName ?? "",
+      businessAbn: own.businessAbn,
       suppliers: refData.suppliers
         .filter((s) => s.is_active)
         .map((s) => ({ list_id: s.list_id, name: s.name, abn: s.abn, notes: settingsFor.get(s.list_id)?.notes ?? null })),
@@ -311,10 +314,11 @@ export async function readDocumentIntoBills(ctx: Ctx, store: DocStore, documentI
 
     const reader = deps.read ? { read: deps.read, cancel: () => {} } : claudeReader();
     const budget = (deps.budgetMs ?? READ_BUDGET_MS) - (Date.now() - startedAt);
-    const extraction: Extraction = await withinBudget(
-      reader.read({ bytes, contentType: claimed.content_type, fileName: claimed.file_name }, readerCtx),
-      budget,
-      reader.cancel,
+    // What the reader hands back is text lifted from somebody else's document. A scan's text layer can hold a stray
+    // U+0000 or half of a two-part character, which the database refuses to store; they are taken out here, once,
+    // so that neither can be the reason a document cannot be read or its bill cannot be saved (see lib/outsideText).
+    const extraction: Extraction = storableDeep(
+      await withinBudget(reader.read({ bytes, contentType: claimed.content_type, fileName: claimed.file_name }, readerCtx), budget, reader.cancel),
     );
     const invoices = Array.isArray(extraction?.invoices) ? extraction.invoices : [];
 
@@ -323,7 +327,8 @@ export async function readDocumentIntoBills(ctx: Ctx, store: DocStore, documentI
     const drafts: Array<{ bill: NewBill; lines: NewBillLine[]; detail: string }> = [];
     for (const inv of invoices) {
       if (!inv || (inv.kind !== "invoice" && inv.kind !== "credit_note")) continue;
-      const match = matchSupplier(inv, refData.suppliers, aliases);
+      // (the business's own name and ABN go in, so that it is never picked as the supplier of its own bill)
+      const match = matchSupplier(inv, refData.suppliers, aliases, own);
       const supplierListId = match.listId;
       if (supplierListId && !rulesFor.has(supplierListId)) rulesFor.set(supplierListId, await repo.listLineRules(supplierListId));
       const draft = deriveBill(inv, {
@@ -369,7 +374,7 @@ export async function readDocumentIntoBills(ctx: Ctx, store: DocStore, documentI
     });
     return { document, bill_ids: createdBillIds };
   } catch (e) {
-    const message = e instanceof ReaderError ? e.userMessage : e instanceof ReadProblem ? e.message : GENERIC_FAILURE;
+    const message = storableText(e instanceof ReaderError ? e.userMessage : e instanceof ReadProblem ? e.message : GENERIC_FAILURE);
     if (!(e instanceof ReaderError) && !(e instanceof ReadProblem)) console.error("readDocumentIntoBills: the read failed", e);
 
     // Bills made before the failure are set aside, so reading the file again cannot double them up.

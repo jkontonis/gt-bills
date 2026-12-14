@@ -17,6 +17,7 @@
 import type { Ctx } from "@/lib/app/ctx";
 import type { ReckonStatusResponse, TestConnectionResponse } from "@/lib/api/types";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
+import { storableText, storableTextOrNull } from "@/lib/outsideText";
 import { listCompanyFiles, MAX_FILE_USERNAME_LENGTH, NOT_SENT, POLL_TIMEOUT_MS, pollRequest, ReckonApiError, submitQbxml, SUBMIT_TIMEOUT_MS } from "@/lib/reckon/client";
 import { reckonConfigFromEnv } from "@/lib/reckon/config";
 import { buildAuthorizeUrl, createPkcePair, createState, exchangeCode, refreshTokens } from "@/lib/reckon/oauth";
@@ -188,23 +189,54 @@ function requireFile(conn: ReckonConnection): FileCredentials {
   return { filePath: conn.file_path, username: conn.file_username, password: unseal(conn.file_password_enc) };
 }
 
-/** Removes anything secret from text on its way to the log, however it is written. */
+/**
+ * Removes anything secret from text on its way to the log, however it is written, and anything the database cannot
+ * hold (U+0000, half of a two-part character): the Repo refuses such text, and a refused log entry is a call to
+ * Reckon with no record of it. The secrets go first, so that a secret cannot hide behind a character taken out.
+ */
 function scrub(text: string | null, secrets: string[]): string | null {
   if (text === null) return null;
   let out = text;
-  for (const secret of secrets) {
-    if (!secret) continue;
-    for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)])) {
-      if (form) out = out.split(form).join("[redacted]");
+  for (let pass = 0; pass < 2; pass++) {
+    for (const secret of secrets) {
+      if (!secret) continue;
+      for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)])) {
+        if (form) out = out.split(form).join("[redacted]");
+      }
     }
+    // once more after the clean-up: a secret split by a padding character is whole again once the padding is gone
+    const cleaned = storableText(out);
+    if (cleaned === out) break;
+    out = cleaned;
   }
   return out;
+}
+
+/**
+ * An answer from Reckon as the rest of the app may use it: the same answer, with the characters the database cannot
+ * hold taken out of every piece of text in it. This is the door Reckon's text comes in by (the HTTP client hands
+ * the body over as it arrived), so everything read from the answer afterwards can be stored: supplier names and the
+ * other lists, the reason a bill was refused, the connection's last error, the log.
+ */
+export function cleanOutcome(outcome: RahOutcome): RahOutcome {
+  switch (outcome.kind) {
+    case "complete":
+      return { ...outcome, data: storableText(outcome.data) };
+    case "pending":
+      return { ...outcome, requestId: storableText(outcome.requestId) };
+    case "rejected":
+      return { ...outcome, message: storableText(outcome.message), raw: storableTextOrNull(outcome.raw) };
+    case "unknown":
+      return { ...outcome, message: storableText(outcome.message), raw: storableTextOrNull(outcome.raw) };
+  }
 }
 
 async function writeLog(ctx: Ctx, entry: Omit<ReckonLogEntry, "id" | "created_at">, secrets: string[]): Promise<void> {
   try {
     await ctx.repo.logReckonCall({
       ...entry,
+      batch_id: storableTextOrNull(entry.batch_id),
+      request_id: storableTextOrNull(entry.request_id),
       request_xml: scrub(entry.request_xml, secrets),
       response_xml: scrub(entry.response_xml, secrets),
       error: scrub(entry.error, secrets),
@@ -410,7 +442,7 @@ export async function getAccessToken(ctx: Ctx, opts: { forceRefresh?: boolean; r
           access_token_expires_at: null,
           refresh_token_enc: null,
           refresh_token_obtained_at: null,
-          last_error: e.message,
+          last_error: storableText(e.message),
         });
         throw new ReckonNotReadyError("reconnect", e.message);
       }
@@ -726,7 +758,7 @@ export async function runQbxml(ctx: Ctx, purpose: SubmitPurpose, requests: XmlNo
       if (left < MIN_TIME_TO_SEND_MS) throw new ReckonNotReadyError("busy", OUT_OF_TIME_MESSAGE);
       const timeoutMs = Math.min(SUBMIT_TIMEOUT_MS, left - CALL_MARGIN_MS);
       const started = Date.now();
-      const outcome = await submitQbxml(cfg, accessToken, file, xml, { ...httpOpts(ctx), timeoutMs });
+      const outcome = cleanOutcome(await submitQbxml(cfg, accessToken, file, xml, { ...httpOpts(ctx), timeoutMs }));
       return { outcome, durationMs: Date.now() - started };
     };
 
@@ -784,7 +816,7 @@ export async function pollQbxml(ctx: Ctx, purpose: ReckonPurpose, requestId: str
 
   const ask = async (accessToken: string): Promise<{ outcome: RahOutcome; durationMs: number }> => {
     const started = Date.now();
-    const outcome = await pollRequest(cfg, accessToken, requestId, { ...httpOpts(ctx), timeoutMs: POLL_TIMEOUT_MS });
+    const outcome = cleanOutcome(await pollRequest(cfg, accessToken, requestId, { ...httpOpts(ctx), timeoutMs: POLL_TIMEOUT_MS }));
     return { outcome, durationMs: Date.now() - started };
   };
   const entry = (asked: { outcome: RahOutcome; durationMs: number }, error?: string | null) => {

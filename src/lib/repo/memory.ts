@@ -51,6 +51,7 @@ import {
   checkedDocumentPatch,
   checkedDocumentStatus,
   checkedEvent,
+  checkedIsoDate,
   checkedItems,
   checkedLineRule,
   checkedLines,
@@ -396,6 +397,20 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
         .filter((b) => b.supplier_list_id === supplierListId && b.status !== "discarded" && b.id !== excluded && refKey(b.ref_number) === wanted)
         .sort(newestFirst((b) => b.created_at))
         .map(copy);
+    },
+
+    async listSupplierBillsSince(supplierListId, sinceDate, opts) {
+      const since = checkedIsoDate(sinceDate, "sinceDate");
+      const limit = pageNumber(opts?.limit, 500, "limit");
+      // (as in findBillsBySupplierRef: asking with no supplier never hands back the bills that have none)
+      if (typeof supplierListId !== "string" || supplierListId === "") return [];
+      const excluded = key(opts?.excludeBillId);
+      return [...state.bills.values()]
+        .filter((b) => b.supplier_list_id === supplierListId && b.status !== "discarded" && b.id !== excluded)
+        .filter((b) => b.invoice_date === null || b.invoice_date >= since)
+        .sort(newestFirst((b) => b.created_at))
+        .slice(0, limit)
+        .map((b) => ({ ...copy(b), extraction: null }));
     },
 
     // --- sending to Reckon ------------------------------------------------------------------------------------------

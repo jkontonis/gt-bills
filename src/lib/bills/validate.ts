@@ -130,6 +130,22 @@ function looksLikeSameDocument(a: Numbered, b: Numbered): boolean {
   return false;
 }
 
+/**
+ * Which of `others` look like this bill entered before: bills of the same supplier, not discarded, with the same
+ * Ref No. (`exact`), or with the same number written differently (`alike`: see looksLikeSameDocument). This is the
+ * one rule behind the duplicate_in_app warning; the screens that list "other documents like this one" ask it too,
+ * so the list and the warning never disagree. `others` can be every recent bill of the supplier.
+ */
+export function likelyDuplicates(bill: Pick<Bill, "id" | "supplier_list_id" | "ref_number" | "invoice_number">, others: readonly Bill[]): { exact: Bill[]; alike: Bill[] } {
+  const mine = numbered(bill);
+  if (!bill.supplier_list_id || !(mine.ref || mine.invoice)) return { exact: [], alike: [] };
+  const ref = (bill.ref_number ?? "").trim().toLowerCase();
+  const sameSupplier = others.filter((d) => d.id !== bill.id && d.status !== "discarded" && d.supplier_list_id === bill.supplier_list_id);
+  const exact = ref ? sameSupplier.filter((d) => (d.ref_number ?? "").trim().toLowerCase() === ref) : [];
+  const alike = sameSupplier.filter((d) => !exact.includes(d) && looksLikeSameDocument(mine, numbered(d)));
+  return { exact, alike };
+}
+
 const error = (code: string, message: string, extra: Pick<Issue, "line" | "field"> = {}): Issue => ({ code, level: "error", message, ...extra });
 const warning = (code: string, message: string, extra: Pick<Issue, "line" | "field"> = {}): Issue => ({ code, level: "warning", message, ...extra });
 
@@ -485,11 +501,8 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
   }
 
   // --- duplicates ---------------------------------------------------------------------------------------------------
-  const mine = numbered(bill);
-  if (bill.supplier_list_id && (mine.ref || mine.invoice)) {
-    const others = ctx.duplicates.filter((d) => d.id !== bill.id && d.status !== "discarded" && d.supplier_list_id === bill.supplier_list_id);
-    const exact = ref ? others.filter((d) => (d.ref_number ?? "").trim().toLowerCase() === ref.toLowerCase()) : [];
-    const alike = others.filter((d) => !exact.includes(d) && looksLikeSameDocument(mine, numbered(d)));
+  {
+    const { exact, alike } = likelyDuplicates(bill, ctx.duplicates);
     const kind = (d: Bill) => (d.doc_type === "credit" ? "credit note" : "bill");
     const shown = (d: Bill) => text(d.ref_number) ?? text(d.invoice_number) ?? "none";
     const at = { field: "ref_number" };

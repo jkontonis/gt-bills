@@ -1135,6 +1135,91 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
     });
 
     // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: one supplier's recent bills, for the looser duplicate check", () => {
+      it("lists the supplier's bills dated on or after the day asked for, and those with no date, newest first", async () => {
+        const old = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2025-11-01", ref_number: "OLD-1" }), []);
+        const onTheDay = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2025-11-10", ref_number: "A-1", total_cents: 11000 }), [newLine(0)]);
+        const undated = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: null, ref_number: "A-2" }), []);
+        const discarded = await repo.createBill(newBill({ status: "discarded", supplier_list_id: "S-1", invoice_date: "2026-12-01", ref_number: "A-3" }), []);
+        const otherSupplier = await repo.createBill(newBill({ supplier_list_id: "S-2", invoice_date: "2026-12-01", ref_number: "A-4" }), []);
+        const noSupplier = await repo.createBill(newBill({ supplier_list_id: null, invoice_date: "2026-12-01", ref_number: "A-5" }), []);
+        const posted = await repo.createBill(newBill({ status: "posted", reckon_txn_id: "T-1", supplier_list_id: "S-1", invoice_date: "2026-12-01", ref_number: "A-6" }), []);
+        const unconfirmed = await repo.createBill(newBill({ status: "post_unknown", supplier_list_id: "S-1", invoice_date: "2026-06-30", ref_number: "A-7" }), []);
+
+        const found = await repo.listSupplierBillsSince("S-1", "2025-11-10");
+        expect(ids(found)).toEqual([unconfirmed.id, posted.id, undated.id, onTheDay.id]); // any status but discarded
+        expect(ids(found)).not.toContain(old.id);
+        expect(ids(found)).not.toContain(discarded.id);
+        expect(ids(found)).not.toContain(otherSupplier.id);
+        expect(ids(found)).not.toContain(noSupplier.id);
+        expect(sortedKeys(found[3])).toEqual(BILL_KEYS);
+        expect(found[3]).toMatchObject({ id: onTheDay.id, total_cents: 11000, ref_number: "A-1", invoice_date: "2025-11-10", status: "needs_review", version: 1 });
+
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2025-11-11"))).toEqual([unconfirmed.id, posted.id, undated.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2025-01-01"))).toEqual([unconfirmed.id, posted.id, undated.id, onTheDay.id, old.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2027-01-01"))).toEqual([undated.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-2", "2025-01-01"))).toEqual([otherSupplier.id]);
+        expect(await repo.listSupplierBillsSince("S-3", "2025-01-01")).toEqual([]);
+      });
+
+      it("leaves out the bill asked about, and stops at the limit", async () => {
+        const a = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2026-12-01" }), []);
+        const b = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2026-12-02" }), []);
+        const c = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2026-12-03" }), []);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", { excludeBillId: b.id }))).toEqual([c.id, a.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", { excludeBillId: b.id.toUpperCase() }))).toEqual([c.id, a.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", { excludeBillId: MISSING }))).toEqual([c.id, b.id, a.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", { excludeBillId: "not-an-id" }))).toEqual([c.id, b.id, a.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", { limit: 2 }))).toEqual([c.id, b.id]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", { limit: 1, excludeBillId: c.id }))).toEqual([b.id]);
+        expect(await repo.listSupplierBillsSince("S-1", "2026-01-01", { limit: 0 })).toEqual([]);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-01-01", {}))).toEqual([c.id, b.id, a.id]);
+      });
+
+      it("hands the bills back without the AI's reading, which stays stored", async () => {
+        const reading = { supplier_name: "Acme Packaging", lines: [{ description: "Cartons", amount: 100 }] };
+        const bill = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2026-12-01", extraction: reading, reader_note: "smudged" }), []);
+        const [listed] = await repo.listSupplierBillsSince("S-1", "2026-01-01");
+        expect(listed).toMatchObject({ id: bill.id, extraction: null, reader_note: "smudged" });
+        expect((await repo.getBill(bill.id))?.extraction).toEqual(reading);
+        const { lines, ...stored } = bill;
+        expect(lines).toEqual([]);
+        expect(listed).toEqual({ ...stored, extraction: null });
+      });
+
+      it("follows a bill as it is discarded, restored, re-dated or moved to another supplier", async () => {
+        const bill = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2026-12-01" }), []);
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-06-01"))).toEqual([bill.id]);
+        await repo.transitionBill(bill.id, ["needs_review"], "discarded");
+        expect(await repo.listSupplierBillsSince("S-1", "2026-06-01")).toEqual([]);
+        await repo.transitionBill(bill.id, ["discarded"], "needs_review");
+        expect(ids(await repo.listSupplierBillsSince("S-1", "2026-06-01"))).toEqual([bill.id]);
+        await repo.saveBill(bill.id, 1, { invoice_date: "2026-01-15" });
+        expect(await repo.listSupplierBillsSince("S-1", "2026-06-01")).toEqual([]);
+        await repo.saveBill(bill.id, 2, { invoice_date: null, supplier_list_id: "S-2" });
+        expect(await repo.listSupplierBillsSince("S-1", "2026-06-01")).toEqual([]);
+        expect(ids(await repo.listSupplierBillsSince("S-2", "2026-06-01"))).toEqual([bill.id]);
+      });
+
+      it("finds nothing when asked with no supplier, and refuses a date that is not one", async () => {
+        await repo.createBill(newBill({ supplier_list_id: null, invoice_date: "2026-12-01" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2026-12-01" }), []);
+        expect(await repo.listSupplierBillsSince(null as never, "2026-01-01")).toEqual([]);
+        expect(await repo.listSupplierBillsSince(undefined as never, "2026-01-01")).toEqual([]);
+        expect(await repo.listSupplierBillsSince(42 as never, "2026-01-01")).toEqual([]);
+        expect(await repo.listSupplierBillsSince("", "2026-01-01")).toEqual([]);
+        // a supplier id is only ever compared: punctuation in it is not a pattern and not part of the question
+        await repo.createBill(newBill({ supplier_list_id: "S,1.(x)", invoice_date: "2026-12-01" }), []);
+        expect(await repo.listSupplierBillsSince("S%", "2026-01-01")).toEqual([]);
+        expect(await repo.listSupplierBillsSince("S,1.(x)", "2026-01-01")).toHaveLength(1);
+        for (const bad of ["01/12/2026", "2026-02-30", "2026-12-01T00:00:00Z", "", null, undefined, 20261201]) {
+          await expect(repo.listSupplierBillsSince("S-1", bad as never), JSON.stringify(bad)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.listSupplierBillsSince("S-1", "2026-01-01", { limit: "2" as never })).rejects.toBeInstanceOf(RepoInputError);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
     describe("send attempts and the Reckon log", () => {
       it("records an attempt before the request leaves and updates it as the answer comes in", async () => {
         const bill = await repo.createBill(newBill(), []);

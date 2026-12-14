@@ -63,6 +63,7 @@ import {
   checkedDocumentPatch,
   checkedDocumentStatus,
   checkedEvent,
+  checkedIsoDate,
   checkedItems,
   checkedLineRule,
   checkedLines,
@@ -161,6 +162,23 @@ function toBill(r: Row): Bill {
     acknowledged_warnings: Array.isArray(r.acknowledged_warnings) ? (r.acknowledged_warnings as string[]) : [],
   };
 }
+
+/**
+ * Every column of a bill except the AI's reading, for the list that is only searched for possible duplicates.
+ * Written as a record so that a field added to Bill and forgotten here stops the build.
+ */
+const BILL_FIELDS_WITHOUT_READING: Record<Exclude<keyof Bill, "extraction">, true> = {
+  id: true, document_id: true, doc_type: true, status: true, version: true,
+  supplier_list_id: true, supplier_name_printed: true, supplier_abn_printed: true,
+  invoice_number: true, ref_number: true, invoice_date: true, due_date: true, po_number: true, memo: true,
+  subtotal_cents: true, gst_cents: true, total_cents: true,
+  line_mode: true, page_from: true, page_to: true,
+  reader_note: true, confidence: true, bank_bsb_printed: true, bank_account_printed: true, acknowledged_warnings: true,
+  approved_by: true, approved_at: true, posted_by: true, posted_at: true,
+  reckon_txn_id: true, reckon_total_cents: true, post_error: true, discard_reason: true,
+  created_by: true, created_at: true, updated_at: true,
+};
+const BILL_COLUMNS_WITHOUT_READING = Object.keys(BILL_FIELDS_WITHOUT_READING).join(",");
 
 function toLine(r: Row): BillLine {
   return {
@@ -462,6 +480,30 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
         what,
       );
       return asRows(data ?? [], what).map(toBill);
+    },
+
+    async listSupplierBillsSince(supplierListId, sinceDate, opts) {
+      const what = "Could not list the supplier's recent bills";
+      const since = checkedIsoDate(sinceDate, "sinceDate");
+      const limit = pageNumber(opts?.limit, 500, "limit");
+      // (text the database cannot hold matches no supplier, and asking with no supplier never means "bills with none")
+      if (!isStorableText(supplierListId) || supplierListId === "") return [];
+      const exclude = isUuid(opts?.excludeBillId) ? opts.excludeBillId : null;
+      const rows = await allRows(
+        what,
+        (from, to) => {
+          let query = db
+            .from("bills")
+            .select(BILL_COLUMNS_WITHOUT_READING, { count: "exact" })
+            .eq("supplier_list_id", supplierListId)
+            .neq("status", "discarded")
+            .or(`invoice_date.gte.${since},invoice_date.is.null`);
+          if (exclude) query = query.neq("id", exclude);
+          return query.order("created_at", { ascending: false }).order("id", { ascending: false }).range(from, to);
+        },
+        limit,
+      );
+      return rows.map((r) => toBill({ ...r, extraction: null }));
     },
 
     // --- sending to Reckon ------------------------------------------------------------------------------------------

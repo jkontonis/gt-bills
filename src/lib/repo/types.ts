@@ -118,6 +118,15 @@ export interface Repo {
   transitionBill(id: string, from: BillStatus[], to: BillStatus, patch?: BillSystemPatch): Promise<Bill | null>;
   /** Other bills (any status except discarded) for the same supplier and Ref No. (case-insensitive, trimmed). */
   findBillsBySupplierRef(supplierListId: string, refNumber: string, excludeBillId?: string): Promise<Bill[]>;
+  /**
+   * Other bills of one supplier (any status except discarded) recent enough that one of them might be the same
+   * document entered before: those with an invoice date on or after `sinceDate` (yyyy-mm-dd), and those with no
+   * invoice date yet. Newest first (by when they were created), `limit` at most (default 500).
+   * The AI's reading is left out of every row (`extraction` is null): it is large, and nothing that looks for a
+   * possible duplicate needs it. Used for the looser duplicate check: the same invoice number with its Ref No.
+   * shortened or punctuated differently, which findBillsBySupplierRef cannot see.
+   */
+  listSupplierBillsSince(supplierListId: string, sinceDate: string, opts?: { excludeBillId?: string; limit?: number }): Promise<Bill[]>;
 
   // --- sending to Reckon ----------------------------------------------------------------------------------------------
   createAttempt(a: Omit<PostAttempt, "id" | "started_at" | "resolved_at">): Promise<PostAttempt>;

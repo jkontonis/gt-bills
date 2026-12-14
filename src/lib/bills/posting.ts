@@ -19,7 +19,9 @@ import type { PayableTxnRet, QbxmlResponse, XmlNode } from "@/lib/reckon/qbxml/t
 import { assertReckonReady, FUNCTION_BUDGET_MS, MIN_TIME_TO_SEND_MS, ReckonNotReadyError, runQbxml } from "@/lib/reckon/session";
 import { isUuid, refKey } from "@/lib/repo/checks";
 import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, RefData } from "@/lib/types";
+import { billsToCheckAgainst } from "./duplicates";
 import { findMarker, makeMarker, MappingError, toBillAddInput, toVendorCreditAddInput } from "./mapping";
+import { ownBusinessFrom } from "./supplierMatch";
 import { validateBill } from "./validate";
 
 /** Reckon is given at most this many bills in one request document. */
@@ -238,14 +240,15 @@ interface SendEnv {
 async function sendProblem(ctx: Ctx, bill: BillWithLines, env: SendEnv): Promise<string | null> {
   const { repo } = ctx;
   const supplierSettings = bill.supplier_list_id ? await repo.getSupplierSettings(bill.supplier_list_id) : null;
-  const duplicates = bill.supplier_list_id && bill.ref_number?.trim() ? await repo.findBillsBySupplierRef(bill.supplier_list_id, bill.ref_number, bill.id) : [];
+  // the same wide look the reviewer's checks take (lib/bills/duplicates): same Ref No., or the same number reworked
+  const duplicates = await billsToCheckAgainst(ctx, bill);
   const issues = validateBill(bill, {
     refData: env.refData,
     settings: env.settings,
     supplierSettings,
     duplicates,
     today: env.today,
-    businessName: ctx.env.BUSINESS_NAME?.trim() || undefined,
+    businessName: ownBusinessFrom(ctx.env).businessName ?? undefined,
   });
   const what = docWord(bill);
   const error = issues.find((i) => i.level === "error");

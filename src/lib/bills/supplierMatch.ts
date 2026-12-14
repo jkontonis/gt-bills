@@ -36,6 +36,18 @@ export interface OwnBusiness {
   businessAbn?: string | null;
 }
 
+/**
+ * The business the bills are addressed to, from the hosting settings BUSINESS_NAME and BUSINESS_ABN (see
+ * .env.example; pass `ctx.env`). Every caller of matchSupplier and aliasFromBill hands this in, so that the business
+ * itself is never picked, suggested or remembered as the supplier of its own bills. A setting left empty is null.
+ */
+export function ownBusinessFrom(env: Record<string, string | undefined>): { businessName: string | null; businessAbn: string | null } {
+  return {
+    businessName: env.BUSINESS_NAME?.trim() || null,
+    businessAbn: env.BUSINESS_ABN?.trim() || null,
+  };
+}
+
 const MAX_CANDIDATES = 5;
 /** Below this a name has too little in common to be worth suggesting. */
 const MIN_CANDIDATE_SCORE = 0.2;
