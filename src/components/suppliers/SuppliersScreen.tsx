@@ -53,6 +53,14 @@ export default function SuppliersScreen({ coding, sync, initialSearch, initialFi
   }, [active, query, filter, coding]);
   const rows = matches.length > MAX_ROWS ? matches.slice(0, MAX_ROWS) : matches;
 
+  // Coming Back from a supplier's page, the browser can draw this screen again from what the server sent the first
+  // time, before anything was typed. The address is the truth, so the search and the filter are taken from it.
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    setQuery((q.get("q") ?? "").slice(0, SEARCH_MAX_LENGTH));
+    setFilter(q.get("show") === "coded" ? "coded" : "all");
+  }, []);
+
   // Keep the search and the filter in the address, without asking the server for anything, so that Back from a
   // supplier's page (and a refresh) returns to the same list.
   useEffect(() => {
@@ -180,7 +188,7 @@ export default function SuppliersScreen({ coding, sync, initialSearch, initialFi
                     <th scope="col">Supplier</th>
                     <th scope="col" className="max-sm:hidden">ABN</th>
                     <th scope="col">How bills are coded</th>
-                    <th scope="col" className="w-10"><span className="sr-only">Open</span></th>
+                    <th scope="col" className="w-10 max-sm:hidden"><span className="sr-only">Open</span></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -191,13 +199,13 @@ export default function SuppliersScreen({ coding, sync, initialSearch, initialFi
                     const trading = s.company_name?.trim() && s.company_name.trim().toLowerCase() !== s.name.trim().toLowerCase() ? s.company_name.trim() : null;
                     return (
                       <tr key={s.list_id} className="cursor-pointer" onClick={(e) => { if (!(e.target as HTMLElement).closest("a")) router.push(href); }}>
-                        <td className="min-w-[12rem]">
+                        <td className="sm:min-w-[12rem]">
                           <Link href={href} className="font-semibold text-ink hover:text-accent-2 focus-visible:underline underline-offset-2">{s.name}</Link>
                           {trading && <div className="text-xs text-muted">{trading}</div>}
-                          {s.abn && <div className="text-xs text-muted num sm:hidden">ABN {formatAbn(s.abn)}</div>}
+                          {s.abn && <div className="text-xs text-muted num whitespace-nowrap sm:hidden">ABN {formatAbn(s.abn)}</div>}
                         </td>
                         <td className="whitespace-nowrap num text-ink-2 max-sm:hidden">{s.abn ? formatAbn(s.abn) : <span className="text-muted">None in Reckon</span>}</td>
-                        <td className="min-w-[11rem]">
+                        <td className="sm:min-w-[11rem]">
                           {c ? (
                             <div className="flex flex-col gap-0.5">
                               <span className="pill" style={{ "--pc": "var(--ok)" } as React.CSSProperties}>{c.line_mode === "lines" ? "Every line" : "One line"}</span>
@@ -208,7 +216,7 @@ export default function SuppliersScreen({ coding, sync, initialSearch, initialFi
                             <span className="text-sm text-muted">Nothing saved yet</span>
                           )}
                         </td>
-                        <td className="w-10 text-muted"><ChevronRight size={16} aria-hidden="true" /></td>
+                        <td className="w-10 text-muted max-sm:hidden"><ChevronRight size={16} aria-hidden="true" /></td>
                       </tr>
                     );
                   })}

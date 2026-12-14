@@ -1,0 +1,64 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Kookaburra Cold Storage Pty Ltd",
+      "supplier_abn": "30 900 555 012",
+      "supplier_list_id": "",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "KCS-5521",
+      "invoice_date_printed": "04/12/2026",
+      "invoice_date": "2026-12-04",
+      "due_date_printed": "18/12/2026",
+      "due_date": "2026-12-18",
+      "po_number": "PO 4466",
+      "currency": "",
+      "subtotal_ex_gst": 922,
+      "gst_total": 92.2,
+      "total_inc_gst": 1014.2,
+      "amount_due": null,
+      "bank_bsb": "193-879",
+      "bank_account": "470 118 265",
+      "lines": [
+        {
+          "description": "Frozen pallet storage, 14 pallets x 4 weeks",
+          "product_code": "",
+          "quantity": 56,
+          "unit": "pallet wk",
+          "unit_price": 6.5,
+          "amount": 364,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Blast freezing",
+          "product_code": "",
+          "quantity": 2400,
+          "unit": "kg",
+          "unit_price": 0.18,
+          "amount": 432,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Handling in and out",
+          "product_code": "",
+          "quantity": 14,
+          "unit": "pallet",
+          "unit_price": 9,
+          "amount": 126,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

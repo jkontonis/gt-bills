@@ -1,0 +1,75 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "O'Brien's Refrigeration Services",
+      "supplier_abn": "62 555 000 111",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "8841",
+      "invoice_date_printed": "07/12/2026",
+      "invoice_date": "2026-12-07",
+      "due_date_printed": "21/12/2026",
+      "due_date": "2026-12-21",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 1017.9,
+      "gst_total": 101.79,
+      "total_inc_gst": 1119.69,
+      "amount_due": null,
+      "bank_bsb": "013-442",
+      "bank_account": "2981 04417",
+      "lines": [
+        {
+          "description": "Call-out fee, chiller 2 not holding temperature",
+          "product_code": "",
+          "quantity": 1,
+          "unit": "ea",
+          "unit_price": 180,
+          "amount": 180,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Labour",
+          "product_code": "",
+          "quantity": 3.5,
+          "unit": "hr",
+          "unit_price": 125,
+          "amount": 437.5,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Compressor contactor 3-pole",
+          "product_code": "CC3P",
+          "quantity": 1,
+          "unit": "ea",
+          "unit_price": 86.4,
+          "amount": 86.4,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Refrigerant R404A",
+          "product_code": "R404A",
+          "quantity": 4,
+          "unit": "kg",
+          "unit_price": 92,
+          "amount": 368,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "The totals do not add up: the lines come to 1,071.90 but the subtotal printed is 1,017.90, and the GST and total follow the printed subtotal.",
+      "confidence": "low"
+    }
+  ]
+}

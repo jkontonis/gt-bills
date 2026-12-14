@@ -9,6 +9,11 @@ export function supplierHref(listId: string): string {
   return `/suppliers/${encodeURIComponent(listId)}`;
 }
 
+/** Where the server keeps one supplier's settings: GET and PUT /api/suppliers/[listId]. */
+export function supplierApiPath(listId: string): string {
+  return `/api/suppliers/${encodeURIComponent(listId)}`;
+}
+
 /**
  * What the list needs to know about the coding saved for a supplier. The page sends only this to the browser: the
  * full row also holds the supplier's bank details, which a list has no use for.

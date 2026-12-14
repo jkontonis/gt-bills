@@ -152,7 +152,7 @@ export default function CompanyFileStep({ status, disabled, onSaved }: {
           value={path}
           onChange={(e) => setPath(e.target.value)}
           disabled={locked}
-          placeholder="Q:\Company.QBW"
+          placeholder="For example Q:\Company.QBW"
           autoComplete="off"
           autoCapitalize="off"
           autoCorrect="off"
@@ -185,7 +185,7 @@ export default function CompanyFileStep({ status, disabled, onSaved }: {
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             disabled={locked}
-            placeholder="GT Bills API"
+            placeholder="For example GT Bills API"
             autoComplete="off"
             autoCapitalize="off"
             autoCorrect="off"

@@ -241,6 +241,21 @@ export function withGstSettled(line: LineDraft, taxCodes: readonly ReckonTaxCode
   return gst === undefined || gst === null ? line : { ...line, gst_cents: gst };
 }
 
+/**
+ * The draft with every GST box that was emptied and not yet left worked out, as withGstSettled does for one line.
+ * Used just before the bill is sent, so a box emptied and then saved from the keyboard (without leaving it) is worked
+ * out too, and is not stored as zero. The very same object comes back when there is nothing to work out.
+ */
+export function withEveryGstSettled(draft: BillDraft, taxCodes: readonly ReckonTaxCode[]): BillDraft {
+  let changed = false;
+  const lines = draft.lines.map((l) => {
+    const next = withGstSettled(l, taxCodes);
+    if (next !== l) changed = true;
+    return next;
+  });
+  return changed ? { ...draft, lines } : draft;
+}
+
 /** A blank line, coded the way this supplier's lines usually are when the app knows that. */
 export function blankLine(defaults: { account_list_id: string | null; class_list_id: string | null; tax_code: string | null }): LineDraft {
   return {

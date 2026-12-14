@@ -69,7 +69,8 @@ export function StepStrip({ states }: { states: Record<StepId, StepState> }) {
             {i > 0 && <span className={`link ${states[STEP_ORDER[i - 1]] === "done" ? "done" : ""}`} aria-hidden="true" />}
             <a
               href={`#${stepAnchor(id)}`}
-              className={`step ${state === "waiting" ? "" : state}`}
+              // "relative" keeps the hidden words for screen readers inside the step, so the strip scrolls and the page does not
+              className={`step relative ${state === "waiting" ? "" : state}`}
               style={state === "done" ? ({ "--col": "var(--ok)" } as React.CSSProperties) : undefined}
               aria-current={state === "current" ? "step" : undefined}
               title={`${STEP_TITLES[id].title}: ${STATE_WORDS[state].toLowerCase()}`}

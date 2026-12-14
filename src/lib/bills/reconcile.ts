@@ -46,18 +46,18 @@ function queryFor(bill: BillWithLines): XmlNode | null {
 /**
  * "sending" attempts older than six minutes were left by a server that stopped mid-send. They become "unknown" and
  * their bills "post_unknown", so they are checked against Reckon like any other unconfirmed send. Needs no Reckon.
- * Returns how many bills changed status.
+ * Returns the ids of the bills that changed status.
  */
-async function markStaleSendsUnknown(ctx: Ctx, onlyBillId?: string): Promise<number> {
+async function markStaleSendsUnknown(ctx: Ctx, onlyBillId?: string): Promise<Set<string>> {
   const { repo } = ctx;
   const nowMs = ctx.now().getTime();
-  let changed = 0;
+  const changed = new Set<string>();
   for (const attempt of await repo.listAttemptsByOutcome(["sending"])) {
     if (onlyBillId !== undefined && attempt.bill_id !== onlyBillId.toLowerCase()) continue;
     if (nowMs - Date.parse(attempt.started_at) <= SENDING_STALE_MS) continue;
     await repo.updateAttempt(attempt.id, { outcome: "unknown", status_message: "The send was interrupted before Reckon's answer was recorded." });
     if (await repo.transitionBill(attempt.bill_id, ["posting"], "post_unknown", { post_error: UNCONFIRMED_MESSAGE })) {
-      changed++;
+      changed.add(attempt.bill_id);
       await addBillEvent(ctx, attempt.bill_id, null, "sent", "The send was interrupted before Reckon's answer was recorded. It is being checked against Reckon.");
     }
   }
@@ -175,12 +175,13 @@ export async function reconcileBill(ctx: Ctx, billId: string, opts: { giveUp?: b
 export async function reconcileOutstanding(ctx: Ctx, opts: { deadline?: Date } = {}): Promise<number> {
   const { repo } = ctx;
   const deadline = opts.deadline ?? new Date(ctx.now().getTime() + FUNCTION_BUDGET_MS);
-  let changed = await markStaleSendsUnknown(ctx);
+  // A bill that goes from "being sent" to "unconfirmed" to "sent" in one call still counts once.
+  const changed = await markStaleSendsUnknown(ctx);
 
   const unknown = await repo.listAttemptsByOutcome(["unknown"]);
-  if (unknown.length === 0) return changed;
+  if (unknown.length === 0) return changed.size;
   // One query document a minute, across every browser and server instance.
-  if (!(await repo.acquireLock("reconcile", ctx.newId(), RECONCILE_INTERVAL_SECONDS))) return changed;
+  if (!(await repo.acquireLock("reconcile", ctx.newId(), RECONCILE_INTERVAL_SECONDS))) return changed.size;
 
   const billIds = Array.from(new Set(unknown.map((a) => a.bill_id))).slice(0, MAX_BILLS_PER_QUERY);
   const targets: Target[] = [];
@@ -193,21 +194,21 @@ export async function reconcileOutstanding(ctx: Ctx, opts: { deadline?: Date } =
     targets.push({ bill, open: unknown.filter((a) => a.bill_id === bill.id), all: await repo.listAttempts(bill.id) });
     queries.push(query);
   }
-  if (queries.length === 0) return changed;
+  if (queries.length === 0) return changed.size;
 
   let run;
   try {
     run = await runQbxml(ctx, "reconcile", queries, { deadline });
   } catch (e) {
-    if (e instanceof ReckonNotReadyError) return changed;
+    if (e instanceof ReckonNotReadyError) return changed.size;
     throw e;
   }
-  if (run.outcome.kind !== "complete" || !run.responses) return changed;
+  if (run.outcome.kind !== "complete" || !run.responses) return changed.size;
 
   const settings = await repo.getSettings();
   for (const target of targets) {
     const rs = run.responses.find((r) => r.requestId === target.bill.id);
-    if (await settle(ctx, target, rs, settings.unknown_grace_minutes, false)) changed++;
+    if (await settle(ctx, target, rs, settings.unknown_grace_minutes, false)) changed.add(target.bill.id);
   }
-  return changed;
+  return changed.size;
 }

@@ -72,10 +72,11 @@ function readHeader(inv: ExtractedInvoice): Header {
   // A credit is a document the reader calls a credit note, or one read as an invoice whose figures are all printed
   // as negatives. Credits are stored as positive amounts, whichever way round the supplier printed them.
   // One minus sign among positive figures is far more likely a misread than a credit, and taking it for one would turn
-  // money owed to a supplier into money owed by them. So when the total, the subtotal and the lines do not agree on
-  // the sign, the document stays a bill with its figures as read, and validation stops it (a total that is not above
-  // zero, or lines that do not add up) until a person has looked and set the type.
-  const signs = [total, subtotal, lineSum].filter((v): v is Cents => v !== null && v !== 0).map((v) => v < 0);
+  // money owed to a supplier into money owed by them. So when the total, the subtotal, the GST and the lines do not
+  // agree on the sign, the document stays a bill with its figures as read, and validation stops it (a total that is
+  // not above zero, or lines that do not add up) until a person has looked and set the type. The GST counts too: with
+  // no subtotal and no lines read, it is the only figure there is to hold a stray minus sign on the total against.
+  const signs = [total, subtotal, gst, lineSum].filter((v): v is Cents => v !== null && v !== 0).map((v) => v < 0);
   const isCredit = inv.kind === "credit_note" || (signs.length > 0 && signs.every(Boolean));
   let lineSign: 1 | -1 = 1;
   if (isCredit) {
@@ -256,15 +257,8 @@ interface Attempt {
 
 /** Works the lines out one way (each line's tax, and whether its amount includes GST) and tests it against the totals. */
 function attempt(raw: RawLine[], tax: Tax[], includes: boolean[], header: Header): Attempt {
-  const base: Cents[] = [];
-  const eligible: boolean[] = [];
-  raw.forEach((l, i) => {
-    const rate = tax[i].rate;
-    if (rate <= 0) base.push(0);
-    else if (l.printedGst !== null) base.push(l.printedGst);
-    else base.push(includes[i] ? splitInclusive(l.amount, rate).gst : gstAtRate(l.amount, rate));
-    eligible.push(rate > 0 && l.amount !== 0);
-  });
+  const base: Cents[] = raw.map((l, i) => lineGst(l, tax[i].rate, includes[i]));
+  const eligible: boolean[] = raw.map((l, i) => tax[i].rate > 0 && l.amount !== 0);
 
   const count = eligible.filter(Boolean).length;
   const { gst, residual } = spreadGst(
@@ -286,7 +280,50 @@ function attempt(raw: RawLine[], tax: Tax[], includes: boolean[], header: Header
     totalOk = sum(ex) === header.subtotal;
     gap = Math.abs(sum(ex) - header.subtotal);
   }
-  return { ex, gst, residual, rounding: withinRounding(raw, tax, includes, base, count, header.gst), totalOk, gap };
+  return { ex, gst, residual, rounding: withinRounding(raw, tax, includes, count, header.gst), totalOk, gap };
+}
+
+/** The GST one line carries at a rate: what is printed against it when the document has a GST column, otherwise worked out. */
+function lineGst(l: RawLine, rate: number, includesGst: boolean): Cents {
+  if (rate <= 0) return 0;
+  if (l.printedGst !== null) return l.printedGst;
+  return includesGst ? splitInclusive(l.amount, rate).gst : gstAtRate(l.amount, rate);
+}
+
+/**
+ * The GST a set of lines comes to, worked the two ways a supplier might: rounded on each line and added up, or
+ * rounded once on the total (lines at the same rate, printed the same way, added up first). Null when a sum is too
+ * large to work GST out on exactly.
+ */
+function gstBothWays(raw: RawLine[], tax: Tax[], includes: boolean[]): { lineByLine: Cents; onTotal: Cents } | null {
+  let lineByLine: Cents = 0;
+  let onTotal: Cents = 0;
+  const groups = new Map<string, { rate: number; inclusive: boolean; amount: Cents }>();
+  raw.forEach((l, i) => {
+    const rate = tax[i].rate;
+    if (rate <= 0) return;
+    lineByLine += lineGst(l, rate, includes[i]);
+    if (l.printedGst !== null) {
+      onTotal += l.printedGst; // GST printed against a line is that line's GST, however the rest is rounded
+      return;
+    }
+    const key = `${rate}|${includes[i] ? "inc" : "ex"}`;
+    const g = groups.get(key) ?? { rate, inclusive: includes[i], amount: 0 };
+    g.amount += l.amount;
+    groups.set(key, g);
+  });
+  for (const g of groups.values()) {
+    if (!isWorkableCents(g.amount)) return null;
+    onTotal += g.inclusive ? splitInclusive(g.amount, g.rate).gst : gstAtRate(g.amount, g.rate);
+  }
+  return { lineByLine, onTotal };
+}
+
+/** How far the printed GST is from what these lines give, by whichever way of rounding comes nearer. Zero is an exact fit. */
+function gstDistance(raw: RawLine[], tax: Tax[], includes: boolean[], printedGst: Cents): number {
+  const ways = gstBothWays(raw, tax, includes);
+  if (ways === null) return Number.POSITIVE_INFINITY;
+  return Math.min(Math.abs(printedGst - ways.lineByLine), Math.abs(printedGst - ways.onTotal));
 }
 
 /**
@@ -298,31 +335,12 @@ function attempt(raw: RawLine[], tax: Tax[], includes: boolean[], header: Header
  * The half-cent-a-line allowance alone is not enough of a test: on a long invoice it adds up to many cents, and a
  * $1.50 GST-free deposit among forty taxable lines would pass as rounding and be coded taxable.
  */
-function withinRounding(raw: RawLine[], tax: Tax[], includes: boolean[], perLine: Cents[], taxableCount: number, printedGst: Cents | null): boolean {
+function withinRounding(raw: RawLine[], tax: Tax[], includes: boolean[], taxableCount: number, printedGst: Cents | null): boolean {
   if (printedGst === null) return true; // nothing printed to be out from
-  const lineByLine = sum(perLine);
+  const ways = gstBothWays(raw, tax, includes);
+  if (ways === null) return false; // a sum too large to work GST out on exactly cannot be rounding's doing either
+  const { lineByLine, onTotal } = ways;
   if (Math.abs(printedGst - lineByLine) > Math.floor((taxableCount + 1) / 2)) return false;
-
-  // the same GST worked once on the total: lines at the same rate, printed the same way, added up first
-  const groups = new Map<string, { rate: number; inclusive: boolean; amount: Cents }>();
-  let onTotal: Cents = 0;
-  raw.forEach((l, i) => {
-    const rate = tax[i].rate;
-    if (rate <= 0) return;
-    if (l.printedGst !== null) {
-      onTotal += l.printedGst; // GST printed against a line is that line's GST, however the rest is rounded
-      return;
-    }
-    const key = `${rate}|${includes[i] ? "inc" : "ex"}`;
-    const g = groups.get(key) ?? { rate, inclusive: includes[i], amount: 0 };
-    g.amount += l.amount;
-    groups.set(key, g);
-  });
-  for (const g of groups.values()) {
-    // a sum too large to work GST out on exactly cannot be rounding's doing either
-    if (!isWorkableCents(g.amount)) return false;
-    onTotal += g.inclusive ? splitInclusive(g.amount, g.rate).gst : gstAtRate(g.amount, g.rate);
-  }
   return printedGst >= Math.min(lineByLine, onTotal) - 1 && printedGst <= Math.max(lineByLine, onTotal) + 1;
 }
 
@@ -378,10 +396,33 @@ function readLines(inv: ExtractedInvoice, header: Header, c: Coding): Reading {
   const accept = (tax: Tax[], a: Attempt): Reading => ({ raw, ex: a.ex, gst: a.gst, tax, reconciled: true, settled: tax.every((t) => t.settled) });
   const good = (a: Attempt, strict: boolean) => a.totalOk === true && a.residual === 0 && (!strict || a.rounding);
 
+  /**
+   * For a plan that assumes how the unmarked lines are taxed: is there one of those lines which, taxed the other way,
+   * would explain the printed GST better than the assumption does?
+   *
+   * Forty trays at $55.54 and a $1.50 deposit, GST printed $222.16: with every line taxable the GST is a cent out
+   * whichever way it is rounded, which passes for rounding. With the deposit GST-free it is exact. When the document
+   * can be read that way, calling every line taxable would be a guess, so nothing is assumed and the reviewer says.
+   * An assumption that fits the printed GST exactly is never second-guessed.
+   */
+  const anotherReadingFitsBetter = (tax: Tax[], includes: boolean[]): boolean => {
+    if (header.gst === null) return false;
+    const printedGst = header.gst;
+    const here = gstDistance(raw, tax, includes, printedGst);
+    if (here === 0) return false;
+    return raw.some((l, i) => {
+      if (!unknown[i] || l.amount === 0 || !tax[i].settled) return false;
+      const other = tax.slice();
+      other[i] = tax[i].rate > 0 ? c.gstFree(l.rule) : c.taxable(l.rule);
+      return gstDistance(raw, other, includes, printedGst) < here;
+    });
+  };
+  const takes = (plan: Plan, a: Attempt, includes: boolean[], strict: boolean) => good(a, strict) && !(plan.assumed && anotherReadingFitsBetter(plan.tax, includes));
+
   for (const plan of plans) {
     for (const includes of includesOptions) {
       const a = attempt(raw, plan.tax, includes, header);
-      if (good(a, plan.assumed)) return accept(plan.tax, a);
+      if (takes(plan, a, includes, plan.assumed)) return accept(plan.tax, a);
     }
   }
 
@@ -391,7 +432,7 @@ function readLines(inv: ExtractedInvoice, header: Header, c: Coding): Reading {
     for (const includes of [raw.map(() => false), raw.map(() => true)]) {
       if (sameAs(includes)) continue;
       const a = attempt(raw, plan.tax, includes, header);
-      if (good(a, true)) return accept(plan.tax, a);
+      if (takes(plan, a, includes, true)) return accept(plan.tax, a);
     }
   }
 
@@ -541,6 +582,12 @@ export interface ReadingMismatch {
   linesCents: Cents;
 }
 
+/** A bill's total and GST, in cents, as they stand now (after any correction made on screen). */
+export interface ReadingFigures {
+  totalCents: Cents | null;
+  gstCents: Cents | null; // null when the document does not state its GST
+}
+
 /**
  * Holds the invoice lines of a stored reading against a bill's total and GST, and says how they disagree, or null
  * when they agree or there is nothing to compare (no reading, no line with an amount, no total above zero).
@@ -553,7 +600,27 @@ export interface ReadingMismatch {
  * The supplier's default tax code and remembered lines are deliberately left out: the question is what the document
  * itself says, and the answer must not change with what the app has learnt since.
  */
-export function readingMismatch(inv: unknown, figures: { totalCents: Cents | null; gstCents: Cents | null }, ctx: Pick<DeriveLinesContext, "refData" | "settings">): ReadingMismatch | null {
+export function readingMismatch(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): ReadingMismatch | null {
+  const held = holdAgainst(inv, figures, ctx);
+  return held === null ? null : held.mismatch;
+}
+
+/**
+ * True when the stored reading has invoice lines and they bear the bill's total and GST out: the one case in which a
+ * summary bill's figures have something behind them besides each other. False when the lines disagree, and false when
+ * there are no lines to ask (no reading, no line with an amount, no total above zero).
+ *
+ * Validation uses this to decide how hard to press when the subtotal does not agree with the total and the GST. With
+ * the lines behind the total it is the subtotal that is the odd one out (freight added after it, say); with nothing
+ * behind the total, a disagreement among the three figures cannot be let through.
+ */
+export function readingBearsOut(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): boolean {
+  const held = holdAgainst(inv, figures, ctx);
+  return held !== null && held.mismatch === null;
+}
+
+/** The reading's lines held against the figures: null when there is nothing to compare, otherwise how they disagree (or that they do not). */
+function holdAgainst(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): { mismatch: ReadingMismatch | null } | null {
   if (!inv || typeof inv !== "object" || Array.isArray(inv)) return null;
   const reading = inv as ExtractedInvoice;
   const total = believable(figures.totalCents);
@@ -564,18 +631,19 @@ export function readingMismatch(inv: unknown, figures: { totalCents: Cents | nul
   const header: Header = { docType: read.docType, lineSign: read.lineSign, total, gst, subtotal: gst === null ? null : total - gst };
   const c = coding({ supplierListId: null, supplierSettings: null, rules: [], refData: ctx.refData, settings: ctx.settings });
   const lines = readLines(reading, header, c);
-  if (!lines.raw.length || lines.reconciled) return null;
+  if (!lines.raw.length) return null;
+  if (lines.reconciled) return { mismatch: null };
 
   if (lines.raw.some((l) => l.treatment === "unknown")) {
     // The document does not say which lines carry GST, so GST cannot be tested line by line. The amounts still have to
     // be the total (lines printed including GST) or the total less GST (lines printed excluding it).
     const amounts = sum(lines.raw.map((l) => l.amount));
-    if (amounts === total || (gst !== null && amounts === total - gst)) return null;
-    return { kind: "amounts", linesCents: amounts };
+    if (amounts === total || (gst !== null && amounts === total - gst)) return { mismatch: null };
+    return { mismatch: { kind: "amounts", linesCents: amounts } };
   }
   const linesGst = sum(lines.gst);
   const linesTotal = sum(lines.ex) + linesGst;
-  return linesTotal !== total ? { kind: "total", linesCents: linesTotal } : { kind: "gst", linesCents: linesGst };
+  return { mismatch: linesTotal !== total ? { kind: "total", linesCents: linesTotal } : { kind: "gst", linesCents: linesGst } };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

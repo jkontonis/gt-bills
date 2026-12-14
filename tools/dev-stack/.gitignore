@@ -1,0 +1,4 @@
+# the downloaded PostgREST binary
+.bin/
+# only if DEV_STACK_DATA is pointed back inside this folder (by default the data lives outside the project)
+.data/

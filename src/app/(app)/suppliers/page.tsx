@@ -48,7 +48,12 @@ export default async function SuppliersPage({ searchParams }: { searchParams: Pr
   if (!email) redirect("/login");
   if (!staff || !staff.active) redirect("/not-staff");
 
-  const [allSettings, sync] = await loading;
+  const [allSettings, read] = await loading;
+  // What Reckon said when a copy failed is for admins (the same rule as GET /api/reckon/status); other staff are told
+  // only that it did not finish.
+  const sync: SyncState | null = read && read.lastSyncError?.trim() && staff.role !== "admin"
+    ? { ...read, lastSyncError: "An admin can see what went wrong, in Settings." }
+    : read;
   const coding: Record<string, SupplierCoding> = {};
   for (const s of allSettings) {
     const c = codingOf(s);

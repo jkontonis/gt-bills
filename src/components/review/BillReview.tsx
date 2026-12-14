@@ -11,7 +11,8 @@
  *   LinesTable         one line or every line, the lines, and whether they add up
  *   IssuesPanel        Must fix / Please confirm, from the server's checks
  *   ActionsBar         Discard, Save, Approve, Approve and next
- *   StatusNotice       where the bill is up to when it is not simply waiting to be checked
+ *   StatusNotice       where the bill is up to when it is not simply waiting to be checked; for a send Reckon never
+ *                      confirmed it offers "Check with Reckon again" and, to an admin, "Mark as not sent" (NotSentDialog)
  *   BillSummary        the bill read-only (approved, with Reckon, in Reckon, discarded)
  *   ActivityTimeline   what has happened to it
  *

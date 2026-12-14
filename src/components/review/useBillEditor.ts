@@ -32,12 +32,12 @@ import { isInFlight } from "@/lib/status";
 import type { BillStatus, BillWithLines, Issue, LineMode, ReckonSupplier, ReckonTaxCode } from "@/lib/types";
 import {
   balanceOf, blankLine, cleanText, draftFromBill, firstLineWithoutAmount, headerPatch, linesChanged, MAX_REF_LENGTH, sameAsSent, sameContent,
-  sameLine, sameLines, tickedCodes, ticksThatStand, toNewLines, withGstSettled, withLineChange, withTypedGst,
+  sameLine, sameLines, tickedCodes, ticksThatStand, toNewLines, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
   type Balance, type BillDraft, type DraftField, type LineChange, type LineDraft,
 } from "./editorModel";
 import { FIELD_ID, focusById, lineFieldId, targetIdFor } from "./focus";
 
-export type Busy = "save" | "approve" | "approve-next" | "rebuild" | "supplier" | "discard" | "unapprove" | "restore" | "reload";
+export type Busy = "save" | "approve" | "approve-next" | "rebuild" | "supplier" | "discard" | "unapprove" | "restore" | "reload" | "recheck" | "give-up";
 
 /** The lines that were on screen before they were rebuilt, kept so the person can have them back. */
 interface EarlierLines {
@@ -71,6 +71,7 @@ type Action =
   | { type: "line"; key: string; change: LineChange; taxCodes: readonly ReckonTaxCode[] }
   | { type: "lineGst"; key: string; cents: number | null }
   | { type: "lineGstLeft"; key: string; taxCodes: readonly ReckonTaxCode[] }
+  | { type: "gstSettled"; from: BillDraft; draft: BillDraft }
   | { type: "addLine"; line: LineDraft }
   | { type: "removeLine"; key: string }
   | { type: "putLinesBack" }
@@ -149,6 +150,10 @@ function reducer(state: State, action: Action): State {
 
     case "lineGstLeft":
       return changeLine(state, action.key, (l) => withGstSettled(l, action.taxCodes));
+
+    case "gstSettled":
+      // worked out just before sending (see `settle` in the hook): only for the very draft it was worked out from
+      return state.draft === action.from ? { ...state, draft: action.draft, linesTouched: true } : state;
 
     case "addLine":
       return withLines(state, [...state.draft.lines, action.line]);
@@ -245,6 +250,25 @@ function reducer(state: State, action: Action): State {
   }
 }
 
+/** What to tell the person once Reckon has been asked about an unconfirmed send, from where the bill now stands. */
+function afterRecheck(status: BillStatus, giveUp: boolean): { kind: "ok" | "info"; text: string } {
+  switch (status) {
+    case "posted":
+      return { kind: "ok", text: "Reckon has this bill, so it is now marked In Reckon. Nothing was sent again." };
+    case "post_failed":
+      return giveUp
+        ? { kind: "ok", text: "Marked as not sent. Check it over, then approve it again to send it." }
+        : { kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. Check it over, then approve it again to send it." };
+    case "post_unknown":
+    case "posting":
+      return giveUp
+        ? { kind: "info", text: "This bill is still with Reckon, so it was not marked as not sent. Try again in a few minutes." }
+        : { kind: "info", text: "Reckon does not show this bill yet. It may still be working on it, so the app keeps checking and will not send it twice." };
+    default:
+      return { kind: "info", text: "This bill has moved on since this page was opened. It is shown as it stands now." };
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 
 export interface EditorOptions {
@@ -316,6 +340,12 @@ export interface BillEditor {
   discard: (reason: string) => Promise<boolean>;
   unapprove: () => Promise<void>;
   restore: () => Promise<void>;
+  /**
+   * For a bill whose send Reckon never confirmed: looks in Reckon for it now. With `giveUp` (admins only) the app also
+   * stops waiting, so unless Reckon turns out to have the bill it is marked as not sent and can be sent again.
+   * Answers true when Reckon was asked and the bill is shown as it now stands; false when that failed (already said).
+   */
+  recheck: (giveUp: boolean) => Promise<boolean>;
   /** Asked for by the person: fetches the bill again and replaces whatever is on screen with it. */
   reload: () => Promise<void>;
   /** Fetches the bill again quietly and takes in what is safe to (the history, a fresh link to the document). Never fails loudly. */
@@ -523,8 +553,24 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
     return `Line ${empty + 1} has no amount. Enter it, or remove the line.`;
   }, []);
 
-  const save = useCallback(async () => {
+  /**
+   * Works out any GST box that was emptied and not yet left, exactly as leaving the box does, and answers the state
+   * with that done (the same state when there was nothing to work out). Saving from the keyboard does not take the
+   * cursor out of the box, and an empty box must never be stored as "no GST" by accident.
+   */
+  const settle = useCallback((): State => {
     const s = latest.current;
+    const draft = withEveryGstSettled(s.draft, taxCodes);
+    if (draft === s.draft) return s;
+    dispatch({ type: "gstSettled", from: s.draft, draft });
+    const next: State = { ...s, draft, linesTouched: true };
+    latest.current = next; // what the reducer is about to hold, for anything else that reads it before the next draw
+    return next;
+  }, [taxCodes]);
+
+  const save = useCallback(async () => {
+    if (lock.current) return;
+    const s = settle();
     if (!isReviewable(s.detail.bill.status) || s.stale || !isDirty(s)) return;
     const trouble = linesChanged(s.draft, s.base) ? lineTrouble(s) : null;
     if (trouble) {
@@ -547,14 +593,21 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
     });
     // the history, and which other bills share this Ref No., may have changed with the save
     if (saved) void quietReload();
-  }, [id, run, fail, toast, lineTrouble, quietReload]);
+  }, [id, run, fail, toast, lineTrouble, quietReload, settle]);
 
   const blocker = useRef(approveBlocker);
   useEffect(() => { blocker.current = approveBlocker; });
 
   const approve = useCallback(async (thenNext: boolean) => {
-    const s = latest.current;
-    if (!isReviewable(s.detail.bill.status) || lock.current) return;
+    const before = latest.current;
+    if (!isReviewable(before.detail.bill.status) || lock.current) return;
+    const s = settle();
+    if (s !== before) {
+      // The keyboard shortcut was pressed inside an emptied GST box. The figure has just been worked out, so whether
+      // the bill can be approved has changed too: show the person the figure and let them press again.
+      toast({ kind: "info", text: "The GST box that was left empty has been worked out from the line's tax code. Check it, then approve again." });
+      return;
+    }
     if (blocker.current) {
       // the buttons are switched off while this is set; the keyboard shortcut still lands here, so say why
       toast({ kind: "info", text: blocker.current.text });
@@ -609,7 +662,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
         }, 60);
       }
     });
-  }, [id, run, fail, toast, router, fetchDetail, quietReload]);
+  }, [id, run, fail, toast, router, fetchDetail, quietReload, settle]);
 
   // ----- rebuilding the lines (a different supplier, or the other way of coding) ---------------------------------------
   /**
@@ -741,6 +794,32 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
   const unapprove = useCallback(() => move("unapprove", "unapprove", "Back to checking. Change what you need to, then approve it again."), [move]);
   const restore = useCallback(() => move("restore", "restore", "Restored. It is waiting to be checked again."), [move]);
 
+  const recheck = useCallback(async (giveUp: boolean): Promise<boolean> => {
+    let done = false;
+    await run(giveUp ? "give-up" : "recheck", async () => {
+      try {
+        const res = await api<SaveBillResponse | undefined>(`/api/bills/${id}/recheck`, { method: "POST", body: giveUp ? { give_up: true } : {} });
+        let now: BillStatus;
+        if (res && res.bill) {
+          dispatch({ type: "moved", bill: res.bill, issues: res.issues ?? [] });
+          now = res.bill.status;
+        } else {
+          const fresh = await fetchDetail();
+          dispatch({ type: "loaded", detail: fresh });
+          now = fresh.bill.status;
+        }
+        done = true;
+        toast(afterRecheck(now, giveUp));
+        router.refresh(); // the history, and the counts in the page frame
+      } catch (e) {
+        fail(e);
+        // settled by someone else, or by the app itself, in the meantime perhaps: show where the bill really is
+        void quietReload();
+      }
+    });
+    return done;
+  }, [id, run, fail, toast, router, fetchDetail, quietReload]);
+
   const reload = useCallback(async () => {
     await run("reload", async () => {
       try {
@@ -760,7 +839,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
     supplierId: state.choosing ?? draft.supplier_list_id,
     supplierName, question,
     setField, changeLine, typeLineGst, leaveLineGst, addLine, removeLine, tick, focusIssue,
-    save, approve, chooseMode, chooseSupplier, answerQuestion, putLinesBack, forgetEarlierLines, discard, unapprove, restore, reload,
+    save, approve, chooseMode, chooseSupplier, answerQuestion, putLinesBack, forgetEarlierLines, discard, unapprove, restore, recheck, reload,
     refresh: quietReload,
   };
 }

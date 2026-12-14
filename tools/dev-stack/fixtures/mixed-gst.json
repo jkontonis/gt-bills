@@ -1,0 +1,97 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Wattle Creek Growers Pty Ltd",
+      "supplier_abn": "42 600 100 200",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "WCG-7731",
+      "invoice_date_printed": "08/12/2026",
+      "invoice_date": "2026-12-08",
+      "due_date_printed": "22/12/2026",
+      "due_date": "2026-12-22",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 33577.8,
+      "gst_total": 185.5,
+      "total_inc_gst": 33763.3,
+      "amount_due": null,
+      "bank_bsb": "083-910",
+      "bank_account": "55 201 7734",
+      "lines": [
+        {
+          "description": "Live broilers, shed 4",
+          "product_code": "LB-S4",
+          "quantity": 12480,
+          "unit": "kg",
+          "unit_price": 1.42,
+          "amount": 17721.6,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "gst_free"
+        },
+        {
+          "description": "Live broilers, shed 6",
+          "product_code": "LB-S6",
+          "quantity": 9860,
+          "unit": "kg",
+          "unit_price": 1.42,
+          "amount": 14001.2,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "gst_free"
+        },
+        {
+          "description": "Catching crew",
+          "product_code": "CATCH",
+          "quantity": 2,
+          "unit": "load",
+          "unit_price": 380,
+          "amount": 760,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Live haul cartage",
+          "product_code": "HAUL",
+          "quantity": 2,
+          "unit": "load",
+          "unit_price": 450,
+          "amount": 900,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Module wash and sanitise",
+          "product_code": "WASH",
+          "quantity": 2,
+          "unit": "ea",
+          "unit_price": 85,
+          "amount": 170,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Weighbridge docket fee",
+          "product_code": "WBF",
+          "quantity": 2,
+          "unit": "ea",
+          "unit_price": 12.5,
+          "amount": 25,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

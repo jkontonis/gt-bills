@@ -204,14 +204,16 @@ function RawBox({ title, text, empty }: { title: string; text: string | null; em
 
   return (
     <div className="min-w-0">
-      <div className="flex items-center justify-between gap-2 mb-1">
+      <div className="relative flex items-center justify-between gap-2 mb-1">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">{title}</h3>
         {text && (
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()}>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()} aria-label={`Copy ${title.toLowerCase()}`}>
             {copied === "yes" ? <Check size={14} className="text-ok" aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-            <span role="status" aria-live="polite">{copied === "yes" ? "Copied" : copied === "failed" ? "Could not copy: select the text instead" : "Copy"}</span>
+            {copied === "yes" ? "Copied" : copied === "failed" ? "Could not copy: select the text instead" : "Copy"}
           </button>
         )}
+        {/* said aloud by a screen reader; kept outside the button so the button keeps its name */}
+        <span className="sr-only" role="status" aria-live="polite">{copied === "yes" ? "Copied." : copied === "failed" ? "Could not copy. Select the text instead." : ""}</span>
       </div>
       {text ? (
         <pre tabIndex={0} className="font-mono text-xs leading-relaxed text-ink-2 bg-bg-2 border border-line rounded-md p-3 max-h-80 overflow-auto whitespace-pre-wrap break-all">{text}</pre>

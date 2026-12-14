@@ -1,0 +1,30 @@
+{
+  "invoices": [
+    {
+      "kind": "statement",
+      "kind_note": "statement of account",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Mallee Transport & Logistics Pty Ltd",
+      "supplier_abn": "43 111 222 333",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "",
+      "invoice_date_printed": "01/12/2026",
+      "invoice_date": "2026-12-01",
+      "due_date_printed": "",
+      "due_date": "",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": null,
+      "gst_total": null,
+      "total_inc_gst": null,
+      "amount_due": null,
+      "bank_bsb": "",
+      "bank_account": "",
+      "lines": [],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

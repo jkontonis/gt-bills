@@ -1,0 +1,64 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Ironbark Packaging Supplies Pty Ltd",
+      "supplier_abn": "18 087 654 321",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "INV-20418",
+      "invoice_date_printed": "06/12/2026",
+      "invoice_date": "2026-12-06",
+      "due_date_printed": "05/01/2027",
+      "due_date": "2027-01-05",
+      "po_number": "PO 4471",
+      "currency": "",
+      "subtotal_ex_gst": 1705.2,
+      "gst_total": 170.52,
+      "total_inc_gst": 1875.72,
+      "amount_due": null,
+      "bank_bsb": "063-245",
+      "bank_account": "1045 8832",
+      "lines": [
+        {
+          "description": "Carton 15kg, waxed",
+          "product_code": "CTN15W",
+          "quantity": 400,
+          "unit": "ea",
+          "unit_price": 1.85,
+          "amount": 740,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Poly liner bags 600 x 900",
+          "product_code": "PLB6090",
+          "quantity": 20,
+          "unit": "ctn",
+          "unit_price": 42.5,
+          "amount": 850,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Carton tape 48mm clear",
+          "product_code": "TAPE48",
+          "quantity": 36,
+          "unit": "roll",
+          "unit_price": 3.2,
+          "amount": 115.2,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

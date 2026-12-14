@@ -1,0 +1,30 @@
+# Local stack
+
+Runs the app on your own machine with stand-ins for Supabase, Anthropic and Reckon. No Docker, no accounts, no real keys.
+
+1. Once: install PostgreSQL 16 and Node 20 or later, run `npm install`, then `cp .env.local.example .env.local`.
+2. `tools/dev-stack/start.sh` starts Postgres with the app's schema, PostgREST, the Supabase gateway and the fake Anthropic API. The first run downloads PostgREST (pinned and checksummed in `dev.env`).
+3. `npm run mock:reckon` in a second terminal starts the pretend Reckon on port 4010.
+4. `npm run dev` in a third terminal, then open http://localhost:3000.
+5. Sign in as `admin@gtbills.test` (admin) or `user@gtbills.test` (ordinary user). No email is sent: the code is always `000000`.
+6. In Settings, connect Reckon (the mock signs you straight in), then use company file `Q:\Mock Company.QBW`, username `GT Bills`, password `mock-file-password`, and copy the lists.
+7. Upload any PDF from `tools/dev-stack/fixtures/`. The fake reader answers with the reading of the same name; any other file gets the `simple-gst` reading.
+8. `tools/dev-stack/status.sh` says what is running and where the data and logs are; `stop.sh` stops it all; `reset.sh` wipes the database and stored files and starts again.
+9. If `echo $ANTHROPIC_BASE_URL` prints anything, start the app as `ANTHROPIC_BASE_URL=http://127.0.0.1:54340 ANTHROPIC_API_KEY=dev npm run dev`. Next.js will not let `.env.local` replace a variable your shell already has.
+10. After changing `supabase/schema.sql`, run `start.sh` again: it applies the schema again every time.
+
+## Checks
+
+- `node tools/dev-stack/smoke.mjs` checks the stack on its own: sign-in cookie, sign-in link, who can read and write what, file upload, signed links.
+- `tools/dev-stack/test-repo.sh` runs `tests/repo/supabase.test.ts` against a throwaway second database (`gtbills_test`, PostgREST on 54331) and drops it afterwards.
+- `node tools/dev-stack/app-check.mjs --full` drives the running app end to end: sign in, connect Reckon, read every fixture, approve one bill and send it to the mock. Add `--app http://localhost:3001` if the app is on another port.
+- `node tools/dev-stack/mint-session.mjs [email]` prints a signed-in cookie for scripts and curl.
+
+## Good to know
+
+- Ports: gateway 54321 (the "Supabase URL"), Postgres 54322 (user `postgres`, password `postgres`, database `gtbills`), PostgREST 54330, fake Anthropic 54340.
+- The database, uploads and logs live outside the project (`~/.local/state/gt-bills-dev-stack`, or `/var/tmp/gt-bills-dev-stack` when run as root). Inside the project, every database write makes `npm run dev` rebuild and some requests fail. Set `DEV_STACK_DATA` to move it.
+- To rehearse failures, upload a file named `busy.pdf` (Anthropic overloaded), `refusal.pdf` or `garbled.pdf`.
+- `node tools/dev-stack/make-fixtures.mjs --date 2027-03-01` rewrites the fixtures with later dates when the sample invoices start to look overdue.
+- Scheduled jobs (`supabase/cron.sql`) are not installed locally. Call `/api/cron` yourself with the header `Authorization: Bearer <CRON_SECRET from .env.local>`.
+- Another PostgREST version: change `POSTGREST_VERSION` and its checksum in `dev.env`. To use one you already have, set `POSTGREST_BIN`.

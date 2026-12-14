@@ -1,0 +1,422 @@
+/**
+ * The routes with the real modules underneath them, talking over real HTTP to the mock of Reckon on this machine with
+ * the fake company file behind it: an admin connects through Reckon's sign-in, picks the company file and copies the
+ * lists; a bill is read, checked, approved and sent; a send whose answer is lost is settled by the recheck route.
+ * Only three things are stand-ins: who is signed in, the database (the in-memory Repo) and the AI reader.
+ * Nothing here leaves this machine.
+ */
+import { randomUUID } from "node:crypto";
+import { get } from "node:http";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const h = vi.hoisted(() => ({
+  who: { staff: null, email: null } as { staff: unknown; email: string | null },
+  ctx: null as unknown as import("@/lib/app/ctx").Ctx,
+  store: null as unknown as import("../service/helpers").MemoryStore,
+  reader: null as unknown as import("../service/helpers").FakeReader,
+}));
+
+vi.mock("@/lib/supabase/server", () => ({
+  currentStaff: async () => h.who,
+  supabaseAdmin: () => {
+    throw new Error("there is no database in this test");
+  },
+  supabaseServer: async () => {
+    throw new Error("there is no database in this test");
+  },
+}));
+vi.mock("@/lib/app/ctx", () => ({ serverCtx: () => h.ctx }));
+vi.mock("@/lib/intake", async (original) => {
+  const real = await original<typeof import("@/lib/intake")>();
+  return {
+    ...real,
+    supabaseDocStore: () => h.store,
+    readDocumentIntoBills: (ctx: Parameters<typeof real.readDocumentIntoBills>[0], store: Parameters<typeof real.readDocumentIntoBills>[1], id: string, staffId: string) =>
+      real.readDocumentIntoBills(ctx, store, id, staffId, { read: h.reader.read }),
+  };
+});
+
+import { POST as approveRoute } from "@/app/api/bills/[id]/approve/route";
+import { POST as recheckRoute } from "@/app/api/bills/[id]/recheck/route";
+import { GET as getBillRoute } from "@/app/api/bills/[id]/route";
+import { POST as cronRoute } from "@/app/api/cron/route";
+import { POST as readRoute } from "@/app/api/documents/[id]/read/route";
+import { POST as registerRoute } from "@/app/api/documents/route";
+import { GET as callbackRoute } from "@/app/api/reckon/callback/route";
+import { GET as connectRoute } from "@/app/api/reckon/connect/route";
+import { PUT as connectionRoute } from "@/app/api/reckon/connection/route";
+import { POST as disconnectRoute } from "@/app/api/reckon/disconnect/route";
+import { GET as filesRoute } from "@/app/api/reckon/files/route";
+import { GET as logRoute } from "@/app/api/reckon/log/route";
+import { OAUTH_COOKIE } from "@/app/api/reckon/oauthCookie";
+import { POST as postRoute } from "@/app/api/reckon/post/route";
+import { GET as statusRoute } from "@/app/api/reckon/status/route";
+import { POST as suppliersRoute } from "@/app/api/reckon/suppliers/route";
+import { POST as syncRoute } from "@/app/api/reckon/sync/route";
+import { POST as testRoute } from "@/app/api/reckon/test/route";
+import { POST as tickRoute } from "@/app/api/reckon/tick/route";
+import { PUT as putSupplierRoute } from "@/app/api/suppliers/[listId]/route";
+import type {
+  BillDetail,
+  CompanyFilesResponse,
+  CreateSupplierResponse,
+  PostBillsResponse,
+  ReadDocumentResponse,
+  ReckonLogResponse,
+  ReckonStatusResponse,
+  RegisterDocumentResponse,
+  SaveBillResponse,
+  SyncResponse,
+  TestConnectionResponse,
+  TickResponse,
+} from "@/lib/api/types";
+import { sendOnce } from "@/lib/reckon/client";
+import { FakeCompanyFile } from "@/lib/reckon/mock/company";
+import { startMockReckon, type MockReckon } from "@/lib/reckon/mock/server";
+import { createMemoryRepo, memoryStaff, type MemoryRepo } from "@/lib/repo/memory";
+import type { Staff } from "@/lib/types";
+import { BUSINESS, NOW, bytes, exLine, fakeReader, invoice, memoryStore } from "../service/helpers";
+import { SITE, params, read, refused, request, signedInAs } from "./helpers";
+
+const MALLEE = "Mallee Transport & Logistics";
+const FREIGHT_IN = "Freight:Inbound";
+const CRON_SECRET = "a-long-secret-only-the-scheduled-jobs-know";
+
+let mock: MockReckon;
+let company: FakeCompanyFile;
+let repo: MemoryRepo;
+let staff: Staff;
+let admin: Staff;
+let fileNumber = 0;
+/** When set, Reckon enters the next bill it is sent and the answer is lost on the way back. */
+let loseAnswerToNextBill = false;
+
+beforeEach(async () => {
+  loseAnswerToNextBill = false;
+  vi.stubEnv("SECRETS_KEY", Buffer.alloc(32, 7).toString("base64"));
+  vi.stubEnv("CRON_SECRET", CRON_SECRET);
+  let now = NOW.getTime();
+  const clock = () => new Date((now += 1000)); // every look at the clock is a second later, so rows made in turn sort in turn
+  company = new FakeCompanyFile({}, { now: clock });
+  mock = await startMockReckon({ process: (qbxml) => company.process(qbxml), redirectUris: [`${SITE}/api/reckon/callback`] });
+  repo = createMemoryRepo({ now: clock });
+  staff = memoryStaff("Mary Office");
+  admin = memoryStaff("John Owner", { role: "admin" });
+  repo._state.staff.push(staff, admin);
+  h.ctx = {
+    repo,
+    now: clock,
+    env: {
+      RECKON_API_BASE: mock.apiBase,
+      RECKON_IDENTITY_BASE: mock.identityBase,
+      RECKON_CLIENT_ID: mock.config.clientId,
+      RECKON_CLIENT_SECRET: mock.config.clientSecret,
+      RECKON_REDIRECT_URI: mock.config.redirectUri,
+      RECKON_SUBSCRIPTION_KEY: mock.config.subscriptionKey,
+      BUSINESS_NAME: BUSINESS,
+    },
+    // the app's own send-once sender, with a hook so a test can lose the answer to one particular request
+    fetchImpl: (input, init) => {
+      if (loseAnswerToNextBill && typeof init?.body === "string" && init.body.includes("BillAddRq")) {
+        loseAnswerToNextBill = false;
+        mock.setBehaviour({ dropResponse: true });
+      }
+      return sendOnce(input, init);
+    },
+    newId: () => randomUUID(),
+  };
+  h.store = memoryStore();
+  h.reader = fakeReader([]);
+  h.who = signedInAs(admin);
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(async () => {
+  await mock.close();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+/** Where the mock of Reckon's sign-in page sends the browser (it approves straight away, as if "Allow" was clicked). */
+const reckonSendsBrowserTo = (url: string) =>
+  new Promise<URL>((resolve, reject) => {
+    get(url, (res) => {
+      res.resume();
+      if (res.statusCode !== 302 || !res.headers.location) reject(new Error(`the mock's sign-in page answered ${res.statusCode}`));
+      else resolve(new URL(res.headers.location));
+    }).on("error", reject);
+  });
+
+/** The first half of a sign-in: the app sends the browser to Reckon, and Reckon sends it back. */
+async function startSignIn(): Promise<{ cookie: string; back: URL }> {
+  const begun = await connectRoute(request("GET", "/api/reckon/connect"));
+  expect(begun.status).toBe(302);
+  const cookie = begun.headers.getSetCookie().find((c) => c.startsWith(`${OAUTH_COOKIE}=`))!.split(";")[0];
+  const back = await reckonSendsBrowserTo(begun.headers.get("location")!);
+  expect(back.origin + back.pathname).toBe(`${SITE}/api/reckon/callback`);
+  return { cookie, back };
+}
+
+const finishSignIn = (search: string, cookie: string) => callbackRoute(request("GET", `/api/reckon/callback${search}`, { headers: { cookie } }));
+const tokenSwaps = () => mock.calls.filter((c) => c.method === "POST" && c.path.toLowerCase() === "/connect/token").length;
+const sendsToReckon = () => mock.calls.filter((c) => c.method === "POST" && c.path.toLowerCase() === "/rah/v4").length;
+
+/** Everything an admin does in Settings before the first bill can be sent, through the routes. */
+async function connectAndCopyLists(): Promise<SyncResponse> {
+  const { cookie, back } = await startSignIn();
+  const done = await finishSignIn(back.search, cookie);
+  expect(done.headers.get("location")).toBe(`${SITE}/settings?reckon=connected`);
+  const saved = await connectionRoute(
+    request("PUT", "/api/reckon/connection", { body: { file_path: mock.file.filePath, file_username: mock.file.username, file_password: mock.file.password } }),
+  );
+  expect(saved.status).toBe(204);
+  const synced = await syncRoute(request("POST", "/api/reckon/sync"));
+  expect(synced.status).toBe(200);
+  return read<SyncResponse>(synced);
+}
+
+/** Mallee's freight invoice for $110.00, read from an uploaded file and approved, all through the routes. */
+async function approvedFreightBill(invoiceNumber: string): Promise<string> {
+  const refData = await repo.getRefData();
+  const mallee = refData.suppliers.find((s) => s.name === MALLEE)!;
+  const freight = refData.accounts.find((a) => a.full_name === FREIGHT_IN)!;
+  const coded = await putSupplierRoute(request("PUT", `/api/suppliers/${mallee.list_id}`, { body: { default_account_list_id: freight.list_id } }), params({ listId: mallee.list_id }));
+  expect(coded.status).toBe(200);
+
+  const content = bytes(`%PDF-1.4 ${invoiceNumber} ${++fileNumber}`);
+  const path = h.store.put(content, `${invoiceNumber}.pdf`);
+  const registered = await registerRoute(request("POST", "/api/documents", { body: { storage_path: path, file_name: `${invoiceNumber}.pdf`, content_type: "application/pdf", size_bytes: content.length } }));
+  expect(registered.status).toBe(201);
+  const { document } = await read<RegisterDocumentResponse>(registered);
+
+  h.reader = fakeReader([
+    invoice({
+      supplier_name: `${MALLEE} Pty Ltd`,
+      supplier_abn: null,
+      bill_to_name: BUSINESS,
+      invoice_number: invoiceNumber,
+      subtotal_ex_gst: 100,
+      gst_total: 10,
+      total_inc_gst: 110,
+      lines: [exLine({ description: "Freight, Mildura to Flemington", amount: 100, amount_includes_gst: false, gst_treatment: "taxable" })],
+    }),
+  ]);
+  const wasRead = await readRoute(request("POST", `/api/documents/${document.id}/read`), params({ id: document.id }));
+  expect(wasRead.status).toBe(200);
+  const [id] = (await read<ReadDocumentResponse>(wasRead)).bill_ids;
+
+  const detail = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
+  expect(detail.bill.supplier_list_id).toBe(mallee.list_id);
+  expect(detail.issues.filter((i) => i.level === "error")).toEqual([]);
+  const acknowledged = detail.issues.filter((i) => i.level === "warning").map((i) => i.code);
+  const approved = await approveRoute(request("POST", `/api/bills/${id}/approve`, { body: { version: detail.bill.version, patch: {}, acknowledged } }), params({ id }));
+  expect(approved.status).toBe(200);
+  expect((await read<SaveBillResponse>(approved)).bill.status).toBe("approved");
+  return id;
+}
+
+const post = (ids: string[]) => postRoute(request("POST", "/api/reckon/post", { body: { bill_ids: ids } }));
+const billStatus = async (id: string) => (await repo.getBill(id))!.status;
+
+// ---------------------------------------------------------------------------------------------------------------------
+describe("connecting to Reckon through the routes", () => {
+  it("signs in at Reckon, stores the sign-in encrypted, and reports the app as connected", async () => {
+    const before = await read<ReckonStatusResponse>(await statusRoute(request("GET", "/api/reckon/status")));
+    expect(before).toMatchObject({ configured: true, missing_env: [], connected: false, has_file_password: false });
+
+    const { cookie, back } = await startSignIn();
+    expect(back.searchParams.get("code")).toBeTruthy();
+    const done = await finishSignIn(back.search, cookie);
+    expect(done.headers.get("location")).toBe(`${SITE}/settings?reckon=connected`);
+    expect(tokenSwaps()).toBe(1);
+
+    const conn = await repo.getConnection();
+    expect(conn.connected_by).toBe(admin.id);
+    expect(conn.refresh_token_enc).toBeTruthy();
+    expect(conn.access_token_enc).toBeTruthy();
+    const after = await read<ReckonStatusResponse>(await statusRoute(request("GET", "/api/reckon/status")));
+    expect(after.connected).toBe(true);
+    expect(JSON.stringify(after)).not.toContain(conn.refresh_token_enc!);
+  });
+
+  it("does not swap Reckon's code for tokens when the state is not the one this browser was given", async () => {
+    const { cookie, back } = await startSignIn();
+    const forged = new URL(back);
+    forged.searchParams.set("state", "state-from-someone-else");
+    const refusedSignIn = await finishSignIn(forged.search, cookie);
+    expect(new URL(refusedSignIn.headers.get("location")!).searchParams.get("reckon_error")).toMatch(/did not match the sign-in this browser started/);
+
+    // a cookie from one sign-in does not let another sign-in's answer through either
+    const second = await startSignIn();
+    const crossed = await finishSignIn(second.back.search, cookie);
+    expect(new URL(crossed.headers.get("location")!).searchParams.get("reckon_error")).toMatch(/did not match/);
+
+    expect(tokenSwaps()).toBe(0);
+    expect((await repo.getConnection()).refresh_token_enc).toBeNull();
+  });
+
+  it("says so in a sentence when Reckon will not accept the code a second time", async () => {
+    const { cookie, back } = await startSignIn();
+    await finishSignIn(back.search, cookie);
+    await disconnectRoute(request("POST", "/api/reckon/disconnect"));
+    const again = await finishSignIn(back.search, cookie); // the browser's Back button, or a replayed link
+    const sentence = new URL(again.headers.get("location")!).searchParams.get("reckon_error") ?? "";
+    expect(sentence).toMatch(/^[A-Z][\s\S]*\.$/);
+    expect(sentence).not.toMatch(/invalid_grant|\b400\b/);
+    expect((await repo.getConnection()).refresh_token_enc).toBeNull();
+  });
+
+  it("lists the company files, saves the one chosen, proves the details work and copies the lists", async () => {
+    const { cookie, back } = await startSignIn();
+    await finishSignIn(back.search, cookie);
+
+    const files = await read<CompanyFilesResponse>(await filesRoute(request("GET", "/api/reckon/files")));
+    expect(files.files.length).toBeGreaterThan(0);
+    for (const file of files.files) expect(file).toEqual({ name: expect.any(String), path: expect.any(String) });
+
+    // nothing can be asked of the company file until its details are in: both say so in the answer itself
+    const tooSoon = await testRoute(request("POST", "/api/reckon/test"));
+    expect(tooSoon.status).toBe(200);
+    expect(await read<TestConnectionResponse>(tooSoon)).toMatchObject({ ok: false, company_name: null, message: expect.stringMatching(/company file details have not all been entered/) });
+    const notYet = await syncRoute(request("POST", "/api/reckon/sync"));
+    expect(notYet.status).toBe(200);
+    expect(await read<SyncResponse>(notYet)).toMatchObject({ ok: false, pending: false, counts: null, message: expect.stringMatching(/company file details have not all been entered/) });
+    expect(sendsToReckon()).toBe(0);
+
+    const bad = await refused(await connectionRoute(request("PUT", "/api/reckon/connection", { body: { file_path: "Books", file_username: mock.file.username, file_password: mock.file.password } })), 400);
+    expect(bad.code).toBe("invalid_input");
+    expect(bad.error).toMatch(/\.QBW/);
+
+    const saved = await connectionRoute(
+      request("PUT", "/api/reckon/connection", { body: { file_path: mock.file.filePath, file_username: mock.file.username, file_password: mock.file.password } }),
+    );
+    expect(saved.status).toBe(204);
+    const conn = await repo.getConnection();
+    expect(conn.file_password_enc).toBeTruthy();
+    expect(conn.file_password_enc).not.toContain(mock.file.password);
+
+    const tested = await read<TestConnectionResponse>(await testRoute(request("POST", "/api/reckon/test")));
+    expect(tested.ok).toBe(true);
+    expect(tested.company_name).toBeTruthy();
+
+    h.who = signedInAs(staff); // refreshing the lists is open to whoever is checking bills
+    const synced = await read<SyncResponse>(await syncRoute(request("POST", "/api/reckon/sync")));
+    expect(synced).toMatchObject({ ok: true, pending: false });
+    const lists = await repo.getRefData({ includeInactive: true });
+    expect(synced.counts).toEqual({ suppliers: lists.suppliers.length, accounts: lists.accounts.length, taxCodes: lists.taxCodes.length, items: lists.items.length, classes: lists.classes.length });
+    expect(lists.suppliers.map((s) => s.name)).toContain(MALLEE);
+    expect(lists.suppliers.length).toBe(company.vendors.length);
+
+    const status = await read<ReckonStatusResponse>(await statusRoute(request("GET", "/api/reckon/status")));
+    expect(status).toMatchObject({ connected: true, has_file_password: true, file_username: null, sync_in_progress: false });
+    expect(status.last_sync_at).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+describe("sending a bill through the routes", () => {
+  it("reads, approves and sends a bill, and Reckon holds it exactly once", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+    const id = await approvedFreightBill("MT-7781");
+
+    const response = await post([id]);
+    expect(response.status).toBe(200);
+    const { results } = await read<PostBillsResponse>(response);
+    expect(results).toEqual([{ bill_id: id, status: "posted", message: null }]);
+
+    expect(company.bills).toHaveLength(1);
+    const detail = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
+    expect(detail.bill.status).toBe("posted");
+    expect(detail.bill.reckon_txn_id).toBe(company.bills[0].txnId);
+    expect(detail.attempts).toHaveLength(1);
+
+    // asking again sends nothing more
+    const again = await read<PostBillsResponse>(await post([id]));
+    expect(again.results[0].status).toBe("posted");
+    expect(company.bills).toHaveLength(1);
+
+    const ticked = await read<TickResponse>(await tickRoute(request("POST", "/api/reckon/tick")));
+    expect(ticked).toEqual({ changed: 0, in_flight: 0 });
+  });
+
+  it("settles a send whose answer never arrived with the recheck route, without sending it twice", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+    const id = await approvedFreightBill("MT-7782");
+
+    loseAnswerToNextBill = true; // Reckon enters the bill, and the answer is lost on the way back
+    const { results } = await read<PostBillsResponse>(await post([id]));
+    expect(results[0].bill_id).toBe(id);
+    expect(results[0].status).toBe("post_unknown");
+    expect(results[0].message).toMatch(/[.]$/);
+    expect(company.bills).toHaveLength(1);
+    expect(await billStatus(id)).toBe("post_unknown");
+
+    // not sent again while nobody knows what happened to it
+    const sentSoFar = sendsToReckon();
+    const held = await read<PostBillsResponse>(await post([id]));
+    expect(held.results[0].status).toBe("post_unknown");
+    expect(company.bills).toHaveLength(1);
+
+    // giving up is an admin's call
+    expect((await refused(await recheckRoute(request("POST", `/api/bills/${id}/recheck`, { body: { give_up: true } }), params({ id })), 403)).code).toBe("admin_only");
+    expect(await billStatus(id)).toBe("post_unknown");
+
+    const rechecked = await recheckRoute(request("POST", `/api/bills/${id}/recheck`), params({ id }));
+    expect(rechecked.status).toBe(200);
+    const answer = await read<SaveBillResponse>(rechecked);
+    expect(answer.bill.status).toBe("posted");
+    expect(answer.bill.reckon_txn_id).toBe(company.bills[0].txnId);
+    expect(Array.isArray(answer.issues)).toBe(true);
+    expect(company.bills).toHaveLength(1);
+    expect(sendsToReckon()).toBeGreaterThan(sentSoFar); // the recheck asked Reckon; it did not send the bill again
+  });
+
+  it("adds a supplier to Reckon and to the app's list, and keeps secrets out of the log an admin can read", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+    const added = await suppliersRoute(request("POST", "/api/reckon/suppliers", { body: { name: "Flemington Ice Works" } }));
+    expect(added.status).toBe(201);
+    const { supplier } = await read<CreateSupplierResponse>(added);
+    expect(supplier.name).toBe("Flemington Ice Works");
+    expect(company.vendors.map((v) => v.name)).toContain("Flemington Ice Works");
+    expect((await repo.getSupplier(supplier.list_id))?.name).toBe("Flemington Ice Works");
+    expect(repo._state.events.some((e) => e.type === "supplier_created" && e.actor_id === staff.id)).toBe(true);
+
+    const twice = await refused(await suppliersRoute(request("POST", "/api/reckon/suppliers", { body: { name: "Flemington Ice Works" } })), 400);
+    expect(twice.code).toBe("invalid_input");
+    expect(twice.error).toMatch(/already a supplier called Flemington Ice Works/);
+    expect(company.vendors.filter((v) => v.name === "Flemington Ice Works")).toHaveLength(1);
+
+    expect((await refused(await logRoute(request("GET", "/api/reckon/log")), 403)).code).toBe("admin_only");
+    h.who = signedInAs(admin);
+    const log = await read<ReckonLogResponse>(await logRoute(request("GET", "/api/reckon/log")));
+    expect(log.entries.length).toBeGreaterThan(0);
+    const conn = await repo.getConnection();
+    const text = JSON.stringify(log);
+    for (const secret of [mock.file.password, mock.config.clientSecret, mock.config.subscriptionKey, conn.access_token_enc!, conn.refresh_token_enc!]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  it("refuses to send once the app is disconnected, and the scheduled job's door still answers", async () => {
+    await connectAndCopyLists();
+    const id = await approvedFreightBill("MT-7783");
+    expect((await disconnectRoute(request("POST", "/api/reckon/disconnect"))).status).toBe(204);
+
+    const body = await refused(await post([id]), 409);
+    expect(body.code).toBe("not_connected");
+    expect(await billStatus(id)).toBe("approved");
+    expect(company.bills).toHaveLength(0);
+
+    const job = (name: string) => cronRoute(request("POST", "/api/cron", { body: { job: name }, origin: null, headers: { authorization: `Bearer ${CRON_SECRET}` } }));
+    const ticked = await job("tick");
+    expect(ticked.status).toBe(200);
+    expect(await read(ticked)).toEqual({ job: "tick", tick: { changed: 0, in_flight: 0 } });
+    // the morning copy of the lists says why it could not run, in the answer the job's log keeps
+    const synced = await job("sync");
+    expect(synced.status).toBe(200);
+    expect(await read(synced)).toMatchObject({ job: "sync", tick: { changed: 0, in_flight: 0 }, sync: { ok: false, pending: false, counts: null, message: expect.stringMatching(/not connected to Reckon/) } });
+  });
+});

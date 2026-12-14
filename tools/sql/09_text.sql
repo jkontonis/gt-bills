@@ -99,6 +99,8 @@ end $$;
 -- checks record that the database itself would refuse them (with a message that names nothing).
 -- ---------------------------------------------------------------------------
 do $$
+declare
+  v_whole uuid;
 begin
   perform gt_test.act_as('service_role');
   perform gt_test.same(gt_test.state_of($q$select public.create_bill('{"doc_type":"bill","status":"needs_review","line_mode":"summary","acknowledged_warnings":[],"memo":"a\u0000b"}'::jsonb, '[]'::jsonb)$q$),
@@ -107,8 +109,11 @@ begin
                        '22P05', 'nor inside the stored reading');
   perform gt_test.same(gt_test.state_of($q$select public.create_bill('{"doc_type":"bill","status":"needs_review","line_mode":"summary","acknowledged_warnings":[],"memo":"a\ud83db"}'::jsonb, '[]'::jsonb)$q$),
                        '22P02', 'half of a two-part character cannot be stored');
-  perform gt_test.same((public.get_bill(public.create_bill('{"doc_type":"bill","status":"needs_review","line_mode":"summary","acknowledged_warnings":[],"memo":"ok 🐔"}'::jsonb, '[]'::jsonb)) ->> 'memo'),
-                       'ok ' || chr(128020), 'a whole two-part character is stored as it is');
+  -- (created in a statement of its own: get_bill is "stable", so it reads the database as it stood when the
+  --  statement calling it began, and would not see a bill created inside that same statement)
+  v_whole := public.create_bill('{"doc_type":"bill","status":"needs_review","line_mode":"summary","acknowledged_warnings":[],"memo":"ok 🐔","extraction":{"text":"ok 🐔"}}'::jsonb, '[]'::jsonb);
+  perform gt_test.same(public.get_bill(v_whole) ->> 'memo', 'ok ' || chr(128020), 'a whole two-part character is stored as it is');
+  perform gt_test.same(public.get_bill(v_whole) -> 'extraction' ->> 'text', 'ok ' || chr(128020), 'and so is one inside the stored reading');
   perform gt_test.act_as_owner();
 end $$;
 

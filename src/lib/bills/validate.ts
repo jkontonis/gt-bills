@@ -16,7 +16,7 @@ import { formatMoney, isCents } from "@/lib/money";
 import { formatQuantity } from "@/lib/reckon/qbxml";
 import { sameBusinessName } from "@/lib/text";
 import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierSettings } from "@/lib/types";
-import { readingMismatch, type ReadingMismatch } from "./derive";
+import { readingBearsOut, readingMismatch, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
 
 /** What the errors are worked out from: the bill itself, the lists copied from Reckon and the settings. */
@@ -278,9 +278,24 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
   const statedSubtotal = isCents(bill.subtotal_cents) ? bill.subtotal_cents : null;
   if (totalOk && statedGst !== null && statedSubtotal !== null && statedSubtotal + statedGst !== total) {
     const sums = `The subtotal (${formatMoney(statedSubtotal)}) plus the GST (${formatMoney(statedGst)}) comes to ${formatMoney(statedSubtotal + statedGst)}, but the total is ${formatMoney(total)}.`;
-    if (summary) {
-      // A summary bill's lines are built from the total and the GST, so they add up whatever those figures are. The
-      // subtotal is the one independent figure left to hold them against, and a disagreement cannot be waved through.
+    if (!summary) {
+      // entered line by line: the lines are held against the total and the GST below, so the subtotal is only a cross-check
+      warnings.push(warning("totals_inconsistent", `${sums} Check the three figures against the document.`, { field: "total_cents" }));
+    } else if (linesBearOut(bill, total, statedGst, ctx)) {
+      // A summary, but the invoice lines the reader saw add up to this total and this GST. They vouch for the two
+      // figures the bill is built from, which leaves the subtotal as the odd one out: usually freight or a levy added
+      // after it. That is for the reviewer to look at, not a reason to stop the bill.
+      warnings.push(
+        warning(
+          "totals_inconsistent",
+          `${sums} The lines read from the document do add up to the total and the GST, so it is most likely the subtotal that leaves something out (freight or a levy, say). Check the three figures against the document.`,
+          { field: "total_cents" },
+        ),
+      );
+    } else {
+      // A summary bill's lines are built from the total and the GST, so they add up whatever those figures are. With
+      // no invoice lines behind them, the subtotal is the one independent figure left to hold them against, and a
+      // disagreement cannot be waved through.
       errors.push(
         error(
           "totals_inconsistent",
@@ -288,8 +303,6 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
           { field: "total_cents" },
         ),
       );
-    } else {
-      warnings.push(warning("totals_inconsistent", `${sums} Check the three figures against the document.`, { field: "total_cents" }));
     }
   }
 
@@ -573,6 +586,15 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
   }
 
   return { errors, warnings };
+}
+
+/** True when the stored reading's lines add up to the bill's total and GST. Never throws: a reading that cannot be compared vouches for nothing. */
+function linesBearOut(bill: Bill, total: number, gst: number | null, ctx: BillCheckContext): boolean {
+  try {
+    return readingBearsOut(bill.extraction, { totalCents: total, gstCents: gst }, ctx);
+  } catch {
+    return false;
+  }
 }
 
 /** The stored reading's lines held against a summary bill's total and GST. Never throws: a reading that cannot be compared is itself something to look at. */

@@ -185,10 +185,13 @@ export async function applySyncResponses(ctx: Ctx, responses: QbxmlResponse[]): 
   const itemsRs = find("ItemQueryRs");
   const taxItemsRs = find("ItemSalesTaxQueryRs");
   let taxItems: ItemSalesTaxRet[] | null = null;
+  /** The tax items' own list came back whole, so a tax item that is not in it does not exist. */
+  let taxItemListWhole = false;
   for (const rs of [taxItemsRs, itemsRs]) {
     if (!answered(rs)) continue;
     try {
       taxItems = [...(taxItems ?? []), ...toItemSalesTaxes(rs)];
+      if (rs === taxItemsRs) taxItemListWhole = true;
     } catch (e) {
       console.error("applySyncResponses: the tax items could not be read", e instanceof Error ? e.message : e);
     }
@@ -200,13 +203,26 @@ export async function applySyncResponses(ctx: Ctx, responses: QbxmlResponse[]): 
     const item = byId ?? (wanted ? taxItems.find((t) => t.name.trim().toLowerCase() === wanted) : undefined);
     return item ? item.taxRatePercent : null;
   };
-  if (taxItems === null) {
-    // Without the rates a tax code would be stored as "no rate", and GST checks would go wrong. Leave them be.
+  /**
+   * Without the rates a tax code would be stored as "no rate", and every bill using it would fail its GST check.
+   * So when the tax items' own list did not arrive, the tax codes are only updated if every purchase tax item they
+   * name was found some other way; otherwise they are left as they were.
+   */
+  const ratesKnown = (rs: QbxmlResponse): boolean => {
+    if (taxItemListWhole) return true;
+    try {
+      return toSalesTaxCodes(rs).every((c) => !c.purchaseTaxItem || rateOf(c.purchaseTaxItem) !== null);
+    } catch {
+      return true; // unreadable: apply() reports it
+    }
+  };
+  const taxCodesRs = find("SalesTaxCodeQueryRs");
+  if (taxItems === null || (answered(taxCodesRs) && !ratesKnown(taxCodesRs))) {
     notUpdated.push("tax code");
   } else {
     counts.taxCodes = await apply(
       "tax code",
-      find("SalesTaxCodeQueryRs"),
+      taxCodesRs,
       (rs) =>
         unique(
           toSalesTaxCodes(rs).map(

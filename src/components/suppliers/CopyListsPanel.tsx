@@ -80,7 +80,7 @@ export default function CopyListsPanel({ sync }: { sync: SyncState | null }) {
     wasInProgress.current = false;
     startedWith.current = lastSyncAt;
     setStarted(false);
-    if (seenFinishing && lastSyncError) toast({ kind: "error", text: lastSyncError });
+    if (seenFinishing && lastSyncError) toast({ kind: "error", text: `The copy from Reckon did not finish. ${lastSyncError}` });
     else toast({ kind: "ok", text: "Reckon has finished. The lists have been copied in." });
   }, [inProgress, started, lastSyncAt, lastSyncError, toast]);
 
