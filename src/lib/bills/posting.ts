@@ -15,7 +15,7 @@ import type { Ctx } from "@/lib/app/ctx";
 import type { PostResult } from "@/lib/api/types";
 import { formatAuDate, melbourneToday } from "@/lib/dates";
 import { formatMoney } from "@/lib/money";
-import { billAddRq, billQueryRq, QbxmlBuildError, toPayableTxns, validateRequest, vendorCreditAddRq, vendorCreditQueryRq } from "@/lib/reckon/qbxml";
+import { billAddRq, billQueryRq, formatQuantity, QbxmlBuildError, toPayableTxns, validateRequest, vendorCreditAddRq, vendorCreditQueryRq } from "@/lib/reckon/qbxml";
 import type { PayableTxnRet, QbxmlResponse, XmlNode } from "@/lib/reckon/qbxml/types";
 import { assertReckonReady, FUNCTION_BUDGET_MS, MIN_TIME_TO_SEND_MS, ReckonNotReadyError, runQbxml } from "@/lib/reckon/session";
 import { checkedIsoDate, isUuid, refKey } from "@/lib/repo/checks";
@@ -23,7 +23,7 @@ import type { BillSystemPatch } from "@/lib/repo";
 import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, ReckonDuplicate, ReckonHeldTxn, RefData } from "@/lib/types";
 import { billsToCheckAgainst } from "./duplicates";
 import { earlierSendNote, reckonCheckNote, totalMismatchMessage } from "./inReckon";
-import { findMarker, makeMarker, MappingError, toBillAddInput, toVendorCreditAddInput } from "./mapping";
+import { buildMemo, findMarker, makeMarker, MappingError, sentDescription, toBillAddInput, toVendorCreditAddInput } from "./mapping";
 import { ownBusinessFrom } from "./supplierMatch";
 import { DUPLICATE_IN_RECKON, reckonDuplicateKey, reckonDuplicateStands, tickKey } from "./ticks";
 import { validateBill } from "./validate";
@@ -159,30 +159,38 @@ export async function recordPosted(
   return moved;
 }
 
+/** Stands in for a send's marker in the memo of sentFingerprint: as long as any marker, so the memo is cut short the same way. */
+const MEMO_STAND_IN = "GTB-00000000";
+
 /**
- * A digest of everything about a bill that a send puts to Reckon (lib/bills/mapping): the supplier, Ref No. and kind,
- * the dates, memo, PO number, totals, and each line's coding, amounts, description and quantity, in line order. Kept on
- * each attempt, so that a bill found in Reckon from that send can be told apart from the bill as it stands now: the same
- * digest means it went in as it is here; another means it was changed after that send. Approving again, or ticking
- * warnings, changes nothing that is sent, so it does not change the digest.
+ * A digest of what a send puts to Reckon about the bill, taken the way lib/bills/mapping builds the request: the kind,
+ * supplier, Ref No. (trimmed), invoice date, due date (a bill's, when it has one), the memo as written (with a stand-in
+ * for the send's own marker), and the account lines and item lines, each in line order, with what each sends: the
+ * account or item, class, tax code, amounts and GST, description as written, and an item line's quantity. Kept on each
+ * attempt, so that a bill found in Reckon from that send can be told apart from the bill as it stands now: the same
+ * digest means it went in as it is here; another means it was changed after that send.
+ *
+ * Only what is sent counts (second repair round, FINGERPRINT-HARMLESS). Approving again, ticking warnings, a quantity
+ * on an account line (not sent), "4501234" retyped as "PO 4501234" (the memo reads "PO 4501234" either way) or the
+ * GST box at the top cleared (the lines' GST is what is sent) do not change it. Each line's GST stands for the GST sent
+ * with it: a line whose tax code has no rate sends none, and its GST is 0 or the bill is not sent. The amount sent is
+ * the amount excluding GST, or that plus the GST when amounts go including GST: the two figures give it either way.
  */
 export function sentFingerprint(bill: BillWithLines): string {
-  const credit = bill.doc_type === "credit";
-  const lines = bill.lines
-    .slice()
-    .sort((a, b) => a.position - b.position)
-    .map((l) => [l.target, l.account_list_id, l.item_list_id, l.class_list_id, l.tax_code, l.amount_ex_cents, l.gst_cents, l.description, l.quantity]);
+  const lines = bill.lines.slice().sort((a, b) => a.position - b.position);
+  const common = (l: BillWithLines["lines"][number]) => [l.class_list_id || null, (l.tax_code ?? "").trim().toUpperCase(), l.amount_ex_cents, l.gst_cents, sentDescription(l.description)];
+  const quantity = (q: number | null) => (typeof q === "number" && Number.isFinite(q) && q > 0 ? formatQuantity(q) : null);
+  const accountLines = lines.filter((l) => l.target !== "item").map((l) => [l.account_list_id, ...common(l)]);
+  const itemLines = lines.filter((l) => l.target === "item").map((l) => [l.item_list_id, ...common(l), quantity(l.quantity)]);
   const sent = [
     bill.doc_type,
     bill.supplier_list_id,
     (bill.ref_number ?? "").trim(),
     bill.invoice_date,
-    credit ? null : bill.due_date,
-    bill.memo,
-    bill.po_number,
-    bill.total_cents,
-    bill.gst_cents,
-    lines,
+    bill.doc_type === "credit" ? null : bill.due_date || null,
+    buildMemo(bill, MEMO_STAND_IN),
+    accountLines,
+    itemLines,
   ];
   return createHash("sha256").update(JSON.stringify(sent)).digest("hex");
 }

@@ -392,7 +392,19 @@ interface EmailTally {
   heic: string[]; // HEIC photos met on the way, in case nothing readable turns up
 }
 
+/**
+ * True for postal-mime's refusal of an email past one of its limits (version 4.1 on gives every error a code): headers
+ * of more than 2 MB in all (each line counting for 64 bytes at least), more than 10,000 parts, or parts nested more
+ * than 256 deep. An ordinary email comes nowhere near them; one built to tie the server up does.
+ */
+function pastMailLimit(e: unknown): boolean {
+  const code = e !== null && typeof e === "object" ? (e as { code?: unknown }).code : undefined;
+  return typeof code === "string" && code.startsWith("EMAX");
+}
+
 async function parseEml(bytes: Uint8Array): Promise<Mail> {
+  // postal-mime 4.0.8 or later: before it, a header of many joinable encoded words took time that grew with the
+  // square of their number (GHSA-f2hq-32vh-53cc). Its limits are left at their defaults (see pastMailLimit).
   const { default: PostalMime } = await import("postal-mime");
   const mail = await PostalMime.parse(bytes);
   const from = mail.from ? `${mail.from.name || ""} <${mail.from.address || ""}>`.trim() : "";
@@ -462,7 +474,11 @@ async function emailBlocks(file: FileIn, kind: "eml" | "msg", depth: number, tal
   try {
     mail = kind === "eml" ? await parseEml(file.bytes) : await parseMsg(file.bytes);
   } catch (e) {
-    throw new ReaderError(`${top ? "This email file" : `The email "${plainName(file.fileName)}" attached to this email`} could not be opened (it may be damaged, or not an email at all). Save the invoice itself as a PDF and upload that instead.`, e);
+    const which = top ? "This email file" : `The email "${plainName(file.fileName)}" attached to this email`;
+    if (pastMailLimit(e)) {
+      throw new ReaderError(`${which} is put together in a way the reader will not open: it is far bigger or more layered inside than any ordinary email. Save the invoice itself as a PDF and upload that instead.`, e);
+    }
+    throw new ReaderError(`${which} could not be opened (it may be damaged, or not an email at all). Save the invoice itself as a PDF and upload that instead.`, e);
   }
 
   // The mail parser takes almost anything without complaint; a "message" with no sender, subject, text or

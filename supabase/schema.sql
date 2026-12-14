@@ -30,12 +30,20 @@
 -- Each person also needs a sign-in in Supabase Auth. The app makes it when an admin adds them in Settings > Staff
 -- (confirmed, no password: they sign in with a code emailed to them). Nobody can make one for themselves: in the
 -- Supabase dashboard, Authentication > Sign In / Providers, "Allow new users to sign up" must be OFF.
--- The first admin (the owner), once, after running this file:
+-- The first admin (the owner), once. Steps 1 and 2 can be done straight after running this file; step 3 cannot.
 --   1. insert into public.staff (email, full_name, role) values ('owner@example.com', 'Owner Name', 'admin');
 --   2. Authentication > Users > Add user > Create new user: the same email, "Auto Confirm User" ticked (if a password
 --      is asked for, a long random one that nobody keeps). The trigger below links it to the row.
---   3. Sign in to the app with a code; add everyone else in Settings > Staff. A row put in with SQL shows
---      "Set up sign-in" there, which makes its sign-in.
+--   3. Sign in to the app, but ONLY once all of these are done. Until then the sign-in email has no code in it, or
+--      does not arrive, and its link opens the wrong address (a new project's Site URL is http://localhost:3000):
+--        - the app's settings are in Vercel, and production is deployed and opens at https://bills.gtchickens.com;
+--        - Authentication > URL Configuration: Site URL https://bills.gtchickens.com and the Redirect URL
+--          https://bills.gtchickens.com/**;
+--        - Authentication > Emails > SMTP Settings: the company's own mail server; then Authentication > Rate Limits;
+--        - Authentication > Emails > Templates > Magic Link: the email shows the code, {{ .Token }}, and no link.
+--      Then open https://bills.gtchickens.com, ask for a sign-in code and type it in.
+--   4. Add everyone else in Settings > Staff. A row put in with SQL shows "Set up sign-in" there, which makes its
+--      sign-in.
 -- ---------------------------------------------------------------------------
 create table if not exists public.staff (
   id          uuid primary key default gen_random_uuid(),

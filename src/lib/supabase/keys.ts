@@ -43,17 +43,43 @@ export function keyKind(key: string): "publishable" | "secret" | "anon" | "servi
 }
 
 /**
+ * True when a value holds a key that gets past row-level security: a secret key (sb_secret_...) or a legacy
+ * service_role key. Looked for anywhere in the value, not only at its start, so a key pasted with quotes round it,
+ * with "Bearer " in front or with other text still counts.
+ */
+export function holdsSecretKey(value: string | undefined): boolean {
+  if (!value) return false;
+  if (value.includes("sb_secret_")) return true;
+  for (const token of value.match(/[\w-]+\.[\w-]+\.[\w-]+/g) ?? []) {
+    if (keyKind(token) === "service_role") return true;
+  }
+  return false;
+}
+
+/**
  * What is wrong with a value for the browser's key, or null when nothing is. A secret or service-role key in a
  * NEXT_PUBLIC_ setting would be built into every page and sent to every browser, giving anyone who opens the app
- * the whole database. Also used by next.config.ts, so such a build stops before anything is published.
+ * the whole database. `setting` names the setting the value came from, so the message says which one to fix.
  */
-export function publishableKeyProblem(key: string | undefined): string | null {
-  if (!key) return null;
-  const kind = keyKind(key);
-  if (kind === "secret" || kind === "service_role") {
-    return "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY (or NEXT_PUBLIC_SUPABASE_ANON_KEY) holds a SECRET key, which would be sent to every browser. Put the publishable key (sb_publishable_...) there instead, and make a new secret key in Supabase (Settings > API Keys) because this one may have been seen.";
-  }
-  return null;
+export function publishableKeyProblem(key: string | undefined, setting = "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"): string | null {
+  if (!holdsSecretKey(key)) return null;
+  return `${setting} holds a SECRET key, which would be sent to every browser. Take it out of that setting (the browser's setting takes only the publishable key, sb_publishable_...), and make a new secret key in Supabase (Settings > API Keys) because this one may have been seen.`;
+}
+
+/**
+ * Every NEXT_PUBLIC_ setting that holds a secret or service-role key, one message each (empty when none does).
+ * Next.js builds the value of every NEXT_PUBLIC_ setting the code names into the pages, and the app names two for
+ * the browser's key: the new NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and, as a fallback, the old
+ * NEXT_PUBLIC_SUPABASE_ANON_KEY. Both are built in even when only the first is used, so each one is checked on its
+ * own, and so is every other NEXT_PUBLIC_ setting. next.config.ts passes process.env and stops the build (and
+ * `next dev`) on any of these.
+ */
+export function publicSettingsProblems(settings: Record<string, string | undefined>): string[] {
+  return Object.keys(settings)
+    .filter((name) => name.startsWith("NEXT_PUBLIC_"))
+    .sort()
+    .map((name) => publishableKeyProblem(settings[name], name))
+    .filter((problem): problem is string => problem !== null);
 }
 
 /** What is wrong with a value for the server's key, or null when nothing is. */
@@ -75,10 +101,13 @@ export function supabaseUrl(): string {
 
 /** The key the browser, the middleware and the signed-in server client use (row-level security applies). */
 export function publishableKey(): string {
-  const key = filled(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) ?? filled(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
-  if (!key) throw new SupabaseSettingsError("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY is not set, so the app cannot reach Supabase.");
-  const problem = publishableKeyProblem(key);
+  const current = filled(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
+  const old = filled(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+  // Both settings are checked, not only the one in use: Next.js builds both values into the browser's code.
+  const problem = publishableKeyProblem(current) ?? publishableKeyProblem(old, "NEXT_PUBLIC_SUPABASE_ANON_KEY");
   if (problem) throw new SupabaseSettingsError(problem);
+  const key = current ?? old;
+  if (!key) throw new SupabaseSettingsError("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY is not set, so the app cannot reach Supabase.");
   return key;
 }
 

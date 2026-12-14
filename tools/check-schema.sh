@@ -175,6 +175,116 @@ if [ "$failed" -ne 0 ]; then
   exit 1
 fi
 
+# --- supabase/cron.sql -------------------------------------------------------------------------------------------
+# The throwaway Postgres has neither pg_cron nor pg_net, so cron.sql runs against stand-ins (tools/cron_stub.sql)
+# with its two "create extension" lines left out. Each run fills in the placeholders the way a person would before
+# pasting it into the SQL editor, and runs it as one transaction, as the editor does.
+echo "Applying tools/cron_stub.sql (stand-ins for pg_cron and pg_net)"
+"${PSQL[@]}" -d "$DB" --single-transaction -f "$ROOT/tools/cron_stub.sql"
+
+# cron.sql with only the jobs' own lines filled in (never the comments): $1 the tick job's address, $2 the secret
+# in both jobs, $3 the sync job's address (default: the same as the tick job's).
+fill_cron_sql() {
+  awk -v tick="$1" -v secret="$2" -v sync="${3:-$1}" '
+    /^create extension if not exists pg_(cron|net);/ { next }
+    /cron\.schedule\(.gt-bills-tick/ { addr = tick }
+    /cron\.schedule\(.gt-bills-sync/ { addr = sync }
+    /^[ \t]*url := .https:\/\/YOUR-SITE-URL\/api\/cron.,$/ { sub(/https:\/\/YOUR-SITE-URL/, addr) }
+    /^[ \t]*headers := .*"Bearer CRON_SECRET"/ { sub(/CRON_SECRET/, secret) }
+    { print }' "$ROOT/supabase/cron.sql"
+}
+cron_state() {
+  "${PSQL[@]}" -d "$DB" -At -c "select jobname || ' ' || schedule || ' ' || md5(command) from cron.job order by jobname" \
+                             -c "select count(*) from net.http_request_queue"
+}
+cron_ok=0
+cron_failed=0
+CRON_SECRET_OK="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" # the shape openssl rand -hex 32 makes
+GOOD_SITE="https://bills.gtchickens.com"
+
+# Accepted: the custom domain and a 64-character secret. Run twice: the second run must leave the same two jobs.
+for run in first second; do
+  fill_cron_sql "$GOOD_SITE" "$CRON_SECRET_OK" >"$WORK/cron-good.sql"
+  if ! "${PSQL[@]}" -d "$DB" --single-transaction -f "$WORK/cron-good.sql" >"$WORK/cron-good.out" 2>&1; then
+    echo "FAIL  cron.sql with the custom domain and a proper secret was refused ($run run):" >&2
+    sed 's/^/      /' "$WORK/cron-good.out" >&2
+    cron_failed=1
+  fi
+done
+got="$("${PSQL[@]}" -d "$DB" -At -F '|' -c "
+  select count(*),
+         count(*) filter (where command like '%url := ''$GOOD_SITE/api/cron''%'
+                            and command like '%\"Authorization\": \"Bearer $CRON_SECRET_OK\"%'),
+         string_agg(jobname || ' ' || schedule, ', ' order by jobname)
+  from cron.job")"
+want="2|2|gt-bills-sync 5 19,20 * * *, gt-bills-tick */5 * * * *"
+if [ "$got" = "$want" ]; then
+  echo "ok    cron.sql runs twice with the custom domain, leaving the two jobs with its address and secret"
+  cron_ok=$((cron_ok + 1))
+else
+  echo "FAIL  cron.sql jobs after two runs: got \"$got\", wanted \"$want\"" >&2
+  cron_failed=1
+fi
+got="$("${PSQL[@]}" -d "$DB" -At -F '|' -c "
+  select count(*), min(url), min(headers->>'Authorization'), min(body::text), min(timeout_milliseconds)
+  from net.http_request_queue")"
+want="2|$GOOD_SITE/api/cron|Bearer $CRON_SECRET_OK|{\"job\": \"tick\"}|60000"
+if [ "$got" = "$want" ]; then
+  echo "ok    cron.sql sends one tick call to the custom domain, with the secret, each time it runs"
+  cron_ok=$((cron_ok + 1))
+else
+  echo "FAIL  cron.sql's own tick call: got \"$got\", wanted \"$want\"" >&2
+  cron_failed=1
+fi
+
+# Refused: each must stop with the message given, and leave the jobs and the calls exactly as they were.
+cron_refused() { # description, expected message (grep -E), tick address, secret, [sync address]
+  local what="$1" message="$2"
+  shift 2
+  local before after
+  before="$(cron_state)"
+  fill_cron_sql "$@" >"$WORK/cron-bad.sql"
+  if "${PSQL[@]}" -d "$DB" --single-transaction -f "$WORK/cron-bad.sql" >"$WORK/cron-bad.out" 2>&1; then
+    echo "FAIL  cron.sql ran with $what; it must refuse" >&2
+    cron_failed=1
+    return
+  fi
+  after="$(cron_state)"
+  if ! grep -Eq "$message" "$WORK/cron-bad.out"; then
+    echo "FAIL  cron.sql refused $what, but not with the message wanted ($message):" >&2
+    sed 's/^/      /' "$WORK/cron-bad.out" >&2
+    cron_failed=1
+  elif [ "$before" != "$after" ]; then
+    echo "FAIL  cron.sql refused $what, but changed the jobs or sent a call" >&2
+    cron_failed=1
+  else
+    printf 'ok    cron.sql refuses %s\n' "$what"
+    cron_ok=$((cron_ok + 1))
+  fi
+}
+cron_refused "the production .vercel.app address" "is a \.vercel\.app address.*Use https://bills\.gtchickens\.com" \
+  "https://gt-bills.vercel.app" "$CRON_SECRET_OK"
+cron_refused "a preview .vercel.app address" "is a \.vercel\.app address" \
+  "https://gt-bills-git-main-gtchickens.vercel.app" "$CRON_SECRET_OK"
+cron_refused "the address placeholder left in" "Replace https://YOUR-SITE-URL in both jobs" \
+  "https://YOUR-SITE-URL" "$CRON_SECRET_OK"
+cron_refused "an address with a slash on the end" "with no slash on the end" \
+  "$GOOD_SITE/" "$CRON_SECRET_OK"
+cron_refused "an http:// address" "must be https://" \
+  "http://bills.gtchickens.com" "$CRON_SECRET_OK"
+cron_refused "the secret placeholder left in" "Replace CRON_SECRET in both jobs" \
+  "$GOOD_SITE" "CRON_SECRET"
+cron_refused "a short secret" "openssl rand -hex 32" \
+  "$GOOD_SITE" "secret123"
+cron_refused "a different address in each job" "different address or secret" \
+  "$GOOD_SITE" "$CRON_SECRET_OK" "https://other.gtchickens.com"
+
+if [ "$cron_failed" -ne 0 ]; then
+  echo "cron.sql checks FAILED." >&2
+  exit 1
+fi
+echo "ok    cron.sql: $cron_ok checks"
+
 total="$("${PSQL[@]}" -d "$DB" -At -c "select case when is_called then last_value else 0 end from gt_test.passed")"
 "${PSQL[@]}" -d "$DB" -c "drop schema if exists gt_test cascade"
 if [ "$skipped" -ne 0 ]; then

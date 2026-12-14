@@ -85,6 +85,16 @@ describe(".env.example", () => {
     expect(documented).not.toContain("NEXT_PUBLIC_SITE_URL");
   });
 
+  it("says how many NEXT_PUBLIC_ values are built into the app, and that is how many it lists", () => {
+    const text = readFileSync(join(ROOT, ".env.example"), "utf8");
+    const said = /The (\w+) NEXT_PUBLIC_ values are built into the app/.exec(text)?.[1];
+    const words = ["zero", "one", "two", "three", "four", "five", "six"];
+    const listed = documented.filter((name) => name.startsWith("NEXT_PUBLIC_"));
+    expect(said).toBeDefined();
+    expect(listed).toEqual(["NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"]);
+    expect(said).toBe(words[listed.length]);
+  });
+
   it("lists each setting once", () => {
     expect(documented.filter((name, i) => documented.indexOf(name) !== i)).toEqual([]);
   });

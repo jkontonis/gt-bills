@@ -104,6 +104,11 @@ export function findMarker(text: string | null | undefined): string | null {
 
 const oneLine = (s: string | null | undefined) => (typeof s === "string" ? s : "").replace(/\s+/g, " ").trim();
 
+/** A line's description as it goes to Reckon (an item line's Desc, an account line's Memo): one line, 4095 characters at most. */
+export function sentDescription(description: string | null | undefined): string {
+  return oneLine(description).slice(0, MAX_MEMO);
+}
+
 /**
  * The memo for the bill in Reckon: the marker first (so it survives any shortening), then the PO number and the
  * bill's own memo when there are any, for example "GTB-7K2M9QXA | PO 4501234 | Paid by card". 4095 characters at most.
@@ -202,7 +207,7 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
       if (!isReckonId(known.list_id)) throw new MappingError(`${n} uses a class with ${NOT_RECKON_ID}`);
     }
     const cls = line.class_list_id ? { class: { listId: line.class_list_id } } : {};
-    const description = oneLine(line.description).slice(0, MAX_MEMO);
+    const description = sentDescription(line.description);
 
     if (line.target === "item") {
       if (!line.item_list_id) throw new MappingError(`${n} has no item, so nothing was sent.`);

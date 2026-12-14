@@ -1984,8 +1984,17 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(cleared).toMatchObject({ pending_request_id: null, pending_request_purpose: null, pending_request_started_at: null, consecutive_errors: 0, paused_until: null, last_error: null, access_token_enc: null, access_token_expires_at: null, refresh_token_enc: ENCRYPTED_2, file_password_enc: ENCRYPTED });
         expect(moment(cleared.last_sync_at)).toBe(Date.parse("2026-12-14T02:30:00Z"));
 
-        expect(await repo.saveConnection({})).toEqual(cleared);
-        expect(await repo.saveConnection({ file_username: undefined })).toEqual(cleared);
+        // Nothing given, nothing saved: every field as it was, and the row's own timestamp too, compared as a moment.
+        // The pause first lets the clock move on, so a save that should not have happened shows every time, and not
+        // only when the clock happens to tick in between. (This used to compare the whole row as text, and failed
+        // whenever another save's timestamp fell a millisecond after the one it was held against.)
+        await sleep(5);
+        const { updated_at: clearedAt, ...clearedFields } = cleared;
+        for (const nothing of [{}, { file_username: undefined }]) {
+          const { updated_at: savedAt, ...savedFields } = await repo.saveConnection(nothing);
+          expect(savedFields).toEqual(clearedFields);
+          expect(moment(savedAt)).toBe(moment(clearedAt));
+        }
         expect(cleared.last_sync_job_at).toBeNull();
 
         // when the daily scheduled job last arrived, kept apart from when the lists were last copied

@@ -31,8 +31,10 @@ vi.mock("next/headers", () => ({ cookies: async () => ({ getAll: () => [], set: 
 
 import {
   SupabaseSettingsError,
+  holdsSecretKey,
   keyKind,
   missingSupabaseSettings,
+  publicSettingsProblems,
   publishableKey,
   publishableKeyProblem,
   secretKey,
@@ -102,6 +104,41 @@ describe("publishableKey", () => {
     expect(publishableKeyProblem(PUBLISHABLE)).toBeNull();
     expect(publishableKeyProblem(LEGACY_ANON)).toBeNull();
     expect(publishableKeyProblem(undefined)).toBeNull();
+  });
+
+  it("refuses a secret key left in the old setting even when the new one is right, because both are built into the pages", () => {
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE);
+    for (const value of [SECRET, LEGACY_SERVICE]) {
+      vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", value);
+      expect(() => publishableKey()).toThrow(/^NEXT_PUBLIC_SUPABASE_ANON_KEY holds a SECRET key/);
+    }
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", LEGACY_ANON);
+    expect(publishableKey()).toBe(PUBLISHABLE);
+  });
+
+  it("finds a secret key however it was pasted", () => {
+    for (const value of [`"${SECRET}"`, `Bearer ${SECRET}`, ` '${LEGACY_SERVICE}' `, `key=${LEGACY_SERVICE}`]) {
+      expect(holdsSecretKey(value), value).toBe(true);
+      expect(publishableKeyProblem(value), value).not.toBeNull();
+    }
+    for (const value of [PUBLISHABLE, LEGACY_ANON, `"${LEGACY_ANON}"`, URL_, "", undefined, jwt("authenticated")]) {
+      expect(holdsSecretKey(value), String(value)).toBe(false);
+    }
+  });
+});
+
+describe("publicSettingsProblems", () => {
+  it("checks every NEXT_PUBLIC_ setting on its own and names each one holding a secret key", () => {
+    expect(publicSettingsProblems({ NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: PUBLISHABLE, NEXT_PUBLIC_SUPABASE_ANON_KEY: LEGACY_ANON, NEXT_PUBLIC_SUPABASE_URL: URL_ })).toEqual([]);
+    const problems = publicSettingsProblems({
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: PUBLISHABLE,
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: SECRET,
+      NEXT_PUBLIC_SUPABASE_SECRET_KEY: LEGACY_SERVICE,
+      SUPABASE_SECRET_KEY: SECRET, // a server-only setting is where the secret key belongs
+    });
+    expect(problems).toHaveLength(2);
+    expect(problems[0]).toMatch(/^NEXT_PUBLIC_SUPABASE_ANON_KEY holds a SECRET key/);
+    expect(problems[1]).toMatch(/^NEXT_PUBLIC_SUPABASE_SECRET_KEY holds a SECRET key/);
   });
 });
 
@@ -202,6 +239,32 @@ describe("the build refuses a secret key in the browser's setting", () => {
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "");
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", LEGACY_SERVICE);
     await expect(load()).rejects.toThrow(/holds a SECRET key/);
+  });
+
+  // Both settings set: the new one right, a secret key left (or put by mistake) in the old one. The app uses the new
+  // one, but Next.js still writes the old one's value into the browser's code as the fallback, so the build must stop.
+  it("stops when the new setting is right but the old one still holds a secret key", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "sb_secret_LEFTOVERsecretKEYputHEREbyMISTAKE0123456789");
+    await expect(load()).rejects.toThrow(/^NEXT_PUBLIC_SUPABASE_ANON_KEY holds a SECRET key/);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", LEGACY_SERVICE);
+    await expect(load()).rejects.toThrow(/^NEXT_PUBLIC_SUPABASE_ANON_KEY holds a SECRET key/);
+    // and the other way round: a secret key in the new setting with a harmless anon key in the old one
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", SECRET);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", LEGACY_ANON);
+    await expect(load()).rejects.toThrow(/^NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY holds a SECRET key/);
+  });
+
+  it("loads when both are set to keys that are safe in a browser", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", LEGACY_ANON);
+    expect(await load()).toBeTruthy();
+  });
+
+  it("stops when any other NEXT_PUBLIC_ setting holds a secret key", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_SECRET_KEY", SECRET);
+    await expect(load()).rejects.toThrow(/^NEXT_PUBLIC_SUPABASE_SECRET_KEY holds a SECRET key/);
   });
 });
 
