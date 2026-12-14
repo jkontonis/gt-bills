@@ -11,7 +11,7 @@
 #                                   it prints how to connect and how to stop it
 #
 # Settings (all optional):
-#   PGBIN                folder holding initdb, pg_ctl, psql and pg_dump (default /usr/lib/postgresql/16/bin)
+#   PGBIN                folder holding initdb, pg_ctl, psql and pg_dump (found by tools/find-postgres.sh if not set)
 #   CHECK_SCHEMA_PORT    port number used to name the unix socket (default 54329; nothing listens on TCP)
 #   CHECK_SCHEMA_USER    OS user that runs Postgres when this script is run as root (default postgres);
 #                        initdb and postgres refuse to run as root
@@ -31,17 +31,20 @@ for arg in "$@"; do
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PGBIN="${PGBIN:-/usr/lib/postgresql/16/bin}"
+# shellcheck disable=SC1091
+. "$ROOT/tools/find-postgres.sh"
+PGBIN="$(find_pgbin)"
 PORT="${CHECK_SCHEMA_PORT:-54329}"
 OS_USER="${CHECK_SCHEMA_USER:-postgres}"
 DB="gt_bills_check"
 
-if [ ! -x "$PGBIN/initdb" ] && command -v pg_config >/dev/null 2>&1; then
-  PGBIN="$(pg_config --bindir)"
+if [ -z "$PGBIN" ]; then
+  { echo "Cannot find PostgreSQL."; pgbin_missing_hint; } >&2
+  exit 2
 fi
 for tool in initdb pg_ctl psql pg_dump; do
   if [ ! -x "$PGBIN/$tool" ]; then
-    echo "Cannot find $tool in $PGBIN. Install Postgres 16, or set PGBIN to the folder that holds it." >&2
+    { echo "Cannot find $tool in $PGBIN."; pgbin_missing_hint; } >&2
     exit 2
   fi
 done

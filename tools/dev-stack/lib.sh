@@ -1,13 +1,16 @@
 # Shared by the dev-stack scripts (start.sh, stop.sh, reset.sh, status.sh, test-repo.sh). Source it; do not run it.
 #
 # Optional settings (environment variables):
-#   PGBIN              folder holding initdb, pg_ctl and psql (default /usr/lib/postgresql/16/bin, then pg_config)
+#   PGBIN              folder holding initdb, pg_ctl and psql (found by tools/find-postgres.sh when not set:
+#                      /usr/lib/postgresql/16/bin, Homebrew's postgresql@16, Postgres.app, then pg_config)
 #   DEV_STACK_PG_USER  OS user that runs Postgres when the scripts are run as root (default postgres);
 #                      initdb and postgres refuse to run as root
 #   DEV_STACK_DATA     where the database, stored files, logs and pid files live. The default is outside the project:
 #                      ~/.local/state/gt-bills-dev-stack, or /var/tmp/gt-bills-dev-stack when run as root.
 #                      tools/dev-stack/status.sh prints the folder in use.
-#   POSTGREST_BIN      a PostgREST you already have (for example from Homebrew); nothing is downloaded then
+#   POSTGREST_BIN      a PostgREST you already have; nothing is downloaded then. On a Mac, Homebrew's postgrest
+#                      (brew install postgrest) is used without setting this: the macOS download from PostgREST's
+#                      releases page needs a library a Mac does not have, and stops with "Abort trap: 6".
 #   POSTGREST_ARCHIVE  a postgrest-<version>-....tar.xz you already downloaded; it is unpacked instead of downloading
 
 STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,7 +42,9 @@ set -a
 set +a
 export DEV_STACK_DATA="$DATA"
 
-PGBIN="${PGBIN:-/usr/lib/postgresql/16/bin}"
+# shellcheck disable=SC1091
+. "$ROOT/tools/find-postgres.sh"
+PGBIN="$(find_pgbin)"
 OS_USER="${DEV_STACK_PG_USER:-postgres}"
 
 say() { printf '%s\n' "$*"; }
@@ -49,12 +54,10 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 # What must be on the machine
 # ---------------------------------------------------------------------------------------------------------------------
 check_tools() {
-  if [ ! -x "$PGBIN/initdb" ] && command -v pg_config >/dev/null 2>&1; then
-    PGBIN="$(pg_config --bindir)"
-  fi
+  [ -n "$PGBIN" ] || die "Cannot find PostgreSQL. $(pgbin_missing_hint)"
   local tool
   for tool in initdb pg_ctl psql; do
-    [ -x "$PGBIN/$tool" ] || die "Cannot find $tool in $PGBIN. Install PostgreSQL 16, or set PGBIN to the folder that holds it."
+    [ -x "$PGBIN/$tool" ] || die "Cannot find $tool in $PGBIN. $(pgbin_missing_hint)"
   done
   export PGBIN
   command -v node >/dev/null 2>&1 || die "Cannot find node. Install Node.js 20 or later."
@@ -251,11 +254,44 @@ sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
 
-# Sets POSTGREST_BIN, downloading the pinned release into tools/dev-stack/.bin the first time.
+# Sets POSTGREST_BIN, then checks that it starts on this machine (see check_postgrest_runs).
 ensure_postgrest() {
+  find_postgrest
+  check_postgrest_runs
+}
+
+# A PostgREST that cannot start (on a Mac, the release download stops with "Abort trap: 6" because it needs PostgreSQL's
+# client library where a Mac does not have it) would otherwise only show up as "PostgREST did not answer" after a wait.
+check_postgrest_runs() {
+  # In a subshell that does not hand itself over to PostgREST ("; exit"), so a crash does not also print "Aborted".
+  if ("$POSTGREST_BIN" --version; exit $?) >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    die "PostgREST ($POSTGREST_BIN) does not start on this Mac. Install it with Homebrew, then run this again (no setting is needed afterwards):
+  brew install postgrest"
+  fi
+  die "PostgREST ($POSTGREST_BIN) does not start on this machine. Install PostgREST yourself and set POSTGREST_BIN to it."
+}
+
+# Sets POSTGREST_BIN: the one you named; on a Mac, Homebrew's; otherwise the pinned release, downloaded into
+# tools/dev-stack/.bin the first time.
+find_postgrest() {
   if [ -n "${POSTGREST_BIN:-}" ]; then
     [ -x "$POSTGREST_BIN" ] || die "POSTGREST_BIN is set to $POSTGREST_BIN, which is not a program that can be run."
     return 0
+  fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    # Homebrew's build links the client library it needs; the release download does not start on a Mac without it.
+    local found
+    for found in "$(command -v postgrest 2>/dev/null)" /opt/homebrew/bin/postgrest /usr/local/bin/postgrest; do
+      if [ -n "$found" ] && [ -x "$found" ]; then
+        POSTGREST_BIN="$found"
+        return 0
+      fi
+    done
+    die "PostgREST is not installed. On a Mac, install it with Homebrew, then run this again (no setting is needed afterwards):
+  brew install postgrest"
   fi
   POSTGREST_BIN="$BIN/postgrest-$POSTGREST_VERSION/postgrest"
   [ -x "$POSTGREST_BIN" ] && return 0
