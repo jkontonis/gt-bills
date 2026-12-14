@@ -115,17 +115,24 @@ export function serviceKey() {
 export function userObject(row, now = Date.now()) {
   const created = row.created_at ? new Date(row.created_at).toISOString() : new Date(now).toISOString();
   const seen = new Date(now).toISOString();
+  const iso = (v) => (v ? new Date(v).toISOString() : null);
+  // A row read from auth.users carries these columns; one written out by hand (mint-session) does not, and is taken
+  // as a confirmed user signing in now.
+  const confirmed = "email_confirmed_at" in row ? iso(row.email_confirmed_at) : created;
+  const lastSignIn = "last_sign_in_at" in row ? iso(row.last_sign_in_at) : seen;
+  const bannedUntil = iso(row.banned_until);
   return {
     id: row.id,
     aud: "authenticated",
     role: "authenticated",
     email: row.email,
-    email_confirmed_at: created,
+    ...(confirmed ? { email_confirmed_at: confirmed, confirmed_at: confirmed } : {}),
     phone: "",
-    confirmed_at: created,
-    last_sign_in_at: seen,
+    ...(lastSignIn ? { last_sign_in_at: lastSignIn } : {}),
+    // as Supabase Auth: only there while the user is (or was) banned
+    ...(bannedUntil ? { banned_until: bannedUntil } : {}),
     app_metadata: { provider: "email", providers: ["email"] },
-    user_metadata: { email: row.email, email_verified: true, phone_verified: false, sub: row.id },
+    user_metadata: { email: row.email, email_verified: !!confirmed, phone_verified: false, sub: row.id },
     identities: [],
     created_at: created,
     updated_at: seen,

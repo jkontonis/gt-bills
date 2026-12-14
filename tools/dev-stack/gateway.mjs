@@ -13,12 +13,21 @@
  *   GET    /auth/v1/user                        auth.getUser() (the middleware and currentStaff call it on every request)
  *   POST   /auth/v1/token?grant_type=refresh_token   the session renewal auth-js does when the access token is about to run out
  *   POST   /auth/v1/token?grant_type=pkce       auth.exchangeCodeForSession(code)   (/auth/callback, after the emailed link)
- *   POST   /auth/v1/otp                         auth.signInWithOtp({ email })       (the sign-in screen, "Email me a sign-in link")
- *   POST   /auth/v1/verify                      auth.verifyOtp({ email, token, type: "email" })  (the 6-digit code; always 000000 here)
+ *   POST   /auth/v1/otp                         auth.signInWithOtp({ email, options: { shouldCreateUser: false } })
+ *                                               (the sign-in screen, "Email me a sign-in code")
+ *   POST   /auth/v1/verify                      auth.verifyOtp({ email, token, type: "email" })  (the code; always 000000 here)
  *                                               and auth.verifyOtp({ token_hash, type })
  *   GET    /auth/v1/verify?token=&type=&redirect_to=   the link in the "email" (printed in the gateway's log instead of sent)
  *   POST   /auth/v1/logout                      auth.signOut()
+ *   GET    /auth/v1/settings                    the public sign-in settings (Settings > Staff asks whether sign-ups are open)
  *   GET    /auth/v1/health                      start.sh and status.sh, to see that the gateway is up
+ *
+ *   POST   /auth/v1/admin/users                 auth.admin.createUser({ email, email_confirm })  (Settings > Staff, "Add person")
+ *   GET    /auth/v1/admin/users?page=&per_page= auth.admin.listUsers()
+ *   GET    /auth/v1/admin/users/<id>            auth.admin.getUserById(id)   (auth.admin.deleteUser asks it first)
+ *   PUT    /auth/v1/admin/users/<id>            auth.admin.updateUserById(id, { email, email_confirm, ban_duration })
+ *   DELETE /auth/v1/admin/users/<id>            auth.admin.deleteUser(id)
+ *                                               (the admin routes need the service-role key, as Supabase Auth's do)
  *
  *   POST   /storage/v1/object/<bucket>/<path>   storage.from(bucket).upload(path, file)          (x-upsert: true to replace)
  *   PUT    /storage/v1/object/<bucket>/<path>   storage.from(bucket).update(path, file)
@@ -35,8 +44,11 @@
  * Supabase. There is no rule for replacing a file, so only the service role can. The bucket's size limit and
  * allowed file types are read from storage.buckets. Files are kept in the stack's data folder, under storage/.
  *
- * Signing in: auth users live in the real auth.users table, so the schema's own trigger decides who may be created
- * (only an active email on the staff list) and links the new user to the staff row. The code is always 000000.
+ * Signing in: auth users live in the real auth.users table, so the schema's own triggers decide who may be created
+ * (only an active email on the staff list) and link a confirmed user to the staff row. As on a Supabase project with
+ * "Allow new users to sign up" off, nobody is created by signing in: the app makes each person's user (Settings >
+ * Staff, through the admin routes), and a sign-in email is refused for an address with no confirmed user. A banned user
+ * (someone switched off in Settings > Staff) cannot finish signing in or renew a session. The code is always 000000.
  *
  * Anything else answers 404 with a message naming the route, so a missing piece is obvious rather than mysterious.
  */
@@ -216,20 +228,11 @@ const LINK_MINUTES = 60;
 const fresh = (entry) => entry && Date.now() - entry.at < LINK_MINUTES * 60 * 1000;
 
 const userCache = new Map(); // auth user id -> { row, at }
+/** The columns of auth.users a user is made from (lib.mjs userObject). */
+const USER_COLUMNS = "id, email, created_at, email_confirmed_at, last_sign_in_at, banned_until";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function userByEmail(email, create) {
-  // The insert runs the schema's own triggers: auth_user_gate refuses an email that is not an active staff member,
-  // auth_user_link ties the new user to its staff row.
-  const out = await sql(
-    `with existing as (select id, email, created_at from auth.users where lower(email) = :'email' limit 1),
-     made as (
-       insert into auth.users (email)
-       select :'email' where :'create' = 'yes' and not exists (select 1 from existing)
-       returning id, email, created_at
-     )
-     select row_to_json(u) from (select * from existing union all select * from made) u;`,
-    { email, create: create ? "yes" : "no" },
-  );
+function firstRow(out) {
   const line = out.trim().split("\n")[0];
   if (!line) return null;
   const row = JSON.parse(line);
@@ -237,19 +240,25 @@ async function userByEmail(email, create) {
   return row;
 }
 
-async function userById(id) {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id))) return null;
+/** The user with this email, or null. Never makes one: signing in does not create users (sign-ups are off). */
+async function userByEmail(email) {
+  return firstRow(await sql(`select row_to_json(u) from (select ${USER_COLUMNS} from auth.users where lower(email) = lower(:'email') limit 1) u;`, { email }));
+}
+
+async function userById(id, { fresh: noCache = false } = {}) {
+  if (!UUID.test(String(id))) return null;
   const cached = userCache.get(id);
-  if (cached && Date.now() - cached.at < 30_000) return cached.row;
-  const out = await sql(`select row_to_json(u) from (select id, email, created_at from auth.users where id = :'id') u;`, { id });
-  const line = out.trim().split("\n")[0];
-  if (!line) {
-    userCache.delete(id);
-    return null;
-  }
-  const row = JSON.parse(line);
-  userCache.set(id, { row, at: Date.now() });
+  if (!noCache && cached && Date.now() - cached.at < 30_000) return cached.row;
+  const row = firstRow(await sql(`select row_to_json(u) from (select ${USER_COLUMNS} from auth.users where id = :'id') u;`, { id }));
+  if (!row) userCache.delete(id);
   return row;
+}
+
+const isBanned = (row) => Boolean(row?.banned_until) && Date.parse(row.banned_until) > Date.now();
+
+/** Notes the sign-in (Settings > Staff shows who has signed in) and answers with the user as it now is. */
+async function markSignedIn(row) {
+  return firstRow(await sql(`with u as (update auth.users set last_sign_in_at = now() where id = :'id' returning ${USER_COLUMNS}) select row_to_json(u) from u;`, { id: row.id })) ?? row;
 }
 
 /** The claims of a signed-in person's access token, or null after answering the way Supabase Auth does. */
@@ -306,10 +315,11 @@ async function auth(req, res, url) {
       return redirectWithParams(res, target, { error: "access_denied", error_code: "otp_expired", error_description: "Email link is invalid or has expired" });
     }
     pendingLinks.delete(url.searchParams.get("token"));
-    const user = await userByEmail(pending.email, false);
-    if (!user || !pending.codeChallenge) {
+    const user = await userByEmail(pending.email);
+    if (!user || !user.email_confirmed_at || !pending.codeChallenge) {
       return redirectWithParams(res, target, { error: "access_denied", error_code: "otp_expired", error_description: "Email link is invalid or has expired" });
     }
+    if (isBanned(user)) return redirectWithParams(res, target, { error: "access_denied", error_code: "user_banned", error_description: "User is banned" });
     const code = randomUUID();
     authCodes.set(code, { userId: user.id, codeChallenge: pending.codeChallenge, method: pending.method, at: Date.now() });
     return redirectWithParams(res, target, { code });
@@ -319,6 +329,13 @@ async function auth(req, res, url) {
     req.resume();
     return;
   }
+
+  if (route === "GET /settings") {
+    // what the local stack stands in for: a project with sign-ups off, signing in by email only
+    return json(res, 200, { external: { email: true, phone: false, anonymous_users: false }, disable_signup: true, mailer_autoconfirm: false, phone_autoconfirm: false, sms_provider: "", saml_enabled: false });
+  }
+
+  if (url.pathname.startsWith("/auth/v1/admin/")) return admin(req, res, url);
 
   if (route === "GET /user") {
     const claims = accessClaims(req, res);
@@ -341,15 +358,18 @@ async function auth(req, res, url) {
     const body = await readJson(req);
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!EMAIL.test(email)) return authError(res, 400, "validation_failed", "Unable to validate email address: invalid format");
-    let user;
-    try {
-      user = await userByEmail(email, body.create_user !== false);
-    } catch (e) {
-      // What Supabase Auth answers when the database refuses the new user, which is what the staff-list trigger does.
-      log(`sign-in refused for ${email}: ${e.message}`);
-      return authError(res, 500, "unexpected_failure", "Database error saving new user");
+    // As Supabase Auth with "Allow new users to sign up" off: no user is ever made here. With shouldCreateUser: false
+    // (what the app sends) an unknown address is refused as otp_disabled; otherwise, and for a user who was never
+    // confirmed (which Supabase sends down the sign-up path), as signup_disabled.
+    const user = await userByEmail(email);
+    if (!user && body.create_user === false) {
+      log(`sign-in email refused for ${email}: no user`);
+      return authError(res, 422, "otp_disabled", "Signups not allowed for otp");
     }
-    if (!user) return authError(res, 422, "otp_disabled", "Signups not allowed for otp");
+    if (!user || !user.email_confirmed_at) {
+      log(`sign-in email refused for ${email}: ${user ? "not confirmed" : "no user"}`);
+      return authError(res, 422, "signup_disabled", "Signups not allowed for this instance");
+    }
 
     const tokenHash = randomBytes(24).toString("hex");
     const codeChallenge = typeof body.code_challenge === "string" && body.code_challenge ? body.code_challenge : null;
@@ -378,18 +398,15 @@ async function auth(req, res, url) {
       email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
       if (!EMAIL.test(email) || body.token !== DEV_CODE) return invalid();
     }
-    let user;
-    try {
-      // "create" so the code also works for a staff member added a moment ago, whose auth user does not exist yet;
-      // the trigger still refuses anyone who is not an active staff member.
-      user = await userByEmail(email, true);
-    } catch (e) {
-      log(`sign-in refused for ${email}: ${e.message}`);
-      return invalid();
+    // never makes a user: a code only works for someone the app has made a confirmed user for
+    const user = await userByEmail(email);
+    if (!user || !user.email_confirmed_at) return invalid();
+    if (isBanned(user)) {
+      log(`sign-in refused for ${email}: banned`);
+      return authError(res, 403, "user_banned", "User is banned");
     }
-    if (!user) return invalid();
     log(`signed in ${email}`);
-    return json(res, 200, sessionFor(user));
+    return json(res, 200, sessionFor(await markSignedIn(user)));
   }
 
   if (route === "POST /token") {
@@ -397,8 +414,9 @@ async function auth(req, res, url) {
     const grant = url.searchParams.get("grant_type");
     if (grant === "refresh_token") {
       const known = readRefreshToken(body?.refresh_token);
-      const user = known && !signedOut.has(known.sessionId) ? await userById(known.userId) : null;
+      const user = known && !signedOut.has(known.sessionId) ? await userById(known.userId, { fresh: true }) : null;
       if (!user) return authError(res, 400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found");
+      if (isBanned(user)) return authError(res, 400, "user_banned", "User is banned");
       return json(res, 200, sessionFor(user, { sessionId: known.sessionId }));
     }
     if (grant === "pkce") {
@@ -409,12 +427,130 @@ async function auth(req, res, url) {
         return authError(res, 400, "flow_state_not_found", "invalid flow state, no valid flow state found");
       }
       authCodes.delete(body.auth_code);
-      const user = await userById(entry.userId);
+      const user = await userById(entry.userId, { fresh: true });
       if (!user) return authError(res, 400, "flow_state_not_found", "invalid flow state, no valid flow state found");
+      if (isBanned(user)) return authError(res, 403, "user_banned", "User is banned");
       log(`signed in ${user.email} (by link)`);
-      return json(res, 200, sessionFor(user));
+      return json(res, 200, sessionFor(await markSignedIn(user)));
     }
     return authError(res, 400, "invalid_request", `The local gateway does not do grant_type=${grant ?? ""}. It does refresh_token and pkce.`);
+  }
+
+  return notServed(req, res, url);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// /auth/v1/admin/users : the users, for the server's service-role key only (Settings > Staff makes and manages them)
+// ---------------------------------------------------------------------------------------------------------------------
+/** True when the request carries the service-role key as its bearer token, as Supabase Auth's admin routes insist. */
+function isServiceRole(req) {
+  try {
+    return verifyJwt(bearerOf(req) ?? "").role === "service_role";
+  } catch {
+    return false;
+  }
+}
+
+/** A Go-style duration as Supabase Auth takes it for ban_duration ("876000h", "30m"), as a Postgres interval. */
+function banInterval(value) {
+  const m = /^(\d{1,7})(h|m|s)$/.exec(String(value));
+  return m ? `${m[1]} ${{ h: "hours", m: "minutes", s: "seconds" }[m[2]]}` : null;
+}
+
+async function admin(req, res, url) {
+  const rest = url.pathname.slice("/auth/v1/admin".length);
+  if (!isServiceRole(req)) {
+    req.resume();
+    return authError(res, 403, "not_admin", "User not allowed");
+  }
+  const one = /^\/users\/([^/]+)$/.exec(rest);
+  const userJson = (row) => userObject(row);
+  const asked = (row) => (row ? json(res, 200, userJson(row)) : authError(res, 404, "user_not_found", "User not found"));
+
+  if (req.method === "POST" && rest === "/users") {
+    const body = await readJson(req);
+    const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!EMAIL.test(email)) return authError(res, 400, "validation_failed", "Unable to validate email address: invalid format");
+    if (await userByEmail(email)) return authError(res, 422, "email_exists", "A user with this email address has already been registered");
+    let row;
+    try {
+      // the insert runs the schema's triggers: auth_user_gate refuses an address that is not active on the staff list,
+      // auth_user_link links a confirmed user to its staff row
+      row = firstRow(await sql(
+        `with u as (insert into auth.users (email, email_confirmed_at) values (:'email', case when :'confirm' = 'yes' then now() end)
+                    returning ${USER_COLUMNS})
+         select row_to_json(u) from u;`,
+        { email, confirm: body.email_confirm === true ? "yes" : "no" },
+      ));
+    } catch (e) {
+      log(`user not made for ${email}: ${e.message}`);
+      return authError(res, 500, "unexpected_failure", "Database error creating new user");
+    }
+    log(`user made for ${email}${body.email_confirm === true ? " (confirmed)" : ""}`);
+    return json(res, 200, userJson(row));
+  }
+
+  if (req.method === "GET" && rest === "/users") {
+    const perPage = Math.min(Math.max(Number.parseInt(url.searchParams.get("per_page") || "50", 10) || 50, 1), 1000);
+    const page = Math.max(Number.parseInt(url.searchParams.get("page") || "1", 10) || 1, 1);
+    const out = await sql(
+      `select coalesce(json_agg(row_to_json(u)), '[]'::json) from (select ${USER_COLUMNS} from auth.users order by created_at, id limit :'limit' offset :'offset') u;
+       select count(*) from auth.users;`,
+      { limit: String(perPage), offset: String((page - 1) * perPage) },
+    );
+    const [rowsLine, countLine] = out.trim().split("\n");
+    const total = Number(countLine);
+    const last = Math.max(Math.ceil(total / perPage), 1);
+    const links = [...(page < last ? [`</admin/users?page=${page + 1}&per_page=${perPage}>; rel="next"`] : []), `</admin/users?page=${last}&per_page=${perPage}>; rel="last"`];
+    return json(res, 200, { users: JSON.parse(rowsLine).map(userJson), aud: "authenticated" }, { "x-total-count": String(total), link: links.join(", ") });
+  }
+
+  if (one && req.method === "GET") return asked(await userById(one[1], { fresh: true }));
+
+  if (one && req.method === "PUT") {
+    const body = (await readJson(req)) ?? {};
+    const id = one[1];
+    if (!(await userById(id, { fresh: true }))) return authError(res, 404, "user_not_found", "User not found");
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : null;
+    if (email !== null && !EMAIL.test(email)) return authError(res, 400, "validation_failed", "Unable to validate email address: invalid format");
+    let ban = "keep";
+    let banFor = "0 seconds";
+    if (body.ban_duration !== undefined) {
+      const interval = body.ban_duration === "none" ? null : banInterval(body.ban_duration);
+      if (body.ban_duration !== "none" && !interval) return authError(res, 400, "validation_failed", `invalid format for ban duration: ${String(body.ban_duration).slice(0, 40)}`);
+      ban = interval ? "set" : "none";
+      banFor = interval ?? banFor;
+    }
+    let row;
+    try {
+      row = firstRow(await sql(
+        `with u as (
+           update auth.users set
+             email = case when :'set_email' = 'yes' then :'email' else email end,
+             email_confirmed_at = case when :'confirm' = 'yes' then coalesce(email_confirmed_at, now()) else email_confirmed_at end,
+             banned_until = case :'ban' when 'keep' then banned_until when 'none' then null else now() + (:'ban_for')::interval end
+           where id = :'id'
+           returning ${USER_COLUMNS})
+         select row_to_json(u) from u;`,
+        { id, set_email: email === null ? "no" : "yes", email: email ?? "", confirm: body.email_confirm === true ? "yes" : "no", ban, ban_for: banFor },
+      ));
+    } catch (e) {
+      if (/duplicate key/i.test(e.message)) return authError(res, 422, "email_exists", "A user with this email address has already been registered");
+      throw e;
+    }
+    log(`user ${id} changed${email ? " (email)" : ""}${ban === "set" ? ` (banned for ${banFor})` : ban === "none" ? " (ban lifted)" : ""}`);
+    return asked(row);
+  }
+
+  if (one && req.method === "DELETE") {
+    await readBody(req, 1024 * 1024);
+    const id = one[1];
+    if (!UUID.test(id)) return authError(res, 404, "user_not_found", "User not found");
+    const out = await sql(`delete from auth.users where id = :'id' returning id;`, { id });
+    userCache.delete(id);
+    if (!out.trim()) return authError(res, 404, "user_not_found", "User not found");
+    log(`user ${id} deleted`);
+    return json(res, 200, {});
   }
 
   return notServed(req, res, url);
