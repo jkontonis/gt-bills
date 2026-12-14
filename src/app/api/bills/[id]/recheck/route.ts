@@ -8,7 +8,7 @@
  * Can take a few minutes, like anything that asks Reckon a question.
  */
 import { ApiFailure, handle, notFound, readBody, recheckBody, requireStaff, rowId } from "@/lib/api/server";
-import type { SaveBillResponse } from "@/lib/api/types";
+import type { RecheckBody, RecheckResponse } from "@/lib/api/types";
 import { serverCtx } from "@/lib/app/ctx";
 import { reconcileBill } from "@/lib/bills/reconcile";
 import { billAnswer } from "@/lib/bills/service";
@@ -21,7 +21,7 @@ const BILL_NOT_FOUND = "That bill could not be found. It may have been removed. 
 export const POST = handle(async (request, { params }: { params: Promise<{ id: string }> }) => {
   const staff = await requireStaff();
   const id = rowId((await params).id, BILL_NOT_FOUND);
-  const body = await readBody(request, recheckBody, { optional: true });
+  const body: RecheckBody = await readBody(request, recheckBody, { optional: true });
   const giveUp = body.give_up === true;
   if (giveUp && staff.role !== "admin") {
     throw new ApiFailure(403, "Only an admin can stop waiting for Reckon on a bill. Ask an admin to look at this one.", "admin_only");
@@ -29,5 +29,5 @@ export const POST = handle(async (request, { params }: { params: Promise<{ id: s
   const ctx = serverCtx();
   if (!(await ctx.repo.getBill(id))) throw notFound(BILL_NOT_FOUND);
   await reconcileBill(ctx, id, giveUp ? { giveUp: true } : undefined);
-  return (await billAnswer(ctx, id)) satisfies SaveBillResponse;
+  return (await billAnswer(ctx, id)) satisfies RecheckResponse;
 });

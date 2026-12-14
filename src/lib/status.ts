@@ -132,6 +132,29 @@ export function isEditable(status: BillStatus): boolean {
   return EDITABLE_STATUSES.includes(status);
 }
 
+/**
+ * What to tell the person once Reckon has been asked about an unconfirmed send (POST /api/bills/[id]/recheck), from
+ * where the bill now stands. `giveUp` is the admin's "Mark as not sent". The review screen and the inbox both say
+ * it in these words.
+ */
+export function afterRecheck(status: BillStatus, giveUp = false): { kind: "ok" | "info"; text: string } {
+  switch (status) {
+    case "posted":
+      return { kind: "ok", text: "Reckon has this bill, so it is now marked In Reckon. Nothing was sent again." };
+    case "post_failed":
+      return giveUp
+        ? { kind: "ok", text: "Marked as not sent. Check it over, then approve it again to send it." }
+        : { kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. Check it over, then approve it again to send it." };
+    case "post_unknown":
+    case "posting":
+      return giveUp
+        ? { kind: "info", text: "This bill is still with Reckon, so it was not marked as not sent. Try again in a few minutes." }
+        : { kind: "info", text: "Reckon does not show this bill yet. It may still be working on it, so the app keeps checking and will not send it twice." };
+    default:
+      return { kind: "info", text: "This bill has moved on since this page was opened. It is shown as it stands now." };
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Documents (the original files)
 // ---------------------------------------------------------------------------------------------------------------------

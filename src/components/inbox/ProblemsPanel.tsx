@@ -2,9 +2,15 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { CheckCircle2, Send } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { CheckCircle2, RotateCw, Send } from "lucide-react";
 import Banner from "@/components/ui/Banner";
 import EmptyState from "@/components/ui/EmptyState";
+import Spinner from "@/components/ui/Spinner";
+import { useToast } from "@/components/ui/Toast";
+import { api, apiErrorMessage } from "@/lib/api/client";
+import type { RecheckBody, RecheckResponse } from "@/lib/api/types";
+import { afterRecheck } from "@/lib/status";
 import BillsTable from "./BillsTable";
 import { billHref, count, supplierLabel } from "./format";
 import { ReckonNotReady, useReckonReadiness } from "./ReckonReadiness";
@@ -17,18 +23,40 @@ import type { InboxBill } from "./tabs";
  *
  * - Not sent: the reason is under the status. "Send again" goes through the same confirmation and the same send as
  *   Ready to send; "Open" is for fixing the bill first. With several, "Send all again" does them in one go.
- * - Sending / Checking with Reckon: nothing to press. The header's watcher keeps asking Reckon and refreshes the page
- *   when they settle.
+ * - Sending: nothing to press. The header's watcher keeps asking Reckon and refreshes the page when it settles.
+ * - Checking with Reckon: the watcher keeps asking as well, and "Check with Reckon again" asks straight away (the same
+ *   POST /api/bills/[id]/recheck the bill's own page uses, in the same words). It only ever looks in Reckon; it never
+ *   sends. "Mark as not sent" is on the bill's own page only, because it needs a careful look at the bill first.
  */
 export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
   const [confirming, setConfirming] = useState<InboxBill[] | null>(null);
+  /** The bill Reckon is being asked about right now. One at a time: Reckon answers one question at a time anyway. */
+  const [asking, setAsking] = useState<string | null>(null);
+  const { toast } = useToast();
+  const router = useRouter();
   const job = useSendJob();
   const sending = job?.state === "sending";
   const failed = bills.filter((b) => b.status === "post_failed");
   const inFlight = bills.length - failed.length;
+  const unconfirmed = bills.filter((b) => b.status === "post_unknown").length;
   const { readiness, recheck, rechecking } = useReckonReadiness(failed.length > 0, job ? `${job.seq}:${job.state}` : "");
   const blocked = readiness.phase === "blocked";
   const cannotSend = sending || blocked || readiness.phase === "checking";
+
+  async function checkWithReckon(bill: InboxBill) {
+    if (asking) return;
+    setAsking(bill.id);
+    try {
+      const body: RecheckBody = {};
+      const answer = await api<RecheckResponse>(`/api/bills/${encodeURIComponent(bill.id)}/recheck`, { method: "POST", body });
+      toast(afterRecheck(answer.bill.status));
+    } catch (e) {
+      toast({ kind: "error", text: apiErrorMessage(e, "Reckon could not be asked about this bill just now. Try again in a few minutes.") });
+    } finally {
+      setAsking(null);
+      router.refresh(); // wherever the bill ended up, show the list as it stands now
+    }
+  }
 
   if (bills.length === 0) {
     return (
@@ -43,6 +71,8 @@ export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
       {inFlight > 0 && (
         <Banner kind="info" title={`${count(inFlight, "bill")} ${inFlight === 1 ? "is" : "are"} with Reckon now`}>
           The app is checking with Reckon and will not send anything twice. This page updates by itself; there is nothing you need to do.
+          {unconfirmed > 0 && " If a bill has been Checking with Reckon for a while, Check with Reckon again asks straight away."}
+          {asking && <span className="block mt-1" aria-live="polite">Asking Reckon now. This can take a few minutes.</span>}
         </Banner>
       )}
       {blocked && <ReckonNotReady readiness={readiness} recheck={recheck} rechecking={rechecking} />}
@@ -68,6 +98,18 @@ export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
             {bill.status === "post_failed" && !blocked && (
               <button type="button" className="btn btn-sm" disabled={cannotSend} onClick={() => setConfirming([bill])} aria-label={`Send ${supplierLabel(bill)} again`}>
                 <Send size={14} aria-hidden="true" /> Send again
+              </button>
+            )}
+            {bill.status === "post_unknown" && (
+              <button
+                type="button"
+                className="btn btn-sm whitespace-nowrap"
+                disabled={asking !== null || sending}
+                onClick={() => void checkWithReckon(bill)}
+                title="Look in Reckon for this bill now"
+                aria-label={`Check with Reckon again about ${supplierLabel(bill)}`}
+              >
+                {asking === bill.id ? <Spinner size={14} /> : <RotateCw size={14} aria-hidden="true" />} Check with Reckon again
               </button>
             )}
             {/* a link styled as a button gets smaller, bolder type than the real button beside it: match the button */}

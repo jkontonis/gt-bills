@@ -117,10 +117,22 @@ export interface ApproveBody extends SaveBillBody {
 export interface NotApprovableError extends ApiError {
   code: "not_approvable";
   issues: Issue[];
+  bill?: BillWithLines; // the bill as saved (the edits sent with the approval were kept, so its version has moved on)
 }
 // POST /api/bills/[id]/unapprove — back to needs_review (from approved or post_failed). Answers SaveBillResponse.
 // POST /api/bills/[id]/discard  { reason: string } — answers SaveBillResponse.
 // POST /api/bills/[id]/restore — discarded back to needs_review. Answers SaveBillResponse.
+
+/**
+ * POST /api/bills/[id]/recheck — looks in Reckon for a bill whose send was never confirmed ("Checking with Reckon")
+ * and settles it one way or the other. The body is optional. Answers SaveBillResponse: the bill as it now stands.
+ * Any staff member may ask; `give_up: true` (stop waiting and treat the send as not having happened, so the bill can
+ * be sent again) is for an admin only, 403 with code "admin_only" otherwise. Can take a few minutes.
+ */
+export interface RecheckBody {
+  give_up?: boolean;
+}
+export type RecheckResponse = SaveBillResponse;
 
 // --- sending to Reckon -------------------------------------------------------------------------------------------------
 

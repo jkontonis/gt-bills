@@ -26,9 +26,9 @@ import { nudgeInFlightWatcher } from "@/components/shell/InFlightWatcher";
 import { useRefData } from "@/components/shell/RefDataProvider";
 import { useToast } from "@/components/ui/Toast";
 import { api, apiErrorMessage, hasApiCode, isAbortError } from "@/lib/api/client";
-import type { ApproveBody, BillDetail, NotApprovableError, RederiveBody, SaveBillBody, SaveBillResponse } from "@/lib/api/types";
+import type { ApproveBody, BillDetail, NotApprovableError, RecheckBody, RecheckResponse, RederiveBody, SaveBillBody, SaveBillResponse } from "@/lib/api/types";
 import { formatMoney } from "@/lib/money";
-import { isInFlight } from "@/lib/status";
+import { afterRecheck, isInFlight } from "@/lib/status";
 import type { BillStatus, BillWithLines, Issue, LineMode, ReckonSupplier, ReckonTaxCode } from "@/lib/types";
 import {
   balanceOf, blankLine, cleanText, draftFromBill, firstLineWithoutAmount, headerPatch, linesChanged, MAX_REF_LENGTH, sameAsSent, sameContent,
@@ -247,25 +247,6 @@ function reducer(state: State, action: Action): State {
       const issues = next.issues ?? [];
       return { ...state, detail: next, issues, acknowledged: ticksThatStand(state.acknowledged, state.issues, issues) };
     }
-  }
-}
-
-/** What to tell the person once Reckon has been asked about an unconfirmed send, from where the bill now stands. */
-function afterRecheck(status: BillStatus, giveUp: boolean): { kind: "ok" | "info"; text: string } {
-  switch (status) {
-    case "posted":
-      return { kind: "ok", text: "Reckon has this bill, so it is now marked In Reckon. Nothing was sent again." };
-    case "post_failed":
-      return giveUp
-        ? { kind: "ok", text: "Marked as not sent. Check it over, then approve it again to send it." }
-        : { kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. Check it over, then approve it again to send it." };
-    case "post_unknown":
-    case "posting":
-      return giveUp
-        ? { kind: "info", text: "This bill is still with Reckon, so it was not marked as not sent. Try again in a few minutes." }
-        : { kind: "info", text: "Reckon does not show this bill yet. It may still be working on it, so the app keeps checking and will not send it twice." };
-    default:
-      return { kind: "info", text: "This bill has moved on since this page was opened. It is shown as it stands now." };
   }
 }
 
@@ -638,7 +619,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
           if (!hasApiCode(e, "stale") && !isAbortError(e)) void quietReload();
           return;
         }
-        const answer = e.body as (Partial<NotApprovableError> & { bill?: BillWithLines }) | null;
+        const answer = e.body as Partial<NotApprovableError> | null;
         const refused = Array.isArray(answer?.issues) ? answer.issues : [];
         dispatch({ type: "refused", issues: refused, sent: s.draft });
         toast({ kind: "error", text: e.message });
@@ -798,7 +779,8 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
     let done = false;
     await run(giveUp ? "give-up" : "recheck", async () => {
       try {
-        const res = await api<SaveBillResponse | undefined>(`/api/bills/${id}/recheck`, { method: "POST", body: giveUp ? { give_up: true } : {} });
+        const body: RecheckBody = giveUp ? { give_up: true } : {};
+        const res = await api<RecheckResponse | undefined>(`/api/bills/${id}/recheck`, { method: "POST", body });
         let now: BillStatus;
         if (res && res.bill) {
           dispatch({ type: "moved", bill: res.bill, issues: res.issues ?? [] });

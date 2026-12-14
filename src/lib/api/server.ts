@@ -20,6 +20,7 @@ import type {
   ApproveBody,
   CreateSupplierBody,
   PostBillsBody,
+  RecheckBody,
   RederiveBody,
   RegisterDocumentBody,
   SaveBillBody,
@@ -418,7 +419,7 @@ export const discardBody: z.ZodType<{ reason?: string | null }> = z.object({
 });
 
 /** POST /api/bills/[id]/recheck. */
-export const recheckBody: z.ZodType<{ give_up?: boolean }> = z.object({ give_up: z.boolean().optional() });
+export const recheckBody: z.ZodType<RecheckBody> = z.object({ give_up: z.boolean().optional() });
 
 export const postBillsBody: z.ZodType<PostBillsBody> = z.object({
   bill_ids: z
