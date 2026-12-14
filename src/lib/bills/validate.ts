@@ -15,8 +15,8 @@ import { daysBetween, formatAuDate, isIsoDate } from "@/lib/dates";
 import { formatMoney, isCents } from "@/lib/money";
 import { formatQuantity } from "@/lib/reckon/qbxml";
 import { sameBusinessName } from "@/lib/text";
-import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierSettings } from "@/lib/types";
-import { figuresRead, gstFreeLinesOnDocument, gstFreeOnDocument, readingBearsOut, readingMismatch, type FiguresRead, type ReadingMismatch } from "./derive";
+import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierLineRule, SupplierSettings } from "@/lib/types";
+import { figuresRead, gstFreeLinesOnDocument, gstFreeOnDocument, readingBearsOut, readingMismatch, rememberedLine, type FiguresRead, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
 import { DUPLICATE_IN_APP, inAppDuplicateKey, tickKey, warningKey } from "./ticks";
 
@@ -36,6 +36,12 @@ export interface ValidateContext extends BillCheckContext {
   duplicates: Bill[];
   today: string; // yyyy-mm-dd, Melbourne
   businessName?: string; // who documents should be addressed to
+  /**
+   * The supplier's remembered lines (lib/bills/learn): how each kind of line was coded on bills a person approved.
+   * A GST-free line one of them codes GST-free is a person's coding, not only the sums' (see gstFreeLinesNotMarked).
+   * Left out, no line counts as coded that way.
+   */
+  rules?: readonly SupplierLineRule[];
 }
 
 /** Reckon's limit for a bill's Ref No. (qbXML RefNumber). */
@@ -578,10 +584,12 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     // --- the GST-free lines of a bill entered line by line --------------------------------------------------------------
     // The same thing one line at a time. A row the document does not say is GST-free (a balance brought forward copied as
     // a line, say) is coded GST-free when that is what makes the sums work against the GST, and nothing else would show
-    // it. Each GST-free line has to be one the document marks GST-free, or a person looks at it. How the line came to be
-    // coded GST-free does not count: a remembered line was only ever one person's tick on an earlier bill.
+    // it. So a person looks at each GST-free line that is GST-free only because the sums need it: one the document does
+    // not mark GST-free, and that no person has coded GST-free before either (see codedGstFreeByAPerson). A supplier of
+    // whole birds and cartons whose invoices mark only the cartons is the everyday case: once the birds are remembered
+    // as GST-free, or the supplier's usual tax code is GST-free, their invoices go through with nothing to tick.
     if (!summary && totalOk && linesGst > 0) {
-      const unmarked = gstFreeLinesNotMarked(bill, lines, total, statedGst ?? linesGst, rateOf, ctx);
+      const unmarked = gstFreeLinesNotMarked(bill, lines, total, statedGst ?? linesGst, rateOf, ctx).filter((l) => !codedGstFreeByAPerson(l, bill, ctx));
       if (unmarked.length > 0) {
         const one = unmarked.length === 1;
         const named = listed(unmarked.map((l) => `${lineLabel(l)}, ${formatMoney(l.amount_ex_cents)}`), "; ");

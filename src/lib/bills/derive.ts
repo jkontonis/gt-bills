@@ -173,6 +173,20 @@ interface Coding {
   defaultClass: string | null;
 }
 
+/**
+ * How this supplier's line with this description was coded when a person last approved one (lib/bills/learn): the
+ * remembered line used most often, then the latest. Null when there is none, or the description is too short to go by.
+ * The one rule for it: a new bill is coded by it here, and validation asks it whether a person stands behind a line.
+ */
+export function rememberedLine(rules: readonly SupplierLineRule[], supplierListId: string | null, description: string): SupplierLineRule | null {
+  if (!supplierListId) return null;
+  const key = normaliseDescription(description);
+  if (key.length < 3) return null;
+  const hits = rules.filter((r) => r.supplier_list_id === supplierListId && r.match_text === key);
+  hits.sort((a, b) => b.uses - a.uses || (a.updated_at < b.updated_at ? 1 : -1));
+  return hits[0] ?? null;
+}
+
 function coding(ctx: DeriveLinesContext): Coding {
   const codes = ctx.refData.taxCodes;
   // settings for another supplier say nothing about this one
@@ -209,13 +223,7 @@ function coding(ctx: DeriveLinesContext): Coding {
       const rate = rule?.tax_code ? rateFor(rule.tax_code, codes) : null;
       return rule?.tax_code && rate !== null ? { code: rule.tax_code, rate, settled: true } : null;
     },
-    ruleFor: (description) => {
-      const key = normaliseDescription(description);
-      if (key.length < 3) return null;
-      const hits = rules.filter((r) => r.match_text === key);
-      hits.sort((a, b) => b.uses - a.uses || (a.updated_at < b.updated_at ? 1 : -1));
-      return hits[0] ?? null;
-    },
+    ruleFor: (description) => rememberedLine(rules, ctx.supplierListId, description),
     defaultAccount: supplier?.default_account_list_id ?? null,
     defaultClass: supplier?.default_class_list_id ?? null,
   };

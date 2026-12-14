@@ -28,7 +28,7 @@ export async function supabaseServer() {
 }
 
 /**
- * Client with the secret key: bypasses RLS. Server only. Use sparingly (allow-list check, document reading).
+ * Client with the secret key: bypasses RLS. Server only. Use sparingly (the staff list and its sign-ins, document reading).
  * (A secret key is refused by Supabase when the request looks like it came from a browser; this one never does.)
  */
 export function supabaseAdmin() {
