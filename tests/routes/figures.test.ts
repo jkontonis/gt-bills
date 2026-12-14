@@ -157,6 +157,46 @@ describe("M-4 through the routes: what a summary bill codes GST-free", () => {
     expect(saved.issues).toEqual([]);
   });
 
+  // The repair of M-4: the same reading on a supplier whose bills are entered line by line. The balance row lands as
+  // a line of its own, coded GST-free only because the GST does not cover it. It used to be approved with nothing asked.
+  for (const [what, usage] of [
+    ["the usage line marked taxable", { gst_treatment: "taxable" as const, amount_includes_gst: false }],
+    ["the usage line carrying its own GST", { gst_amount: 30 }],
+  ] as const) {
+    it(`line by line, a balance brought forward coded GST-free has to be looked at (${what})`, async () => {
+      await codeHazeldene(h.world.repo, { line_mode: "lines" });
+      const lines = [exLine({ description: "Balance brought forward", amount: 500 }), exLine({ description: "Usage and supply", amount: 300, ...usage })];
+      const d = await open(hazeldene({ invoice_number: `M4-L-${fileNumber}`, subtotal_ex_gst: null, gst_total: 30, total_inc_gst: 830, lines }));
+      expect(d.bill.line_mode).toBe("lines");
+      expect(money(d)).toEqual([
+        [50000, 0, "NCF"],
+        [30000, 3000, "NCG"],
+      ]);
+      expect(d.issues?.[0].message).toContain("Line 1 (Balance brought forward), $500.00, is treated as GST-free because the GST ($30.00) only covers $300.00.");
+      expect(d.issues?.[0].line).toBe(0);
+      await approvedOnlyOnceTicked(d, ["warning:gst_free_part_unexplained"]);
+    });
+  }
+
+  it("line by line, the tick is for the amount: a changed GST-free line asks again", async () => {
+    await codeHazeldene(h.world.repo, { line_mode: "lines" });
+    const lines = [exLine({ description: "Balance brought forward", amount: 500 }), exLine({ description: "Usage and supply", amount: 300, gst_treatment: "taxable", amount_includes_gst: false })];
+    const d = await open(hazeldene({ invoice_number: "M4-L-T", subtotal_ex_gst: null, gst_total: 30, total_inc_gst: 830, lines }));
+    const tick = ticks(d.issues);
+    // the reviewer changes the balance line to $400.00 and the total to $730.00 with the old tick: refused
+    const patch = { total_cents: 73000 };
+    const changed = d.bill.lines.map((l) => ({ ...l, amount_ex_cents: l.position === 0 ? 40000 : l.amount_ex_cents }));
+    const no = await refused(
+      await approveRoute(request("POST", `/api/bills/${d.bill.id}/approve`, { body: { version: d.bill.version, patch, lines: changed, acknowledged: tick } }), params({ id: d.bill.id })),
+      422,
+    );
+    expect(codes(no.issues as Issue[])).toEqual(["warning:gst_free_part_unexplained"]);
+    expect((no.issues as Issue[])[0].message).toContain("$400.00");
+    // and a GST-free line the document does mark GST-free asks nothing
+    const marked = await open(hazeldene({ invoice_number: "M4-L-M", subtotal_ex_gst: null, gst_total: 30, total_inc_gst: 830, lines: [{ ...lines[0], gst_treatment: "gst_free" }, lines[1]] }));
+    expect(marked.issues).toEqual([]);
+  });
+
   it("an amount due that is not the total is pointed out before the bill can go", async () => {
     await codeHazeldene(h.world.repo);
     const d = await open(hazeldene({ invoice_number: "M4-C", amount_due: 610 }));

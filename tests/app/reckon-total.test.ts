@@ -9,9 +9,9 @@ import { markCheckedInReckon } from "@/lib/bills/checked";
 import { CHECKED_IN_RECKON_EVENT, needsCheckInReckon, totalsApart } from "@/lib/bills/inReckon";
 import { postBills } from "@/lib/bills/posting";
 import { reconcileBill } from "@/lib/bills/reconcile";
-import { Refusal } from "@/lib/bills/service";
+import { billAnswer, Refusal } from "@/lib/bills/service";
 import type { BillWithLines } from "@/lib/types";
-import { accountId, approvedBill, closeWorlds, ELECTRICITY, enterInReckon, fresh, inReckon, isStaffSentence, line, processedWith, world, type World } from "./helpers";
+import { accountId, approvedBill, closeWorlds, ELECTRICITY, enterInReckon, FREIGHT_IN, fresh, inReckon, isStaffSentence, line, MALLEE, processedWith, world, type World } from "./helpers";
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -282,5 +282,44 @@ describe("marking a bill as checked in Reckon", () => {
     const refused = await markCheckedInReckon(w.ctx, NO_SUCH_ID, "anything", w.staff.id).catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(Refusal);
     expect(refused).toMatchObject({ kind: "not_found" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The repair of M-2's warning before the send: Reckon's "use supplier tax codes" setting alone no longer puts a bill to
+// the reviewer (it did for about one clean invoice in eleven, for every supplier). A bill of the same supplier that
+// has already gone into Reckon with a different total is what makes the app expect it again.
+describe("before the next bill from a supplier whose last one landed with a different total", () => {
+  const nextOne = (w: World, supplier: string, ref: string) =>
+    approvedBill(w, {
+      supplier,
+      ref_number: ref,
+      status: "needs_review",
+      approved_by: null,
+      approved_at: null,
+      approved_version: null,
+      // $10.05 + $1.00: Reckon's own sum is $1.01, and the account (freight) has no default tax code
+      lines: [line(w, { description: "Delivery", amount_ex_cents: 1005, gst_cents: 100, account_list_id: accountId(w, FREIGHT_IN) })],
+    });
+  const warned = async (w: World, id: string) => (await billAnswer(w.ctx, id)).issues.filter((i) => i.code === "gst_override_may_be_ignored");
+
+  it("warns, naming the earlier bill, once Reckon is set to use supplier tax codes and has done so for this supplier", async () => {
+    const w = await recalculatingWorld();
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    const before = await nextOne(w, "Bass Coast Energy", "BCE-100");
+    expect(await warned(w, before.id)).toEqual([]); // nothing on record yet: the setting alone says nothing about this supplier
+
+    const { bill: earlier } = await landedForADifferentTotal(w);
+
+    const issues = await warned(w, before.id);
+    expect(issues).toHaveLength(1);
+    expect(issues[0].message).toContain(`an earlier bill from them (Ref No. ${earlier.ref_number}) went into Reckon with a total of $110.00, not the $110.01 sent.`);
+    expect(isStaffSentence(issues[0].message)).toBe(true);
+    // another supplier's bill with the same figures is not touched by it
+    const other = await nextOne(w, MALLEE, "MAL-100");
+    expect(await warned(w, other.id)).toEqual([]);
+    // and with the setting off, the supplier's record says nothing either
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: false });
+    expect(await warned(w, before.id)).toEqual([]);
   });
 });

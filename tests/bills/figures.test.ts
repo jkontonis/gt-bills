@@ -69,7 +69,8 @@ describe("M-1: a GST the document does not show is never made up", () => {
     const off = only(issues, "reading_lines_mismatch");
     expect(off.message).toContain("$1,000.00");
     expect(off.message).toContain("$1,050.00");
-    expect(off.message).toContain("no GST is entered");
+    // (changed in the repair: "no GST is entered" read as if the bill claimed none, whatever its lines carried)
+    expect(off.message).toContain("and the GST box is empty");
   });
 
   it("the way out is in the message: type the GST the document shows", () => {
@@ -333,18 +334,23 @@ describe("M-4: what a summary bill codes GST-free is pointed out unless the docu
     expect(check(corrected)).toEqual([]);
   });
 
-  it("is about summary bills with a GST-free part beside a taxable one, and nothing else", () => {
+  it("is about bills with a GST-free part beside a taxable one, and nothing else", () => {
     // wholly GST-free: the document's GST of zero says so
     expect(check(derived(invoice({ gst_total: 0, total_inc_gst: 500, lines: [] }), "summary"))).toEqual([]);
     // wholly taxable
     expect(check(derived(invoice({ gst_total: 30, total_inc_gst: 330, lines: [] }), "summary"))).toEqual([]);
-    // entered line by line, every line is on screen with its own tax code
+    // Changed in the repair of M-4: entered line by line, the balance row is on screen under its own name, but it is
+    // coded GST-free only because the GST does not cover it, and nothing on the document says it is GST-free. That is
+    // the same hole as on a summary bill, so the same tick is asked for, naming the line and the amount.
     const eachLine = derived(invoice({ subtotal_ex_gst: 800, gst_total: 30, total_inc_gst: 830, lines: [broughtForward, usage] }), "lines");
     expect(money(eachLine)).toEqual([
       [50000, 0, "NCF"],
       [30000, 3000, "NCG"],
     ]);
-    expect(check(eachLine).some((i) => i.code === "gst_free_part_unexplained")).toBe(false);
+    const issues = check(eachLine);
+    expect(codes(issues)).toEqual([UNMARKED]);
+    expect(issues[0].message).toContain("Line 1 (Balance brought forward), $500.00, is treated as GST-free because the GST ($30.00) only covers $300.00.");
+    expect(issues[0].line).toBe(0);
   });
 
   it("gstFreeOnDocument counts only what the document marks, and only when its lines bear the figures out", () => {

@@ -669,9 +669,20 @@ export function readingBearsOut(inv: unknown, figures: ReadingFigures, ctx: Pick
  * not the document's word. As with readingMismatch, the supplier's default tax code and remembered lines are left out.
  */
 export function gstFreeOnDocument(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): Cents {
+  return sum(gstFreeLinesOnDocument(inv, figures, ctx));
+}
+
+/**
+ * The same, line by line: the amount excluding GST of each invoice line the document itself marks GST-free, in the
+ * order printed. Empty when the reading's lines do not bear the bill's total and GST out, or there are none.
+ *
+ * A bill entered line by line is held against this one line at a time: each of its GST-free lines has to be one of
+ * these, or a person has to look (see validate).
+ */
+export function gstFreeLinesOnDocument(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): Cents[] {
   const held = linesAgainst(inv, figures, ctx);
-  if (held === null || !held.lines.reconciled) return 0;
-  return sum(held.lines.ex.filter((_, i) => held.lines.raw[i].treatment === "gst_free"));
+  if (held === null || !held.lines.reconciled) return [];
+  return held.lines.ex.filter((_, i) => held.lines.raw[i].treatment === "gst_free");
 }
 
 /** The reading's lines worked out against a bill's own total and GST, knowing nothing about the supplier. Null: nothing to work out. */
