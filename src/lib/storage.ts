@@ -38,7 +38,10 @@ function safeFileName(fileName: string): string {
 /**
  * Where a document is stored inside the bucket: `2026/12/<id>-<safe-file-name>`.
  * The year and month are Melbourne's, so the folders line up with what the office calls "December".
- * The id (the document's own, a UUID) makes the path unique even when two files share a name.
+ * The id is a fresh random UUID made by the caller, there only to keep the path unique when two files share a name.
+ * It is NOT the document's id: the file has to be in the bucket before the `documents` row is written, and the
+ * database gives that row its own id. So never rebuild a path from `document.id`; the stored
+ * `documents.storage_path` is the only way to find a file again.
  */
 export function storagePathFor(fileName: string, now: Date, id: string): string {
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new Error("storagePathFor needs a valid date.");

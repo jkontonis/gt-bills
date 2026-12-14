@@ -97,7 +97,7 @@ describe("randomised: readings that do not add up", () => {
       const issues = validateBill(bill, validateCtx());
       for (const i of issues) expect(i.message, label).not.toMatch(/undefined|NaN|\[object/);
       const errors = issues.filter((i) => i.level === "error");
-      const opts = { settings: settings({ amounts_mode: r.pick(["net", "gross"] as const) }), refData: refData(), marker: "GTB-7K2M9QXA", requestId: "r1" };
+      const opts = { settings: settings({ amounts_mode: r.pick(["net", "gross"] as const) }), refData: refData(), marker: "GTB-7K2M9QXA", requestId: "r1", taxInclusiveAllowed: true };
       const map = () => (bill.doc_type === "credit" ? toVendorCreditAddInput(bill, opts) : toBillAddInput(bill, opts));
       if (errors.length === 0) {
         // nothing blocks it: then it really does add up, and it maps to exactly its total
@@ -203,7 +203,7 @@ describe("randomised: what is mapped is what the qbXML layer builds", () => {
       expect(validateBill(bill, validateCtx()).filter((i) => i.level === "error"), label).toEqual([]);
 
       for (const amounts_mode of ["net", "gross"] as const) {
-        const opts = { settings: settings({ amounts_mode, ap_account_list_id: r.pick([null, ACC_AP]) }), refData: refData(), marker: "GTB-7K2M9QXA", requestId: `gtb-${n}` };
+        const opts = { settings: settings({ amounts_mode, ap_account_list_id: r.pick([null, ACC_AP]) }), refData: refData(), marker: "GTB-7K2M9QXA", requestId: `gtb-${n}`, taxInclusiveAllowed: true };
         const rq = credit ? vendorCreditAddRq(toVendorCreditAddInput(bill, opts)) : billAddRq(toBillAddInput(bill, opts));
         expect(rq.name, label).toBe(credit ? "VendorCreditAddRq" : "BillAddRq");
         expect(rq.attrs?.requestID, label).toBe(`gtb-${n}`);

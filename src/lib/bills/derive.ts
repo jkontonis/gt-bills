@@ -519,7 +519,63 @@ function summaryFromReading(inv: ExtractedInvoice, header: Header, ctx: DeriveLi
     if (header.gst === null && lineGst === 0) return summaryLines({ ...input, gstCents: 0 }, ctx);
     return summaryLines({ ...input, gstCents: header.gst ?? lineGst, taxableExCents: taxableEx }, ctx);
   }
+  // No lines to go by, or lines that do not bear the totals out. The bill is still built from the totals, because the
+  // reader misses a line far more often than it misreads a total, but it is not left at that: validation holds the
+  // lines against the totals again (readingMismatch) and makes the reviewer look when they disagree.
   return summaryLines(input, ctx);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Does the reading stand behind a summary bill's figures?
+// ---------------------------------------------------------------------------------------------------------------------
+/** How the invoice lines of a reading disagree with the total and GST of the bill made from it. */
+export interface ReadingMismatch {
+  /**
+   * "total": the lines, with their GST, do not add up to the total.
+   * "gst": the lines add up to the total, but their GST is not the bill's GST.
+   * "amounts": the document does not say how its lines are taxed, and their amounts add up to neither the total nor
+   *   the total less GST.
+   */
+  kind: "total" | "gst" | "amounts";
+  /** What the lines come to: including GST for "total", their GST alone for "gst", the amounts as printed for "amounts". */
+  linesCents: Cents;
+}
+
+/**
+ * Holds the invoice lines of a stored reading against a bill's total and GST, and says how they disagree, or null
+ * when they agree or there is nothing to compare (no reading, no line with an amount, no total above zero).
+ *
+ * This exists for summary bills. Their lines are built from the total and the GST alone, so they add up whatever
+ * those two figures are: a total misread as $1,700 on an invoice whose lines come to $1,100 would otherwise go through
+ * without a word. Validation raises what this finds as a warning the reviewer has to look at.
+ *
+ * The bill's own figures are passed in, not the reading's, so that the answer follows a correction made on screen.
+ * The supplier's default tax code and remembered lines are deliberately left out: the question is what the document
+ * itself says, and the answer must not change with what the app has learnt since.
+ */
+export function readingMismatch(inv: unknown, figures: { totalCents: Cents | null; gstCents: Cents | null }, ctx: Pick<DeriveLinesContext, "refData" | "settings">): ReadingMismatch | null {
+  if (!inv || typeof inv !== "object" || Array.isArray(inv)) return null;
+  const reading = inv as ExtractedInvoice;
+  const total = believable(figures.totalCents);
+  if (total === null || total <= 0) return null; // validation already stops a bill with no usable total
+  const gst = believable(figures.gstCents);
+
+  const read = readHeader(reading); // only for which way round the lines are printed
+  const header: Header = { docType: read.docType, lineSign: read.lineSign, total, gst, subtotal: gst === null ? null : total - gst };
+  const c = coding({ supplierListId: null, supplierSettings: null, rules: [], refData: ctx.refData, settings: ctx.settings });
+  const lines = readLines(reading, header, c);
+  if (!lines.raw.length || lines.reconciled) return null;
+
+  if (lines.raw.some((l) => l.treatment === "unknown")) {
+    // The document does not say which lines carry GST, so GST cannot be tested line by line. The amounts still have to
+    // be the total (lines printed including GST) or the total less GST (lines printed excluding it).
+    const amounts = sum(lines.raw.map((l) => l.amount));
+    if (amounts === total || (gst !== null && amounts === total - gst)) return null;
+    return { kind: "amounts", linesCents: amounts };
+  }
+  const linesGst = sum(lines.gst);
+  const linesTotal = sum(lines.ex) + linesGst;
+  return linesTotal !== total ? { kind: "total", linesCents: linesTotal } : { kind: "gst", linesCents: linesGst };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

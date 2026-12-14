@@ -7,6 +7,7 @@ declare
   t text;
   r record;
   server_functions text[] := array[
+    'public.ref_key(text)',
     'public.get_bill(uuid)', 'public.create_bill(jsonb, jsonb)', 'public.save_bill(uuid, int, jsonb, jsonb)',
     'public.bill_status_counts()', 'public.list_bills(text[], text, text, int, int)',
     'public.find_bills_by_supplier_ref(text, text, uuid)', 'public.acquire_lock(text, text, int)',

@@ -212,10 +212,27 @@ alter table public.bills add constraint bills_posted_has_txn
 create index if not exists bills_status_created_idx on public.bills(status, created_at desc);
 create index if not exists bills_created_idx        on public.bills(created_at desc);
 create index if not exists bills_document_idx       on public.bills(document_id);
--- Duplicate check: the same supplier and Ref No., ignoring case and any white space around it.
--- find_bills_by_supplier_ref() uses the same expression; keep the two in step.
-create index if not exists bills_supplier_ref_idx
-  on public.bills(supplier_list_id, lower(btrim(ref_number, E' \t\r\n')));
+
+-- A Ref No. as the duplicate check compares it: without the white space around it, in lower case.
+-- "White space" is every character JavaScript's trim() removes, spelt out below, because trim() is how the app
+-- tidies a Ref No. before it is compared, shown or sent to Reckon. A Ref No. stored with a non-breaking space after
+-- it (common in text copied out of a PDF) goes to Reckon without it, so it has to count as the same Ref No. here.
+-- The list: space, tab, line feed, vertical tab, form feed, carriage return, no-break space, U+1680,
+-- U+2000 to U+200A, line and paragraph separators, U+202F, U+205F, U+3000 and U+FEFF.
+-- refKey() and REF_WHITE_SPACE in src/lib/repo/checks.ts are the same rule in TypeScript; keep the two in step
+-- (tools/sql/09_text.sql and tests/repo/checks.test.ts hold them to each other).
+create or replace function public.ref_key(p_ref text)
+returns text language sql immutable set search_path = public as $$
+  select lower(btrim(p_ref,
+    E' \t\n\u000B\f\r\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF'))
+$$;
+
+-- Duplicate check: the same supplier and the same ref_key(). find_bills_by_supplier_ref() looks it up this way.
+-- Dropped and built again on every run, on purpose: an index over a function holds what the function returned when
+-- each row was written, so it must be rebuilt whenever the function's rule changes, and "create index if not exists"
+-- would quietly keep one built to an older rule. (The table is small; this takes no time.)
+drop index if exists public.bills_supplier_ref_idx;
+create index bills_supplier_ref_idx on public.bills(supplier_list_id, public.ref_key(ref_number));
 
 drop trigger if exists bills_set_updated_at on public.bills;
 create trigger bills_set_updated_at before update on public.bills
@@ -687,15 +704,15 @@ returns jsonb language sql stable set search_path = public as $$
     ) x
 $$;
 
--- Other bills for the same supplier and Ref No. (ignoring case and white space around it), newest first, as a JSON
--- array. Discarded bills do not count. Used to stop the same invoice going into Reckon twice.
+-- Other bills for the same supplier and Ref No. (ignoring case and white space around it, see ref_key), newest
+-- first, as a JSON array. Discarded bills do not count. Used to stop the same invoice going into Reckon twice.
 create or replace function public.find_bills_by_supplier_ref(p_supplier text, p_ref text, p_exclude uuid default null)
 returns jsonb language sql stable set search_path = public as $$
   select coalesce(jsonb_agg(to_jsonb(b) order by b.created_at desc, b.id desc), '[]'::jsonb)
     from public.bills b
    where b.supplier_list_id = p_supplier
-     and lower(btrim(b.ref_number, E' \t\r\n')) = lower(btrim(p_ref, E' \t\r\n'))
-     and lower(btrim(p_ref, E' \t\r\n')) <> ''
+     and public.ref_key(b.ref_number) = public.ref_key(p_ref)
+     and public.ref_key(p_ref) <> ''
      and b.status <> 'discarded'
      and (p_exclude is null or b.id <> p_exclude)
 $$;
@@ -955,8 +972,10 @@ to service_role;
 revoke all on function public.current_staff_id(), public.is_staff(), public.is_admin() from public, anon;
 grant execute on function public.current_staff_id(), public.is_staff(), public.is_admin() to authenticated, service_role;
 
--- Everything else is for the server alone.
+-- Everything else is for the server alone. (ref_key is in the list because writing a bill works it out for the
+-- index, so whoever writes bills must be allowed to call it; nobody else needs to.)
 revoke all on function
+  public.ref_key(text),
   public.get_bill(uuid),
   public.create_bill(jsonb, jsonb),
   public.save_bill(uuid, int, jsonb, jsonb),
@@ -972,6 +991,7 @@ revoke all on function
 from public, anon, authenticated;
 
 grant execute on function
+  public.ref_key(text),
   public.get_bill(uuid),
   public.create_bill(jsonb, jsonb),
   public.save_bill(uuid, int, jsonb, jsonb),

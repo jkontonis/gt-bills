@@ -132,7 +132,8 @@ export async function registerDocument(ctx: Ctx, store: DocStore, body: Register
       throw new Refusal(`${fileName} is empty. Check the file opens on your computer, then add it again.`, "invalid", "empty_file");
     }
     throw new Refusal(
-      `${fileName} is ${formatFileSize(bytes.length)}, and the largest file that can be added is 25 MB. Scan it again at a lower quality, or split it into smaller files.`,
+      // a file a few bytes over would read "is 25.0 MB, and the largest ... is 25 MB"
+      `${fileName} is ${formatFileSize(bytes.length) === formatFileSize(MAX_FILE_BYTES) ? "just over 25 MB" : formatFileSize(bytes.length)}, and the largest file that can be added is 25 MB. Scan it again at a lower quality, or split it into smaller files.`,
       "too_large",
       "too_large",
     );

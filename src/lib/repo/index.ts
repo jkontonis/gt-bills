@@ -32,5 +32,5 @@ export { createSupabaseRepo } from "./supabase";
 export { createMemoryRepo, memoryStaff, DEFAULT_SETTINGS } from "./memory";
 export type { MemoryRepo, MemoryState } from "./memory";
 export { BillNotEditableError, NotFoundError, RepoDatabaseError, RepoInputError, StaleVersionError } from "./errors";
-export { SAVEABLE_STATUSES, isUuid, refKey } from "./checks";
+export { SAVEABLE_STATUSES, isStorableText, isUuid, refKey } from "./checks";
 export type { BillFilter, BillPatch, BillSystemPatch, NewDocument, Repo } from "./types";

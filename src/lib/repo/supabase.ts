@@ -19,6 +19,11 @@
  *     never reach the database.
  *   * An error raised in a function arrives with its SQLSTATE in `error.code` (GT001 stale version, GT002 not
  *     editable, GT003 no such bill).
+ *   * A check constraint's refusal arrives as SQLSTATE 23514 with the constraint's name in `error.message`
+ *     (used for one constraint only: a posted bill must carry Reckon's transaction id).
+ *
+ * Text the database cannot hold (the character U+0000, half of a surrogate pair) never reaches it: the shared checks
+ * refuse it in anything to be written, and a read keyed on such text answers "nothing there" without a request.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type {
@@ -45,9 +50,11 @@ import type {
 } from "@/lib/types";
 import {
   BILL_STATUSES,
+  POSTED_HAS_TXN_CONSTRAINT,
   checkedAccounts,
   checkedAlias,
   checkedAttemptPatch,
+  checkedBillFilter,
   checkedBillPatch,
   checkedBillStatus,
   checkedBillSystemPatch,
@@ -71,8 +78,10 @@ import {
   checkedSupplierSettingsPatch,
   checkedSuppliers,
   checkedTaxCodes,
+  isStorableText,
   isUuid,
   pageNumber,
+  postedWithoutTxn,
   refKey,
 } from "./checks";
 import { BillNotEditableError, NotFoundError, RepoDatabaseError, RepoInputError } from "./errors";
@@ -298,7 +307,7 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
     },
 
     async findDocumentBySha(sha256) {
-      if (typeof sha256 !== "string") return null;
+      if (!isStorableText(sha256)) return null;
       const what = "Could not look for the document";
       // the same file can have been recorded more than once: the first one uploaded is the one to point at
       const { data, error } = await db.from("documents").select("*").eq("sha256", sha256).order("created_at").order("id").limit(1);
@@ -367,19 +376,13 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
       return data === null || data === undefined ? null : toBillWithLines(data, what);
     },
 
-    async listBills(filter = {}) {
+    async listBills(filter) {
       const what = "Could not list the bills";
-      const statuses = filter.status?.map((s) => checkedBillStatus(s, "The bill status to list"));
-      const search = (filter.search ?? "").trim();
+      const f = checkedBillFilter(filter);
+      if (f.matchesNothing) return [];
       const data = await call(
         "list_bills",
-        {
-          p_status: statuses ?? null,
-          p_supplier: filter.supplierListId ?? null,
-          p_search: search === "" ? null : search,
-          p_limit: pageNumber(filter.limit, 200, "limit"),
-          p_offset: pageNumber(filter.offset, 0, "offset"),
-        },
+        { p_status: f.statuses, p_supplier: f.supplierListId, p_search: f.search === "" ? null : f.search, p_limit: f.limit, p_offset: f.offset },
         what,
       );
       return asRows(data ?? [], what).map((r): BillListItem => {
@@ -437,14 +440,22 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
         .eq("id", id)
         .in("status", allowed)
         .select();
-      if (error) fail(what, error);
+      if (error) {
+        // Whether the bill would end up posted without Reckon's transaction id depends on the row (the id may be
+        // on it already), so only the database can say, and it says so through its check constraint. That refusal
+        // is passed on as the same error, in the same words, as the in-memory Repo gives. The constraint is
+        // looked for by name, which is in the message whatever language the database speaks.
+        if (error.code === "23514" && (error.message ?? "").includes(POSTED_HAS_TXN_CONSTRAINT)) throw postedWithoutTxn();
+        fail(what, error);
+      }
       const rows = asRows(data ?? [], what);
       return rows.length ? toBill(rows[0]) : null;
     },
 
     async findBillsBySupplierRef(supplierListId, refNumber, excludeBillId) {
       const what = "Could not look for bills with the same Ref No.";
-      if (typeof supplierListId !== "string" || refKey(refNumber) === "") return [];
+      // (text the database cannot hold matches no stored Ref No. or supplier: nothing to ask)
+      if (!isStorableText(supplierListId) || !isStorableText(refNumber) || refKey(refNumber) === "") return [];
       const data = await call(
         "find_bills_by_supplier_ref",
         { p_supplier: supplierListId, p_ref: refNumber, p_exclude: isUuid(excludeBillId) ? excludeBillId : null },
@@ -550,7 +561,7 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
     },
 
     async getSupplier(listId) {
-      if (typeof listId !== "string") return null;
+      if (!isStorableText(listId)) return null;
       const what = "Could not read the supplier";
       const { data, error } = await db.from("reckon_suppliers").select("*").eq("list_id", listId).maybeSingle();
       if (error) fail(what, error);
@@ -559,7 +570,7 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
 
     // --- what the app has learnt about suppliers --------------------------------------------------------------------
     async getSupplierSettings(supplierListId) {
-      if (typeof supplierListId !== "string") return null;
+      if (!isStorableText(supplierListId)) return null;
       const what = "Could not read the supplier's settings";
       const { data, error } = await db.from("supplier_settings").select("*").eq("supplier_list_id", supplierListId).maybeSingle();
       if (error) fail(what, error);
@@ -588,7 +599,7 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
     },
 
     async listLineRules(supplierListId) {
-      if (typeof supplierListId !== "string") return [];
+      if (!isStorableText(supplierListId)) return [];
       const rows = await allRows("Could not list the supplier's coding rules", (from, to) =>
         db
           .from("supplier_line_rules")

@@ -18,6 +18,8 @@ export const FIELD_ID = {
   addLine: "bill-add-line",
   balance: "bill-balance",
   checks: "bill-checks",
+  /** The "someone else changed this bill" message at the top of the screen, with its Reload button. */
+  stale: "bill-stale",
 } as const;
 
 export type LinePart = "description" | "amount" | "gst" | "target" | "coding" | "quantity" | "class" | "tax";

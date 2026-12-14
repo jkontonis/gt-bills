@@ -11,17 +11,21 @@
 #                                   it prints how to connect and how to stop it
 #
 # Settings (all optional):
-#   PGBIN              folder holding initdb, pg_ctl, psql and pg_dump (default /usr/lib/postgresql/16/bin)
-#   CHECK_SCHEMA_PORT  port number used to name the unix socket (default 54329; nothing listens on TCP)
-#   CHECK_SCHEMA_USER  OS user that runs Postgres when this script is run as root (default postgres);
-#                      initdb and postgres refuse to run as root
+#   PGBIN                folder holding initdb, pg_ctl, psql and pg_dump (default /usr/lib/postgresql/16/bin)
+#   CHECK_SCHEMA_PORT    port number used to name the unix socket (default 54329; nothing listens on TCP)
+#   CHECK_SCHEMA_USER    OS user that runs Postgres when this script is run as root (default postgres);
+#                        initdb and postgres refuse to run as root
+#   CHECK_SCHEMA_LOCALE  locale the throwaway database is created in. By default a UTF-8 locale is looked for
+#                        (C.UTF-8, then en_US.UTF-8, then en_AU.UTF-8), because a Supabase project runs in one and
+#                        that is what makes lower() fold accented letters; plain "C" is the last resort, and then
+#                        the checks on accented text are skipped and the script says so.
 set -euo pipefail
 
 KEEP=0
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -79,8 +83,29 @@ if ! as_pg test -w "$WORK"; then
   exit 2
 fi
 
-echo "Starting a throwaway Postgres in $WORK"
-as_pg "$PGBIN/initdb" -D "$WORK/data" --username=postgres --auth=trust --encoding=UTF8 --locale=C >"$WORK/initdb.log" 2>&1 \
+# The locale decides what lower() does with letters outside A to Z, and so whether "ÄB-9" and "äb-9" are the same
+# Ref No. to the duplicate check. A UTF-8 locale folds them, as the real database does; plain "C" does not.
+# locale -a spells the same locale "C.utf8" on one machine and "C.UTF-8" on another, hence the tidy-up before comparing.
+DB_LOCALE="${CHECK_SCHEMA_LOCALE:-}"
+if [ -z "$DB_LOCALE" ]; then
+  installed="$(locale -a 2>/dev/null || true)"
+  for want in C.UTF-8 en_US.UTF-8 en_AU.UTF-8; do
+    found="$(printf '%s\n' "$installed" | awk -v want="$want" '
+      function tidy(s) { s = tolower(s); gsub(/-/, "", s); return s }
+      tidy($0) == tidy(want) { print; exit }')"
+    if [ -n "$found" ]; then DB_LOCALE="$found"; break; fi
+  done
+fi
+LOCALE_NOTE=""
+if [ -z "$DB_LOCALE" ]; then
+  DB_LOCALE="C"
+  LOCALE_NOTE="NOTE: no UTF-8 locale is installed on this machine, so the database was created in locale C, where lower()
+      only folds A to Z. Matching of accented text whatever its case was NOT checked (the real database does fold it).
+      Install a UTF-8 locale, or set CHECK_SCHEMA_LOCALE, to check it."
+fi
+
+echo "Starting a throwaway Postgres in $WORK (locale $DB_LOCALE)"
+as_pg "$PGBIN/initdb" -D "$WORK/data" --username=postgres --auth=trust --encoding=UTF8 --locale="$DB_LOCALE" >"$WORK/initdb.log" 2>&1 \
   || { cat "$WORK/initdb.log" >&2; exit 1; }
 # unix socket only (listen_addresses is empty), so nothing is reachable from the network
 as_pg "$PGBIN/pg_ctl" -D "$WORK/data" -l "$WORK/postgres.log" -w \
@@ -123,12 +148,18 @@ fi
 echo "ok    schema.sql applies twice and the second run changes nothing"
 
 failed=0
+skipped=0
 for file in "$ROOT"/tools/sql/*.sql; do
   name="$(basename "$file")"
   before="$("${PSQL[@]}" -d "$DB" -At -c "select case when to_regclass('gt_test.passed') is null then 0 else (select case when is_called then last_value else 0 end from gt_test.passed) end" 2>/dev/null || echo 0)"
   if "${PSQL[@]}" -d "$DB" -f "$file" >"$WORK/$name.out" 2>&1; then
     after="$("${PSQL[@]}" -d "$DB" -At -c "select case when is_called then last_value else 0 end from gt_test.passed")"
     printf 'ok    %-34s %4d checks\n' "$name" "$((after - before))"
+    # a file may skip checks this database cannot run (it raises a warning starting SKIPPED): never let that pass unseen
+    if grep -q 'SKIPPED' "$WORK/$name.out"; then
+      skipped=1
+      grep 'SKIPPED' "$WORK/$name.out" | sed 's/^/      /'
+    fi
   else
     failed=1
     printf 'FAIL  %s\n' "$name" >&2
@@ -143,7 +174,14 @@ fi
 
 total="$("${PSQL[@]}" -d "$DB" -At -c "select case when is_called then last_value else 0 end from gt_test.passed")"
 "${PSQL[@]}" -d "$DB" -c "drop schema if exists gt_test cascade"
-echo "All schema checks passed ($total checks)."
+if [ "$skipped" -ne 0 ]; then
+  echo "All schema checks that could run passed ($total checks). Some were SKIPPED: see above."
+else
+  echo "All schema checks passed ($total checks)."
+fi
+if [ -n "$LOCALE_NOTE" ]; then
+  echo "$LOCALE_NOTE"
+fi
 
 if [ "$KEEP" -eq 1 ]; then
   cat <<EOF

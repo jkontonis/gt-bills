@@ -480,6 +480,31 @@ describe("approveBill", () => {
     expect(answer.bill).toMatchObject({ status: "approved", post_error: null, ref_number: "INV-FIXED", approved_by: w.staff.id });
   });
 
+  it("lets a bill Reckon already seems to have be sent only once the reviewer has ticked that warning", async () => {
+    const bill = await cleanBill();
+    await putIn(bill, "posting");
+    const held =
+      "Reckon already has a bill from this supplier with Ref No. INV-1, dated 03/12/2026 for $110.00, so this bill was not sent. If it really is a separate bill, open it, tick the duplicate warning and send it again.";
+    await w.repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: held });
+
+    const detail = (await getBillDetail(w.ctx, w.store, bill.id))!;
+    expect(detail.issues).toEqual([{ code: "duplicate_in_reckon", level: "warning", message: held }]);
+
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: [] }, w.staff.id));
+    expect(no.issues.map((i) => i.code)).toEqual(["duplicate_in_reckon"]);
+    expect((await w.repo.getBill(bill.id))!.status).toBe("post_failed");
+
+    const yes = await approveBill(w.ctx, bill.id, { version: no.bill.version, patch: {}, acknowledged: ["duplicate_in_reckon"] }, w.staff.id);
+    expect(yes.bill).toMatchObject({ status: "approved", acknowledged_warnings: ["duplicate_in_reckon"], post_error: null });
+    expect((await lastEvent(bill.id)).detail).toBe("Ticked as checked: same Ref No. already in Reckon.");
+  });
+
+  it("does not take a tick for 'already in Reckon' on a bill Reckon never held back", async () => {
+    const bill = await cleanBill();
+    const answer = await approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: ["duplicate_in_reckon"] }, w.staff.id);
+    expect(answer.bill.acknowledged_warnings).toEqual([]);
+  });
+
   it.each([
     ["approved", "This bill has already been approved."],
     ["posting", "This bill is being sent to Reckon right now, so it cannot be approved. Wait until Reckon has answered."],

@@ -145,9 +145,13 @@ describe("registerDocument", () => {
     const path = w.store.put(new Uint8Array(25 * 1024 * 1024 + 1), "big.pdf");
     const e = await refusal(registerDocument(w.ctx, w.store, body(path, { file_name: "big.pdf", size_bytes: 1000 }), w.staff.id));
     expect(e.kind).toBe("too_large");
-    expect(e.message).toBe("big.pdf is 25.0 MB, and the largest file that can be added is 25 MB. Scan it again at a lower quality, or split it into smaller files.");
+    expect(e.message).toBe("big.pdf is just over 25 MB, and the largest file that can be added is 25 MB. Scan it again at a lower quality, or split it into smaller files.");
     expect(w.store.removed).toEqual([path]);
     expect(w.repo._state.documents.size).toBe(0);
+
+    const bigger = w.store.put(new Uint8Array(31 * 1024 * 1024), "bigger.pdf");
+    const said = await refusal(registerDocument(w.ctx, w.store, body(bigger, { file_name: "bigger.pdf" }), w.staff.id));
+    expect(said.message).toBe("bigger.pdf is 31.0 MB, and the largest file that can be added is 25 MB. Scan it again at a lower quality, or split it into smaller files.");
   });
 
   it("accepts a file of exactly 25 MB", async () => {

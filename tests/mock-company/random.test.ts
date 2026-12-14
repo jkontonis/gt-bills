@@ -70,6 +70,10 @@ interface ExpectedLine {
   name: string; // the account or item
   amount: number;
   tax: number;
+  /** The GST amount the request carried for this line, if it carried one. */
+  sent: number | null;
+  /** Reckon's known issue applies: the supplier or the expense account has a default tax code, so `sent` is ignored. */
+  pinned: boolean;
   taxCode: string | null;
   className: string | null;
   desc: string | null;
@@ -154,7 +158,8 @@ function listIds(company: FakeCompanyFile): { vendor: Map<string, string>; accou
 /**
  * One random valid bill or supplier credit, with what Reckon should record for it.
  * `knownIssue` says whether the company file ignores a sent TaxAmount where the supplier or the expense account has a
- * default tax code.
+ * default tax code (Reckon documents that it does; the fake does so unless told otherwise). The request is the same
+ * either way: only the figures expected back differ.
  */
 function randomCase(rng: Rng, index: number, ids: ReturnType<typeof listIds>, knownIssue: boolean): Case {
   const type: "Bill" | "VendorCredit" = rng.chance(0.75) ? "Bill" : "VendorCredit";
@@ -174,13 +179,13 @@ function randomCase(rng: Rng, index: number, ids: ReturnType<typeof listIds>, kn
     const codeRoll = rng.next();
     if (codeRoll < 0.55) draft.taxCode = rng.pick(LINE_CODES);
     else if (codeRoll < 0.6) draft.taxCode = "EXP";
-    if (rng.chance(0.35)) {
-      const code = draft.taxCode ?? vendor.defaultTaxCode ?? draft.listDefault;
-      const rate = code === null ? null : PURCHASE_RATE[code];
-      if (rate === null) {
-        // nowhere for GST to go: mostly none is sent, now and then some is, and it must be ignored
-        draft.taxAmount = rng.chance(0.3) ? rng.int(1, 500) : 0;
-      } else if (rate === 0) {
+    // A GST amount only ever goes with a tax code named on the same line: the builders refuse one without.
+    const sendsTax = rng.chance(0.55);
+    if (sendsTax && draft.taxCode !== undefined) {
+      const rate = PURCHASE_RATE[draft.taxCode];
+      if (rate === null || rate === 0) {
+        // no GST can be posted to this code. 0.00 is the only amount Reckon is known to take there (its own samples
+        // send it); what it does with anything else is not documented, and the fake says so instead of answering.
         draft.taxAmount = 0;
       } else {
         // the supplier's own figure: usually what the rate gives, sometimes a cent or two off, sometimes none at all
@@ -201,7 +206,7 @@ function randomCase(rng: Rng, index: number, ids: ReturnType<typeof listIds>, kn
       const pinned = knownIssue && (vendor.defaultTaxCode !== null || (d.kind === "expense" && d.listDefault !== null));
       let tax = 0;
       if (rate !== null) tax = d.taxAmount !== undefined && !pinned ? d.taxAmount : gst(d.amount, rate, gross);
-      return { kind: d.kind, name: d.name, amount: d.amount, tax, taxCode: code, className: d.className ?? null, desc: d.text ?? d.purchaseDesc, quantity: d.quantity ?? null };
+      return { kind: d.kind, name: d.name, amount: d.amount, tax, sent: d.taxAmount ?? null, pinned, taxCode: code, className: d.className ?? null, desc: d.text ?? d.purchaseDesc, quantity: d.quantity ?? null };
     });
     const taxTotal = lines.reduce((sum, l) => sum + l.tax, 0);
     const amounts = lines.reduce((sum, l) => sum + l.amount, 0);
@@ -320,9 +325,13 @@ function checkAgainstExpected(ret: PayableTxnRet, expected: Expected, ids: Retur
   expect(ret.total, where).toBe(expected.gross ? amounts : amounts + tax);
 }
 
+/**
+ * `knownIssue` true is the company file as it comes, with nothing asked for: Reckon's documented behaviour is the
+ * default, and these runs are what shows the default is that. False switches the issue off.
+ */
 function generate(seedNumber: number, count: number, knownIssue: boolean): { company: FakeCompanyFile; ids: ReturnType<typeof listIds>; results: Array<{ case: Case; ret: PayableTxnRet }>; rng: Rng } {
   const rng = new Rng(seedNumber);
-  const company = newCompany(SEED, { ignoreTaxAmountWhenDefaultTaxCode: knownIssue });
+  const company = newCompany(SEED, knownIssue ? {} : { ignoreTaxAmountWhenDefaultTaxCode: false });
   const ids = listIds(company);
   const cases = Array.from({ length: count }, (_, i) => randomCase(rng, i, ids, knownIssue));
   return { company, ids, results: sendAll(company, cases, rng), rng };
@@ -340,12 +349,31 @@ describe("random valid bills and credits through the fake company file", () => {
     expect(gst(9_999_999_999, 10, true)).toBe(909_090_909);
   });
 
-  it("400 random transactions come back with every line and every total right to the cent", () => {
-    const { company, ids, results } = generate(20260701, 400, false);
-    expect(results).toHaveLength(400);
-    for (const { case: c, ret } of results) checkAgainstExpected(ret, c.expected, ids, `case ${c.requestId}`);
+  /** What the fake keeps agrees with what it answered, and no two IDs are the same. */
+  function checkKept(company: FakeCompanyFile, results: Array<{ case: Case; ret: PayableTxnRet }>): void {
+    const kept = [...company.bills, ...company.vendorCredits];
+    expect(kept).toHaveLength(results.length);
+    const byId = new Map(kept.map((t) => [t.txnId, t]));
+    expect(byId.size).toBe(results.length); // every TxnID is different
+    for (const { case: c, ret } of results) {
+      const record = byId.get(ret.txnId);
+      expect(record, c.requestId).toBeDefined();
+      if (!record) continue;
+      expect(record.type).toBe(c.expected.type);
+      expect(record.total, c.requestId).toBe(c.expected.total);
+      expect(record.taxTotal, c.requestId).toBe(c.expected.taxTotal);
+      expect(record.subtotal + record.taxTotal, c.requestId).toBe(record.total);
+      expect(record.lines.map((l) => l.tax), c.requestId).toEqual(c.expected.lines.map((l) => l.tax));
+      expect(record.lines.map((l) => l.taxAmountSent), c.requestId).toEqual(c.expected.lines.map((l) => l.sent));
+      expect(record.lines.map((l) => l.net), c.requestId).toEqual(c.expected.lines.map((l) => (c.expected.gross ? l.amount - l.tax : l.amount)));
+    }
+    // every line ID in the company file is different from every other, and from every TxnID
+    const lineIds = kept.flatMap((t) => t.lines.map((l) => l.txnLineId));
+    expect(new Set([...lineIds, ...byId.keys()]).size).toBe(lineIds.length + results.length);
+  }
 
-    // the run really did cover the ground it is meant to
+  /** The run really did cover the ground it is meant to. */
+  function checkCoverage(results: Array<{ case: Case; ret: PayableTxnRet }>): void {
     const all = results.map((r) => r.case.expected);
     const lines = all.flatMap((e) => e.lines);
     expect(all.filter((e) => e.type === "Bill").length).toBeGreaterThan(200);
@@ -361,49 +389,87 @@ describe("random valid bills and credits through the fake company file", () => {
     expect(lines.filter((l) => l.taxCode !== null && PURCHASE_RATE[l.taxCode] === 0).length).toBeGreaterThan(100);
     expect(lines.filter((l) => l.className !== null).length).toBeGreaterThan(100);
     expect(lines.filter((l) => l.amount % 10 === 5).length).toBeGreaterThan(50);
-    expect(all.filter((e) => e.total === 0).length + all.filter((e) => e.total > 0).length).toBe(400);
+    expect(all.filter((e) => e.total === 0).length + all.filter((e) => e.total > 0).length).toBe(results.length);
+    // GST amounts: sent on a good share of lines, at 0.00 on codes that carry none, and both with and without a
+    // default tax code in play
+    expect(lines.filter((l) => l.sent !== null).length).toBeGreaterThan(300);
+    expect(lines.filter((l) => l.sent === 0 && l.taxCode !== null && !PURCHASE_RATE[l.taxCode]).length).toBeGreaterThan(50);
+    expect(lines.filter((l) => l.sent !== null && l.sent !== 0).length).toBeGreaterThan(150);
+    // never a GST amount on a line that names no tax code of its own (the builders would have refused it), and a
+    // good number of lines each way round
+    const sentLines = results.flatMap((r) => (r.case.request.children?.[0].children ?? []).filter((n) => n.name === "ExpenseLineAdd" || n.name === "ItemLineAdd"));
+    expect(sentLines).toHaveLength(lines.length);
+    const has = (line: XmlNode, name: string): boolean => (line.children ?? []).some((k) => k.name === name);
+    expect(sentLines.filter((l) => has(l, "TaxAmount") && !has(l, "SalesTaxCodeRef"))).toEqual([]);
+    expect(sentLines.filter((l) => has(l, "TaxAmount") && has(l, "SalesTaxCodeRef")).length).toBe(lines.filter((l) => l.sent !== null).length);
+    expect(sentLines.filter((l) => !has(l, "TaxAmount") && has(l, "SalesTaxCodeRef")).length).toBeGreaterThan(200);
+    expect(sentLines.filter((l) => !has(l, "TaxAmount") && !has(l, "SalesTaxCodeRef")).length).toBeGreaterThan(300);
+  }
 
-    // what the fake keeps agrees with what it answered
-    const kept = [...company.bills, ...company.vendorCredits];
-    expect(kept).toHaveLength(400);
-    const byId = new Map(kept.map((t) => [t.txnId, t]));
-    expect(byId.size).toBe(400); // every TxnID is different
-    for (const { case: c, ret } of results) {
-      const record = byId.get(ret.txnId);
-      expect(record, c.requestId).toBeDefined();
-      if (!record) continue;
-      expect(record.type).toBe(c.expected.type);
-      expect(record.total, c.requestId).toBe(c.expected.total);
-      expect(record.taxTotal, c.requestId).toBe(c.expected.taxTotal);
-      expect(record.subtotal + record.taxTotal, c.requestId).toBe(record.total);
-      expect(record.lines.map((l) => l.tax), c.requestId).toEqual(c.expected.lines.map((l) => l.tax));
-      expect(record.lines.map((l) => l.net), c.requestId).toEqual(c.expected.lines.map((l) => (c.expected.gross ? l.amount - l.tax : l.amount)));
-    }
-    // every line ID in the company file is different from every other, and from every TxnID
-    const lineIds = kept.flatMap((t) => t.lines.map((l) => l.txnLineId));
-    expect(new Set([...lineIds, ...byId.keys()]).size).toBe(lineIds.length + 400);
+  it("400 random transactions come back with every line and every total right to the cent", () => {
+    // the company file as it comes: Reckon's known issue applies wherever a default tax code does
+    const { company, ids, results } = generate(20260701, 400, true);
+    expect(company.options.ignoreTaxAmountWhenDefaultTaxCode).toBe(true);
+    expect(results).toHaveLength(400);
+    for (const { case: c, ret } of results) checkAgainstExpected(ret, c.expected, ids, `case ${c.requestId}`);
+    checkCoverage(results);
+    checkKept(company, results);
+
+    // the known issue did bite, and did leave alone the lines it does not apply to
+    const lines = results.flatMap((r) => r.case.expected.lines);
+    expect(lines.filter((l) => l.sent !== null && l.pinned && l.sent !== l.tax).length).toBeGreaterThan(20); // sent, ignored, came back different
+    expect(lines.filter((l) => l.sent !== null && !l.pinned).length).toBeGreaterThan(100); // sent and kept
+    expect(lines.filter((l) => l.sent !== null && !l.pinned).every((l) => l.sent === l.tax)).toBe(true);
+  });
+
+  it("the same 400 with the known issue switched off: every GST amount sent is the one recorded", () => {
+    const { company, ids, results } = generate(20260701, 400, false);
+    expect(company.options.ignoreTaxAmountWhenDefaultTaxCode).toBe(false);
+    for (const { case: c, ret } of results) checkAgainstExpected(ret, c.expected, ids, `case ${c.requestId}`);
+    checkCoverage(results);
+    checkKept(company, results);
+    const lines = results.flatMap((r) => r.case.expected.lines);
+    expect(lines.every((l) => !l.pinned)).toBe(true);
+    expect(lines.filter((l) => l.sent !== null).every((l) => l.sent === l.tax)).toBe(true);
   });
 
   it("a different seed, and the same answers twice from the same seed", () => {
-    const first = generate(7, 150, false);
+    const first = generate(7, 150, true);
     for (const { case: c, ret } of first.results) checkAgainstExpected(ret, c.expected, first.ids, `case ${c.requestId}`);
-    const second = generate(7, 150, false);
+    const second = generate(7, 150, true);
     expect(second.results.map((r) => r.ret)).toEqual(first.results.map((r) => r.ret));
     expect(second.results.map((r) => r.case.expected)).toEqual(first.results.map((r) => r.case.expected));
   });
 
-  it("with Reckon's known issue switched on, a sent TaxAmount is ignored exactly where a default tax code applies", () => {
-    const { ids, results } = generate(424242, 250, true);
-    for (const { case: c, ret } of results) checkAgainstExpected(ret, c.expected, ids, `case ${c.requestId}`);
-    // the same cases against a company file without the issue give different GST somewhere, so the option matters here
+  it("Reckon's known issue changes the GST exactly where a default tax code applies, and nowhere else", () => {
+    const withIssue = generate(424242, 250, true);
+    for (const { case: c, ret } of withIssue.results) checkAgainstExpected(ret, c.expected, withIssue.ids, `case ${c.requestId}`);
+    // the very same requests against a company file with the issue switched off
     const plain = generate(424242, 250, false);
-    const differing = results.filter((r, i) => r.case.expected.taxTotal !== plain.results[i].case.expected.taxTotal);
-    expect(differing.length).toBeGreaterThan(5);
     for (const { case: c, ret } of plain.results) checkAgainstExpected(ret, c.expected, plain.ids, `case ${c.requestId}`);
+    expect(plain.results.map((r) => JSON.stringify(r.case.request))).toEqual(withIssue.results.map((r) => JSON.stringify(r.case.request)));
+
+    let differing = 0;
+    withIssue.results.forEach((r, i) => {
+      const other = plain.results[i];
+      r.ret.lines.forEach((line, n) => {
+        const expected = r.case.expected.lines[n];
+        const same = line.taxAmount === other.ret.lines[n].taxAmount;
+        // a line can only differ if it sent a GST amount and a default tax code applies to it
+        if (!same) {
+          differing += 1;
+          expect(expected.sent, `${r.case.requestId} line ${n + 1}`).not.toBeNull();
+          expect(expected.pinned, `${r.case.requestId} line ${n + 1}`).toBe(true);
+        }
+      });
+    });
+    expect(differing).toBeGreaterThan(20);
+    const totalsDiffering = withIssue.results.filter((r, i) => r.ret.total !== plain.results[i].ret.total);
+    expect(totalsDiffering.length).toBeGreaterThan(5);
   });
 
   it("everything added can be found again, by ID, by supplier, by date, by number and in order", () => {
-    const { company, ids, results, rng } = generate(99, 220, false);
+    const { company, ids, results, rng } = generate(99, 220, true);
     const bills = results.filter((r) => r.case.expected.type === "Bill");
     const credits = results.filter((r) => r.case.expected.type === "VendorCredit");
 
@@ -464,7 +530,7 @@ describe("random documents with failures in them", () => {
   it("stopOnError saves what came before the first failure and nothing after; continueOnError saves every good one", () => {
     const rng = new Rng(31337);
     for (let round = 0; round < 80; round++) {
-      const company = newCompany(SEED);
+      const company = newCompany(SEED); // as it comes: the known issue applies, which is what randomCase is told below
       const ids = listIds(company);
       const size = rng.int(1, 10);
       const good: boolean[] = [];
@@ -472,7 +538,7 @@ describe("random documents with failures in them", () => {
       for (let i = 0; i < size; i++) {
         const isGood = rng.chance(0.7);
         good.push(isGood);
-        const c = randomCase(rng, round * 100 + i, ids, false);
+        const c = randomCase(rng, round * 100 + i, ids, true);
         if (isGood) {
           requests.push(c.request);
         } else {

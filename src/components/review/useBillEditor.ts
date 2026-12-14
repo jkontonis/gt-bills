@@ -254,8 +254,6 @@ export interface EditorOptions {
   fromServer: BillDetail | null;
   /** Changes every time the server page is drawn again, which is how this screen hears about router.refresh(). */
   stamp: number;
-  /** `first` came from memory rather than straight from the server: check it against the server at once. */
-  revalidate?: boolean;
 }
 
 /** Why the bill cannot be approved right now: a sentence for the person, and the box (element id) to send them to. */
@@ -318,12 +316,15 @@ export interface BillEditor {
   discard: (reason: string) => Promise<boolean>;
   unapprove: () => Promise<void>;
   restore: () => Promise<void>;
+  /** Asked for by the person: fetches the bill again and replaces whatever is on screen with it. */
   reload: () => Promise<void>;
+  /** Fetches the bill again quietly and takes in what is safe to (the history, a fresh link to the document). Never fails loudly. */
+  refresh: () => Promise<void>;
 }
 
 const HIDDEN_LONG_ENOUGH_MS = 60_000;
 
-export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOptions): BillEditor {
+export function useBillEditor({ first, fromServer, stamp }: EditorOptions): BillEditor {
   const [state, dispatch] = useReducer(reducer, first, start);
   const [question, setQuestion] = useState<RebuildQuestion | null>(null);
   /** Suppliers added from this screen, until the lists from Reckon have been fetched again. */
@@ -372,7 +373,8 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
     if (hasApiCode(e, "stale")) {
       dispatch({ type: "stale" });
       toast({ kind: "error", text: "Someone else changed this bill while you were working on it. Reload it before going on." });
-      focusById(FIELD_ID.checks);
+      // the message with the Reload button is at the top of the screen; it is drawn a moment after this runs
+      window.setTimeout(() => focusById(FIELD_ID.stale), 60);
       return;
     }
     const text = apiErrorMessage(e);
@@ -411,11 +413,6 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
     seenStamp.current = stamp;
     if (!fromServer) void quietReload();
   }, [stamp, fromServer, quietReload]);
-
-  // opened from memory: make sure it is still what the server has
-  useEffect(() => {
-    if (revalidate) void quietReload();
-  }, [revalidate, quietReload]);
 
   // back on this tab after a while away: someone else may have dealt with the bill, and the document link has aged
   useEffect(() => {
@@ -464,7 +461,7 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
   const approveBlocker = useMemo<Blocker | null>(() => {
     const stop = (text: string, target: string): Blocker => ({ text, target });
     if (!canEdit) return stop("This bill is not waiting to be checked.", FIELD_ID.checks);
-    if (state.stale) return stop("Reload this bill first: someone else has changed it.", FIELD_ID.checks);
+    if (state.stale) return stop("Reload this bill first: someone else has changed it.", FIELD_ID.stale);
     if (draft.lines.length === 0) return stop("Add at least one line first.", FIELD_ID.addLine);
     const empty = firstLineWithoutAmount(draft.lines);
     if (empty !== null) return stop(`Line ${empty + 1} has no amount. Enter it, or remove the line.`, lineFieldId(draft.lines[empty].key, "amount"));
@@ -764,5 +761,6 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
     supplierName, question,
     setField, changeLine, typeLineGst, leaveLineGst, addLine, removeLine, tick, focusIssue,
     save, approve, chooseMode, chooseSupplier, answerQuestion, putLinesBack, forgetEarlierLines, discard, unapprove, restore, reload,
+    refresh: quietReload,
   };
 }

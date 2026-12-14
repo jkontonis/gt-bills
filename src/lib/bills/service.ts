@@ -21,6 +21,7 @@ import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPa
 import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
 import { deriveLines } from "./derive";
 import { aliasFromBill, rulesFromBill } from "./learn";
+import { duplicateInReckonIssue } from "./posting";
 import { matchSupplier } from "./supplierMatch";
 import { canApprove, validateBill } from "./validate";
 
@@ -137,11 +138,23 @@ async function check(ctx: Ctx, bill: BillWithLines) {
     today: melbourneToday(ctx.now()),
     businessName: ctx.env.BUSINESS_NAME?.trim() || undefined,
   });
+  // A bill held back because Reckon already has one with the same supplier and Ref No. carries one more warning.
+  // Ticking it is what lets lib/bills/posting send the bill regardless (see duplicateInReckonIssue there).
+  const heldBack = duplicateInReckonIssue(bill);
+  if (heldBack) issues.push(heldBack);
   return { issues, refData, settings, supplierSettings, duplicates };
 }
 
 async function answer(ctx: Ctx, bill: BillWithLines): Promise<SaveBillResponse> {
   return { bill, issues: (await check(ctx, bill)).issues };
+}
+
+/**
+ * The bill with its checks as they stand right now: what every action on a bill answers with. For the routes whose
+ * work is done by another module (a re-check against Reckon) and which then report where the bill ended up.
+ */
+export async function billAnswer(ctx: Ctx, id: string): Promise<SaveBillResponse> {
+  return answer(ctx, await mustGetBill(ctx, id));
 }
 
 /** The stored reading, when there is one that can be used. */
@@ -393,6 +406,7 @@ const bsbWords = (d: string) => (d.length === 6 ? `${d.slice(0, 3)}-${d.slice(3)
 /** The warnings of lib/bills/validate in a few words each, for the history line written when a bill is approved. */
 const WARNING_WORDS: Record<string, string> = {
   duplicate_in_app: "possible duplicate",
+  duplicate_in_reckon: "same Ref No. already in Reckon",
   bank_details_changed: "changed bank details",
   abn_mismatch: "ABN differs from Reckon's",
   abn_invalid: "ABN not valid",

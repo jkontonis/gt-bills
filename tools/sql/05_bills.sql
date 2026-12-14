@@ -219,6 +219,12 @@ begin
 
   perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posted' where id = %L$q$, v_id)), '23514', 'a bill cannot become posted without a Reckon transaction id');
   perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posted', reckon_txn_id = '' where id = %L$q$, v_id)), '23514', 'an empty Reckon transaction id does not count');
+  -- src/lib/repo/supabase.ts tells this refusal from any other by the constraint's name in the message
+  perform gt_test.ok(position('bills_posted_has_txn' in gt_test.message_of(format($q$update public.bills set status = 'posted' where id = %L$q$, v_id))) > 0,
+                     'the refusal names the bills_posted_has_txn constraint');
+  perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posted' where id = %L and status = any (array['approved'])$q$, v_id)), '00000',
+                       'a change to posted that finds the bill somewhere else is not an error: nothing is moved');
+  perform gt_test.same((select status from public.bills where id = v_id), 'post_failed', 'and the bill is left where it was');
   perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posted', reckon_txn_id = '1A2B-1700000000', reckon_total_cents = 11000, posted_at = now() where id = %L$q$, v_id)), '00000', 'a bill becomes posted with its Reckon transaction id');
   perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'finished' where id = %L$q$, v_id)), '23514', 'an unknown status is refused');
 

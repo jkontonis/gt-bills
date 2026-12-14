@@ -147,7 +147,7 @@ function checkBill(g: Generated, bill: BillWithLines, label: string) {
 
   // and maps to Reckon inputs whose total is the bill total, in both amount modes
   for (const amounts_mode of ["net", "gross"] as const) {
-    const opts = { settings: settings({ amounts_mode }), refData: refData(), marker: "GTB-7K2M9QXA", requestId: "r1" };
+    const opts = { settings: settings({ amounts_mode }), refData: refData(), marker: "GTB-7K2M9QXA", requestId: "r1", taxInclusiveAllowed: true };
     const input = g.credit ? toVendorCreditAddInput(bill, opts) : toBillAddInput(bill, opts);
     const all = [...input.expenseLines, ...input.itemLines];
     expect(all, label).toHaveLength(bill.lines.length);

@@ -28,6 +28,8 @@ import type { QbxmlResponse } from "@/lib/reckon/qbxml";
 import { bill, credit, newCompany, send, sendRaw, vendorId } from "./helpers";
 
 const NO_MATCH = { statusCode: 1, statusSeverity: "Info", statusMessage: "A query request did not find a matching object in QuickBooks", rets: [] };
+/** A lookup by ID or name for something that is not there: the desktop SDK's warning (assumed), and no Ret. */
+const NOT_FOUND = { statusCode: 500, statusSeverity: "Warn", rets: [] };
 
 describe("BillQuery and VendorCreditQuery", () => {
   let company: FakeCompanyFile;
@@ -65,17 +67,41 @@ describe("BillQuery and VendorCreditQuery", () => {
       billQueryRq({ requestId: "2", txnId: "FFFF-1700000000" }),
       billQueryRq({ requestId: "3", txnId: ids.c1 }), // a credit's ID is not a bill
     ]);
+    expect(found).toMatchObject({ statusCode: 0, statusSeverity: "Info" });
     expect(toPayableTxns(found).map((t) => [t.txnId, t.refNumber])).toEqual([[ids.w1, "7001"]]);
-    expect(missing).toMatchObject({ requestId: "2", ...NO_MATCH });
-    expect(wrongKind).toMatchObject({ requestId: "3", ...NO_MATCH });
+    expect(missing).toMatchObject({ requestId: "2", ...NOT_FOUND });
+    expect(wrongKind).toMatchObject({ requestId: "3", ...NOT_FOUND });
     expect(refs(send(company, [vendorCreditQueryRq({ requestId: "4", txnId: ids.c1 })])[0])).toEqual(["CN-1"]);
   });
 
-  it("can answer a TxnID that is not there the way the desktop SDK is believed to: a warning, status 500", () => {
-    company.options.warnOnMissingId = true;
+  // This used to need asking for; a test that did not ask saw status 1 and never met the warning the SDK is known for.
+  it("answers a TxnID that is not there the way the desktop SDK is believed to, by default: a warning, status 500", () => {
+    expect(company.options.warnOnMissingId).toBe(true);
     const [rs] = send(company, [billQueryRq({ requestId: "1", txnId: "FFFF-1700000000" })]);
     expect(rs).toMatchObject({ statusCode: 500, statusSeverity: "Warn", rets: [] });
     expect(rs.statusMessage).toContain('"FFFF-1700000000"');
+    // what a caller can rely on either way is that nothing came back
+    expect(toPayableTxns(rs)).toEqual([]);
+  });
+
+  it("returns the ones that are there along with the warning when several TxnIDs are asked for", () => {
+    const [rs] = sendRaw(company, `<BillQueryRq requestID="1"><TxnID>${ids.m1}</TxnID><TxnID>FFFF-1700000000</TxnID><TxnID>${ids.w1}</TxnID></BillQueryRq>`);
+    expect(rs).toMatchObject({ statusCode: 500, statusSeverity: "Warn" });
+    expect(refs(rs)).toEqual(["MT-100", "7001"]);
+  });
+
+  it("can answer status 1 instead, when the warning is switched off", () => {
+    company.options.warnOnMissingId = false;
+    const [missing, wrongKind, some] = sendRaw(
+      company,
+      '<BillQueryRq requestID="1"><TxnID>FFFF-1700000000</TxnID></BillQueryRq>' +
+        `<BillQueryRq requestID="2"><TxnID>${ids.c1}</TxnID></BillQueryRq>` +
+        `<BillQueryRq requestID="3"><TxnID>${ids.m1}</TxnID><TxnID>FFFF-1700000000</TxnID></BillQueryRq>`,
+    );
+    expect(missing).toMatchObject({ requestId: "1", ...NO_MATCH });
+    expect(wrongKind).toMatchObject({ requestId: "2", ...NO_MATCH });
+    expect(some).toMatchObject({ statusCode: 0, statusSeverity: "Info" });
+    expect(refs(some)).toEqual(["MT-100"]);
   });
 
   it("finds by exact reference number, across suppliers", () => {
@@ -129,6 +155,28 @@ describe("BillQuery and VendorCreditQuery", () => {
     expect(refs(two)).toEqual(["MT-100", "MT-101"]);
     expect(refs(one)).toEqual(["MT-100"]);
     expect(refs(all)).toHaveLength(5);
+  });
+
+  // MaxReturned 0 (or less) used to be answered "nothing matched" with five bills on file: to a duplicate check that
+  // reads as "this bill is not in Reckon yet". It is an error now, here and in the validator the builders run.
+  it.each(["0", "-5", "00", "-0"])("answers MaxReturned %s with an error, never with 'nothing matched'", (max) => {
+    const responses = sendRaw(
+      company,
+      `<BillQueryRq requestID="b"><MaxReturned>${max}</MaxReturned></BillQueryRq>` +
+        `<VendorCreditQueryRq requestID="c"><MaxReturned>${max}</MaxReturned></VendorCreditQueryRq>` +
+        `<BillQueryRq requestID="f"><MaxReturned>${max}</MaxReturned><RefNumberRangeFilter><FromRefNumber>MT-101</FromRefNumber><ToRefNumber>MT-101</ToRefNumber></RefNumberRangeFilter></BillQueryRq>` +
+        `<VendorQueryRq requestID="v"><MaxReturned>${max}</MaxReturned></VendorQueryRq>` +
+        `<AccountQueryRq requestID="a"><MaxReturned>${max}</MaxReturned></AccountQueryRq>`,
+    );
+    expect(responses).toHaveLength(5);
+    for (const rs of responses) {
+      expect(rs).toMatchObject({ statusCode: 3040, statusSeverity: "Error", rets: [] });
+      expect(rs.statusCode).not.toBe(1);
+      expect(rs.statusMessage).toContain(`"${max}" is too low; <MaxReturned> needs a whole number of 1 or more.`);
+    }
+    // the builders do not make such a request in the first place
+    expect(() => billQueryRq({ requestId: "b", maxReturned: Number(max) })).toThrow(/whole number of 1 or more/);
+    expect(() => vendorQueryRq({ requestId: "v", maxReturned: Number(max) })).toThrow(/whole number of 1 or more/);
   });
 
   it("leaves the lines out unless IncludeLineItems is set", () => {
@@ -313,7 +361,29 @@ describe("list queries", () => {
     );
     expect(toVendors(byName).map((v) => v.name)).toEqual(["Quoll Stationery", "Brolga Freight (old account)"]);
     expect(toVendors(byId).map((v) => v.name)).toEqual(["Bass Coast Energy"]);
-    expect(missing).toMatchObject(NO_MATCH);
+    expect(missing).toMatchObject({ requestId: "3", ...NOT_FOUND });
+    expect(missing.statusMessage).toContain('"Nobody"');
+    expect(toVendors(missing)).toEqual([]);
+  });
+
+  it("warns about a ListID or FullName that is not there and still returns the ones that are", () => {
+    const company = newCompany();
+    const [some, noId] = sendRaw(
+      company,
+      '<VendorQueryRq requestID="1"><FullName>Quoll Stationery</FullName><FullName>Nobody</FullName></VendorQueryRq>' + '<AccountQueryRq requestID="2"><ListID>8000FFFF-1700000000</ListID></AccountQueryRq>',
+    );
+    expect(some).toMatchObject({ statusCode: 500, statusSeverity: "Warn" });
+    expect(toVendors(some).map((v) => v.name)).toEqual(["Quoll Stationery"]);
+    expect(noId).toMatchObject(NOT_FOUND);
+    // switched off, the same lookups answer as a filter that matches nothing does
+    company.options.warnOnMissingId = false;
+    const [quiet, quietId] = sendRaw(
+      company,
+      '<VendorQueryRq requestID="1"><FullName>Quoll Stationery</FullName><FullName>Nobody</FullName></VendorQueryRq>' + '<AccountQueryRq requestID="2"><ListID>8000FFFF-1700000000</ListID></AccountQueryRq>',
+    );
+    expect(quiet).toMatchObject({ statusCode: 0, statusSeverity: "Info" });
+    expect(toVendors(quiet).map((v) => v.name)).toEqual(["Quoll Stationery"]);
+    expect(quietId).toMatchObject(NO_MATCH);
   });
 
   it("filters by name where a caller writes that by hand", () => {

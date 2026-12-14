@@ -103,6 +103,19 @@ describe("BillAdd", () => {
     expect(company.bills[0].lines.map((l) => l.taxAmountSent)).toEqual([999, 0, -55, 34]);
   });
 
+  // Assumed, and listed as such at the top of company.ts (no. 6): no Reckon document says how far a TaxAmount may be
+  // from the rate. The fake takes it as sent, so it is the caller's own checks that must stop a figure like these.
+  it("takes an explicit TaxAmount as sent however far it is from the rate, even one bigger than the amount", () => {
+    const company = newCompany();
+    const [net, gross] = send(company, [
+      billAddRq(bill({ requestId: "net", expenseLines: [{ account: { fullName: "Freight:Inbound" }, amount: 10000, taxAmount: 500000, taxCode: "NCG" }] })),
+      billAddRq(bill({ requestId: "gross", isTaxIncluded: true, expenseLines: [{ account: { fullName: "Freight:Inbound" }, amount: 11000, taxAmount: 20000, taxCode: "NCG" }] })),
+    ]);
+    expect(toPayableTxns(net)[0]).toMatchObject({ total: 510000, lines: [{ amount: 10000, taxAmount: 500000 }] });
+    expect(toPayableTxns(gross)[0]).toMatchObject({ total: 11000, lines: [{ amount: 11000, taxAmount: 20000 }] });
+    expect(company.bills.map((b) => b.lines[0].net)).toEqual([10000, -9000]);
+  });
+
   it("treats the amounts as including GST when IsTaxIncluded is true", () => {
     const company = newCompany();
     const [rs] = send(company, [

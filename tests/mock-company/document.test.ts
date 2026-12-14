@@ -121,7 +121,7 @@ describe("onError", () => {
   });
 
   it("stopOnError: a warning is not a failure either", () => {
-    const company = newCompany({}, { warnOnMissingId: true });
+    const company = newCompany();
     const responses = send(company, [billQueryRq({ requestId: "1", txnId: "FFFF-1700000000" }), good("2", "B")], "stopOnError");
     expect(responses.map((r) => [r.statusCode, r.statusSeverity])).toEqual([
       [500, "Warn"],
@@ -139,28 +139,42 @@ describe("onError", () => {
 
 describe("requests that are not valid qbXML 6.1", () => {
   // what the builders would refuse to make, written by hand
-  const cases: Array<[string, string, number, string]> = [
+  const QUOLL_BILL = "<VendorRef><FullName>Quoll Stationery</FullName></VendorRef><TxnDate>2026-07-01</TxnDate>";
+
+  // A value that is too long or badly formatted sits in a document the SDK's parser can read, so the request gets an
+  // error status of its own and the rest of the document runs.
+  const badValues: Array<[string, string, number, string]> = [
     ["a text value that is too long", `<VendorAddRq requestID="x"><VendorAdd><Name>${"N".repeat(42)}</Name></VendorAdd></VendorAddRq>`, 3070, "Name"],
     ["a date that is not a date", '<BillQueryRq requestID="x"><TxnDateRangeFilter><FromTxnDate>01/07/2026</FromTxnDate></TxnDateRangeFilter></BillQueryRq>', 3020, "01/07/2026"],
     ["a date that does not exist", '<BillQueryRq requestID="x"><TxnDateRangeFilter><FromTxnDate>2026-02-30</FromTxnDate></TxnDateRangeFilter></BillQueryRq>', 3020, "2026-02-30"],
     [
       "an amount with a dollar sign",
-      '<BillAddRq requestID="x"><BillAdd><VendorRef><FullName>Quoll Stationery</FullName></VendorRef><TxnDate>2026-07-01</TxnDate><ExpenseLineAdd><AccountRef><FullName>Office Supplies</FullName></AccountRef><Amount>$10.00</Amount></ExpenseLineAdd></BillAdd></BillAddRq>',
+      `<BillAddRq requestID="x"><BillAdd>${QUOLL_BILL}<ExpenseLineAdd><AccountRef><FullName>Office Supplies</FullName></AccountRef><Amount>$10.00</Amount></ExpenseLineAdd></BillAdd></BillAddRq>`,
       3030,
       "$10.00",
     ],
-    [
-      "a boolean that is not true or false",
-      '<BillAddRq requestID="x"><BillAdd><VendorRef><FullName>Quoll Stationery</FullName></VendorRef><TxnDate>2026-07-01</TxnDate><IsTaxIncluded>yes</IsTaxIncluded></BillAdd></BillAddRq>',
-      3010,
-      "yes",
-    ],
+    ["a boolean that is not true or false", `<BillAddRq requestID="x"><BillAdd>${QUOLL_BILL}<IsTaxIncluded>yes</IsTaxIncluded></BillAdd></BillAddRq>`, 3010, "yes"],
     ["a count that is not a number", '<VendorQueryRq requestID="x"><MaxReturned>ten</MaxReturned></VendorQueryRq>', 3040, "ten"],
-    ["a value that is not one of the allowed ones", '<VendorQueryRq requestID="x"><ActiveStatus>Sometimes</ActiveStatus></VendorQueryRq>', 3210, "Sometimes"],
-    ["a required element left out", '<TxnDelRq requestID="x"><TxnDelType>Bill</TxnDelType></TxnDelRq>', 3150, "TxnID"],
+    // these three used to come back as "nothing matched", which a duplicate check reads as "not in Reckon yet"
+    ["a limit of none on a list", '<VendorQueryRq requestID="x"><MaxReturned>0</MaxReturned></VendorQueryRq>', 3040, "too low"],
+    ["a limit below none on a bill query", '<BillQueryRq requestID="x"><MaxReturned>-5</MaxReturned></BillQueryRq>', 3040, "too low"],
+    ["a limit of none written 00", '<VendorCreditQueryRq requestID="x"><MaxReturned>00</MaxReturned></VendorCreditQueryRq>', 3040, "too low"],
   ];
 
-  it.each(cases)("answers %s with an Error status and changes nothing", (_what, inner, code, mentions) => {
+  // A mistake in the structure is one the parser itself refuses. Reckon's Postman collection shows the whole document
+  // answered with an HTTP 500 for a request type that does not exist; the fake does the same for any breach of the
+  // schema (assumed). The codes here are what `malformedRequests: "status"` answers instead.
+  const badStructure: Array<[string, string, number, string]> = [
+    ["a value that is not one of the allowed ones", '<VendorQueryRq requestID="x"><ActiveStatus>Sometimes</ActiveStatus></VendorQueryRq>', 3210, "Sometimes"],
+    ["a required element left out", '<TxnDelRq requestID="x"><TxnDelType>Bill</TxnDelType></TxnDelRq>', 3150, "TxnID"],
+    ["elements in the wrong order", `<BillAddRq requestID="x"><BillAdd><TxnDate>2026-07-01</TxnDate><VendorRef><FullName>Quoll Stationery</FullName></VendorRef></BillAdd></BillAddRq>`, 3210, "out of order"],
+    ["an element that does not belong", `<BillAddRq requestID="x"><BillAdd>${QUOLL_BILL}<Colour>red</Colour></BillAdd></BillAddRq>`, 3210, "Colour"],
+    ["an element sent twice", `<BillAddRq requestID="x"><BillAdd>${QUOLL_BILL}<RefNumber>A</RefNumber><RefNumber>B</RefNumber></BillAdd></BillAddRq>`, 3210, "RefNumber"],
+    ["two ways of looking up at once", '<BillQueryRq requestID="x"><TxnID>1A-1700000000</TxnID><RefNumber>INV-1</RefNumber></BillQueryRq>', 3210, "cannot be used together"],
+    ["an attribute that does not belong", `<BillAddRq requestID="x"><BillAdd colour="red">${QUOLL_BILL}</BillAdd></BillAddRq>`, 3210, "colour"],
+  ];
+
+  it.each(badValues)("answers %s with an Error status and changes nothing", (_what, inner, code, mentions) => {
     const company = newCompany();
     const before = { vendors: company.vendors, bills: company.bills };
     const [rs, after] = sendRaw(company, `${inner}<CompanyQueryRq requestID="after"/>`);
@@ -170,41 +184,65 @@ describe("requests that are not valid qbXML 6.1", () => {
     expect({ vendors: company.vendors, bills: company.bills }).toEqual(before);
   });
 
+  // The fake used to answer these with a status too, and ran the rest: a valid BillAdd next to a broken one was saved,
+  // where the real thing saves nothing and answers HTTP 500.
+  describe.each(badStructure)("%s", (_what, inner, code, mentions) => {
+    const good = serializeQbxml([billAddRq(bill({ requestId: "good", refNumber: "GOOD-1" }))]).replace(/^.*<QBXMLMsgsRq[^>]*>|<\/QBXMLMsgsRq>.*$/g, "");
+
+    it.each(["continueOnError", "stopOnError"] as const)("refuses the whole document and runs none of it (%s)", (onError) => {
+      const company = newCompany();
+      for (const document of [`${good}${inner}`, `${inner}${good}`, inner]) {
+        expect(() => company.process(envelope(document, onError))).toThrow(FakeCompanyError);
+        expect(() => company.process(envelope(document, onError))).toThrow(/QuickBooks found an error when parsing the provided XML text stream\. Request \d: /);
+      }
+      expect(() => company.process(envelope(`${good}${inner}`, onError))).toThrow(/Request 2: /);
+      expect(() => company.process(envelope(`${good}${inner}`, onError))).toThrow(mentions);
+      expect(company.bills).toEqual([]);
+      expect(company.vendors).toHaveLength(DEFAULT_SEED.vendors.length);
+      // the company file is none the worse for it: the good request on its own is saved
+      expect(sendRaw(company, good)[0]).toMatchObject({ requestId: "good", statusCode: 0 });
+      expect(company.bills.map((b) => b.refNumber)).toEqual(["GOOD-1"]);
+    });
+
+    it('gets an Error status of its own, and the rest runs, only when asked for with malformedRequests: "status"', () => {
+      const company = newCompany({}, { malformedRequests: "status" });
+      const [before, rs, after] = sendRaw(company, `${good}${inner}<CompanyQueryRq requestID="after"/>`);
+      expect(before).toMatchObject({ requestId: "good", statusCode: 0 });
+      expect(rs).toMatchObject({ requestId: "x", statusCode: code, statusSeverity: "Error", rets: [] });
+      expect(rs.statusMessage).toContain(mentions);
+      expect(after).toMatchObject({ requestId: "after", statusCode: 0 });
+      expect(company.bills.map((b) => b.refNumber)).toEqual(["GOOD-1"]);
+    });
+  });
+
   it("every one of those codes is in the 3000 range", () => {
-    for (const [, , code] of cases) {
+    for (const [, , code] of [...badValues, ...badStructure]) {
       expect(code).toBeGreaterThanOrEqual(3000);
       expect(code).toBeLessThan(4000);
     }
   });
 
-  it("answers elements in the wrong order, or that do not belong, with an Error status", () => {
+  it("refuses the whole document by default, and says so in its options", () => {
+    expect(new FakeCompanyFile().options).toMatchObject({ malformedRequests: "reject", warnOnMissingId: true, ignoreTaxAmountWhenDefaultTaxCode: true });
     const company = newCompany();
-    const [wrongOrder, notInRequest] = sendRaw(
-      company,
-      '<BillAddRq requestID="1"><BillAdd><TxnDate>2026-07-01</TxnDate><VendorRef><FullName>Quoll Stationery</FullName></VendorRef></BillAdd></BillAddRq>' +
-        '<BillAddRq requestID="2"><BillAdd><VendorRef><FullName>Quoll Stationery</FullName></VendorRef><TxnDate>2026-07-01</TxnDate><Colour>red</Colour></BillAdd></BillAddRq>',
-    );
-    for (const rs of [wrongOrder, notInRequest]) {
-      expect(rs.statusSeverity).toBe("Error");
-      expect(rs.statusCode).toBeGreaterThanOrEqual(3000);
-      expect(rs.statusCode).toBeLessThan(4000);
-      expect(rs.rets).toEqual([]);
-    }
-    expect(notInRequest.statusMessage).toContain("Colour");
-    expect(company.bills).toEqual([]);
-  });
-
-  it("can instead refuse the whole document, the way Reckon's own XML parser would", () => {
-    const company = newCompany({}, { malformedRequests: "reject" });
     const wrongOrder = '<BillAddRq requestID="1"><BillAdd><TxnDate>2026-07-01</TxnDate><VendorRef><FullName>Quoll Stationery</FullName></VendorRef></BillAdd></BillAddRq>';
     expect(() => company.process(envelope(`<CompanyQueryRq requestID="0"/>${wrongOrder}`))).toThrow(FakeCompanyError);
     expect(() => company.process(envelope(`<CompanyQueryRq requestID="0"/>${wrongOrder}`))).toThrow(/Request 2: /);
-    expect(() => company.process(envelope('<TxnDelRq requestID="1"><TxnDelType>Bill</TxnDelType></TxnDelRq>'))).toThrow(FakeCompanyError);
     // a bad value in a well-formed request is still answered with a status, as the real thing does
     const [rs] = sendRaw(company, `<VendorAddRq requestID="x"><VendorAdd><Name>${"N".repeat(42)}</Name></VendorAdd></VendorAddRq>`);
     expect(rs).toMatchObject({ statusCode: 3070, statusSeverity: "Error" });
     // and a valid document is answered as usual
     expect(send(company, [companyQueryRq("ok")])[0].statusCode).toBe(0);
+  });
+
+  it("can be switched between the two between documents", () => {
+    const company = newCompany();
+    const broken = '<TxnDelRq requestID="1"><TxnDelType>Bill</TxnDelType></TxnDelRq>';
+    expect(() => company.process(envelope(broken))).toThrow(FakeCompanyError);
+    company.options.malformedRequests = "status";
+    expect(sendRaw(company, broken)[0]).toMatchObject({ statusCode: 3150, statusSeverity: "Error" });
+    company.options.malformedRequests = "reject";
+    expect(() => company.process(envelope(broken))).toThrow(FakeCompanyError);
   });
 });
 
@@ -324,10 +362,15 @@ describe("TxnDel", () => {
     expect(deleted.rets[0].value).toMatchObject({ TxnDelType: "Bill", TxnID: b, RefNumber: "GONE", TimeDeleted: expect.stringMatching(/^2026-07-02T03:04:\d\d\+00:00$/) });
     expect(company.bills.map((x) => x.txnId)).toEqual([a]);
 
-    const [query, again] = send(company, [billQueryRq({ requestId: "q", txnId: b }), txnDelRq({ requestId: "d-2", txnType: "Bill", txnId: b })]);
-    expect(query).toMatchObject({ statusCode: 1, rets: [] });
+    const [query, byNumber, again] = send(company, [billQueryRq({ requestId: "q", txnId: b }), billQueryRq({ requestId: "r", refNumber: "GONE" }), txnDelRq({ requestId: "d-2", txnType: "Bill", txnId: b })]);
+    // by ID: the SDK's "could not be found" warning (assumed); by number: nothing matched. No Ret either way.
+    expect(query).toMatchObject({ statusCode: 500, statusSeverity: "Warn", rets: [] });
+    expect(byNumber).toMatchObject({ statusCode: 1, statusSeverity: "Info", rets: [] });
     expect(again).toMatchObject({ statusCode: 3120, statusSeverity: "Error", rets: [] });
     expect(again.statusMessage).toContain(`"${b}"`);
+    // with the warning switched off, the lookup by ID answers as the filter does
+    company.options.warnOnMissingId = false;
+    expect(send(company, [billQueryRq({ requestId: "q", txnId: b })])[0]).toMatchObject({ statusCode: 1, statusSeverity: "Info", rets: [] });
   });
 
   it("deletes a supplier credit, and only as a supplier credit", () => {
@@ -376,10 +419,12 @@ describe("the company file itself", () => {
   });
 
   it("reset() keeps the options it was made with", () => {
-    const company = newCompany({}, { malformedRequests: "reject", warnOnMissingId: true });
+    // each one the opposite of its default
+    const company = newCompany({}, { malformedRequests: "status", warnOnMissingId: false, ignoreTaxAmountWhenDefaultTaxCode: false });
     company.reset();
-    expect(company.options.malformedRequests).toBe("reject");
-    expect(company.options.warnOnMissingId).toBe(true);
+    expect(company.options.malformedRequests).toBe("status");
+    expect(company.options.warnOnMissingId).toBe(false);
+    expect(company.options.ignoreTaxAmountWhenDefaultTaxCode).toBe(false);
   });
 
   it("hands out copies: changing what an accessor returned does not change the company file", () => {

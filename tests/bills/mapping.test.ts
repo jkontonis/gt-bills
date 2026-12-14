@@ -115,7 +115,7 @@ describe("toBillAddInput", () => {
   });
 
   it("maps a bill in gross mode: amounts include GST and the bill is flagged tax-inclusive", () => {
-    const input = toBillAddInput(mixed(), opts({ settings: settings({ amounts_mode: "gross" }) }));
+    const input = toBillAddInput(mixed(), opts({ settings: settings({ amounts_mode: "gross" }), taxInclusiveAllowed: true }));
     expect(input.isTaxIncluded).toBe(true);
     expect(input.expenseLines.map((l) => [l.amount, l.taxAmount])).toEqual([
       [11000, 1000],
@@ -177,7 +177,7 @@ describe("toBillAddInput", () => {
       [20000, 2000],
       [-2000, -200],
     ]);
-    const gross = toBillAddInput(b, opts({ settings: settings({ amounts_mode: "gross" }) }));
+    const gross = toBillAddInput(b, opts({ settings: settings({ amounts_mode: "gross" }), taxInclusiveAllowed: true }));
     expect(gross.expenseLines.map((l) => l.amount)).toEqual([22000, -2200]);
     expect(mappedTotal(net)).toBe(19800);
     expect(mappedTotal(gross)).toBe(19800);

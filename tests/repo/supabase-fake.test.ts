@@ -139,6 +139,39 @@ describe("Supabase Repo: errors from the database", () => {
     await expect(repo.acquireLock("reckon", "a", 60)).rejects.toBeInstanceOf(RepoDatabaseError);
   });
 
+  it("gives the database's refusal of a posted bill with no transaction id as the same error the in-memory Repo gives", async () => {
+    // what PostgREST hands back when the bills_posted_has_txn check constraint refuses the update
+    const refusal = { code: "23514", message: 'new row for relation "bills" violates check constraint "bills_posted_has_txn"', details: "Failing row contains (secret memo)." };
+    const { client, requests } = fakeClient(() => ({ error: refusal }));
+    const repo = createSupabaseRepo(client);
+    const failure = await repo.transitionBill(ID, ["posting"], "posted").catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(RepoInputError);
+    expect(failure).not.toBeInstanceOf(RepoDatabaseError);
+    expect((failure as RepoInputError).message).toBe("A bill cannot be marked posted without the transaction id Reckon gave it.");
+    // it is the database that decided (the id may already be on the row), in the one conditional update
+    expect(requests).toHaveLength(1);
+    expect(requests[0].steps[0]).toEqual(["update", [{ status: "posted" }]]);
+
+    // the constraint is recognised by its name, however the message around it is worded
+    const worded = fakeClient(() => ({ error: { code: "23514", message: "la nouvelle ligne viole la contrainte de vérification « bills_posted_has_txn »" } }));
+    await expect(createSupabaseRepo(worded.client).transitionBill(ID, ["posting"], "posted", { reckon_txn_id: "" })).rejects.toBeInstanceOf(RepoInputError);
+  });
+
+  it("does not mistake any other refused update for that one", async () => {
+    const others: Reply[] = [
+      { error: { code: "23514", message: 'new row for relation "bills" violates check constraint "bills_status_check"' } },
+      { error: { code: "23514", message: "new row violates a check constraint" } },
+      { error: { code: "23503", message: 'insert or update on table "bills" violates foreign key constraint "bills_posted_by_fkey" (not bills_posted_has_txn)' } },
+      { error: { code: "23514" } as never },
+    ];
+    for (const answer of others) {
+      const { client } = fakeClient(() => answer);
+      const failure = await createSupabaseRepo(client).transitionBill(ID, ["posting"], "posted").catch((e: unknown) => e);
+      expect(failure).toBeInstanceOf(RepoDatabaseError);
+      expect((failure as RepoDatabaseError).code).toBe(answer.error?.code);
+    }
+  });
+
   it("takes only a clear yes or no as the answer about a lock", async () => {
     for (const answer of [null, undefined, "true", 1, {}, [true]]) {
       const { client } = fakeClient(() => ({ data: answer }));
@@ -253,6 +286,51 @@ describe("Supabase Repo: what is never sent", () => {
     expect(await repo.listDocuments({ status: [] })).toEqual([]);
     expect(await repo.listAttemptsByOutcome([])).toEqual([]);
     expect(requests).toEqual([]);
+  });
+
+  it("asks the database nothing about text it could never have stored", async () => {
+    const { client, requests } = fakeClient(() => ({}));
+    const repo = createSupabaseRepo(client);
+    for (const text of ["a\u0000b", "a\ud83db", "a\udc14b"]) {
+      expect(await repo.findDocumentBySha(text)).toBeNull();
+      expect(await repo.getSupplier(text)).toBeNull();
+      expect(await repo.getSupplierSettings(text)).toBeNull();
+      expect(await repo.listLineRules(text)).toEqual([]);
+      expect(await repo.findBillsBySupplierRef(text, "INV-1")).toEqual([]);
+      expect(await repo.findBillsBySupplierRef("S-1", text)).toEqual([]);
+      expect(await repo.listBills({ search: text })).toEqual([]);
+      expect(await repo.listBills({ supplierListId: text })).toEqual([]);
+      // and writes are refused by the name of the field, before they leave
+      await expect(repo.logReckonCall({ purpose: "post", batch_id: null, request_xml: null, http_status: 200, request_id: null, response_xml: text, error: null, duration_ms: 1 })).rejects.toThrow(/^log entry\.response_xml contains /);
+      await expect(repo.transitionBill(ID, ["posting"], "post_failed", { post_error: text })).rejects.toThrow(/^bill\.post_error contains /);
+      await expect(repo.saveBill(ID, 1, { memo: text })).rejects.toBeInstanceOf(RepoInputError);
+      await expect(repo.acquireLock(text, "a", 60)).rejects.toBeInstanceOf(RepoInputError);
+    }
+    // nor about a supplier that is not text, or a Ref No. that is blank once the white space around it is gone
+    expect(await repo.findBillsBySupplierRef(null as never, "INV-1")).toEqual([]);
+    expect(await repo.findBillsBySupplierRef("S-1", "\u00a0\u3000\ufeff")).toEqual([]);
+    expect(await repo.listBills({ status: [] })).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
+  it("sends list_bills a filter spelt out the same way whatever was left out, and refuses one that is not a filter", async () => {
+    const { client, requests } = fakeClient(() => ({ data: [] }));
+    const repo = createSupabaseRepo(client);
+    const nothingAsked = { p_status: null, p_supplier: null, p_search: null, p_limit: 200, p_offset: 0 };
+    await repo.listBills();
+    await repo.listBills({});
+    await repo.listBills(null as never);
+    await repo.listBills({ status: null as never, supplierListId: null as never, search: null as never });
+    await repo.listBills({ supplierListId: undefined, search: " \u00a0 " });
+    expect(requests.map((r) => [r.fn, r.args])).toEqual(Array.from({ length: 5 }, () => ["list_bills", nothingAsked]));
+
+    await repo.listBills({ status: ["approved"], supplierListId: "S-1", search: "\u00a0acme ", limit: 10, offset: 5 });
+    expect(requests[5].args).toEqual({ p_status: ["approved"], p_supplier: "S-1", p_search: "acme", p_limit: 10, p_offset: 5 });
+
+    for (const filter of [{ supplierListId: 42 }, { supplierListId: ["S-1"] }, { search: 42 }, { status: "approved" }, "approved", ["approved"]]) {
+      await expect(repo.listBills(filter as never)).rejects.toBeInstanceOf(RepoInputError);
+    }
+    expect(requests).toHaveLength(6);
   });
 
   it("checks what it is given before anything is sent", async () => {

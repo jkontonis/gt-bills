@@ -42,6 +42,7 @@ import {
   checkedAccounts,
   checkedAlias,
   checkedAttemptPatch,
+  checkedBillFilter,
   checkedBillPatch,
   checkedBillStatus,
   checkedBillSystemPatch,
@@ -324,22 +325,22 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       return row ? withLines(row) : null;
     },
 
-    async listBills(filter = {}) {
-      const statuses = filter.status?.map((s) => checkedBillStatus(s, "The bill status to list"));
-      const search = (filter.search ?? "").trim().toLowerCase();
-      const limit = pageNumber(filter.limit, 200, "limit");
-      const offset = pageNumber(filter.offset, 0, "offset");
+    async listBills(filter) {
+      const f = checkedBillFilter(filter);
+      if (f.matchesNothing) return [];
+      const search = f.search.toLowerCase();
       const supplierName = (b: Bill) => (b.supplier_list_id === null ? undefined : state.suppliers.get(b.supplier_list_id)?.name);
       return [...state.bills.values()]
-        .filter((b) => !statuses || statuses.includes(b.status))
-        .filter((b) => filter.supplierListId === undefined || b.supplier_list_id === filter.supplierListId)
+        .filter((b) => f.statuses === null || f.statuses.includes(b.status))
+        // no supplier asked for means any supplier (list_bills: "p_supplier is null or ..."), never "bills with none"
+        .filter((b) => f.supplierListId === null || b.supplier_list_id === f.supplierListId)
         .filter(
           (b) =>
             search === "" ||
             [supplierName(b), b.supplier_name_printed, b.invoice_number].some((v) => (v ?? "").toLowerCase().includes(search)),
         )
         .sort(newestFirst((b) => b.created_at))
-        .slice(offset, offset + limit)
+        .slice(f.offset, f.offset + f.limit)
         .map(
           (b): BillListItem => ({
             ...copy(b),
@@ -387,7 +388,9 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
 
     async findBillsBySupplierRef(supplierListId, refNumber, excludeBillId) {
       const wanted = refKey(refNumber);
-      if (wanted === "") return [];
+      // (a supplier that is not text matches nothing: in the database "supplier_list_id = null" is never true, so
+      //  asking with no supplier must not hand back the bills that have none)
+      if (typeof supplierListId !== "string" || wanted === "") return [];
       const excluded = key(excludeBillId);
       return [...state.bills.values()]
         .filter((b) => b.supplier_list_id === supplierListId && b.status !== "discarded" && b.id !== excluded && refKey(b.ref_number) === wanted)

@@ -96,17 +96,18 @@ describe("matchSupplier: learnt aliases", () => {
 });
 
 describe("matchSupplier: the reader's pick", () => {
-  it("is accepted when the names are not plainly different", () => {
+  it("is accepted when the printed name bears it out", () => {
     const m = matchSupplier(invoice({ supplier_name: "Hazeldene's", supplier_abn: null, supplier_list_id: "S-HAZ" }), ALL, []);
     expect(m.listId).toBe("S-HAZ");
     expect(m.how).toBe("reader");
   });
 
-  it("is accepted when no name was printed at all", () => {
+  it("is not taken when no name was printed at all: it is only offered", () => {
+    // with nothing printed to bear it out the pick is the reader's word alone, and that is not enough to file a bill on
     const m = matchSupplier(invoice({ supplier_name: null, supplier_abn: null, supplier_list_id: "S-VISY" }), ALL, []);
-    expect(m.listId).toBe("S-VISY");
-    expect(m.how).toBe("reader");
-    expect(m.candidates[0].listId).toBe("S-VISY");
+    expect(m.listId).toBeNull();
+    expect(m.how).toBe("none");
+    expect(m.candidates).toEqual([{ listId: "S-VISY", name: "Visy Board", score: 0 }]);
   });
 
   it("is refused when the printed name plainly belongs to another business", () => {

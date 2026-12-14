@@ -6,20 +6,33 @@
  * has to be ticked off by the reviewer before the bill can go. Every message is written for the person at the desk.
  *
  * The rule that matters most: the lines, with their GST, must add up to the document's total to the cent.
+ *
+ * The errors need nothing but the bill and the lists copied from Reckon, and are also available on their own
+ * (billErrors), so that the mapping to Reckon can refuse exactly what is refused here.
  */
 import { formatAbn, isValidAbn, normaliseAbn } from "@/lib/abn";
 import { daysBetween, formatAuDate, isIsoDate } from "@/lib/dates";
 import { formatMoney, isCents } from "@/lib/money";
-import { namesPlainlyDifferent } from "@/lib/text";
+import { formatQuantity } from "@/lib/reckon/qbxml";
+import { sameBusinessName } from "@/lib/text";
 import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierSettings } from "@/lib/types";
+import { readingMismatch, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
-import { hasControlCharacter, isSendableQuantity } from "./mapping";
 
-export interface ValidateContext {
+/** What the errors are worked out from: the bill itself, the lists copied from Reckon and the settings. */
+export interface BillCheckContext {
   refData: RefData; // must include inactive entries, so "inactive" can be told apart from "unknown"
   settings: AppSettings;
+}
+
+export interface ValidateContext extends BillCheckContext {
   supplierSettings: SupplierSettings | null; // for the bill's supplier
-  duplicates: Bill[]; // other bills in the app with the same supplier and Ref No.
+  /**
+   * Other bills in the app from the same supplier that might be this document entered before. Bills with the same
+   * Ref No. are the least to pass in. Passing every bill of the supplier that has not been discarded also lets the
+   * looser matches be noticed: the same invoice number with its Ref No. shortened or punctuated differently.
+   */
+  duplicates: Bill[];
   today: string; // yyyy-mm-dd, Melbourne
   businessName?: string; // who documents should be addressed to
 }
@@ -29,7 +42,93 @@ export const MAX_REF_LENGTH = 20;
 /** An invoice older than this gets a second look. */
 export const OLD_INVOICE_DAYS = 180;
 
-const AUD = new Set(["AUD", "A$", "AU$", "$", "AUSTRALIAN DOLLAR", "AUSTRALIAN DOLLARS"]);
+/** True for text holding a line break, a tab or another control character: Reckon's one-line fields cannot carry them. */
+export function hasControlCharacter(text: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(text);
+}
+
+/**
+ * True when a quantity can go to Reckon as it stands: a plain number with five decimal places at most. Float noise is
+ * forgiven (0.1 + 0.2 is 0.3); a real sixth decimal is not, because sending it would mean rounding somebody's figure.
+ * The test is the qbXML layer's own rule for writing a quantity, not a copy of it, so the two cannot drift apart.
+ */
+export function isSendableQuantity(quantity: number): boolean {
+  return formatQuantity(quantity) !== null;
+}
+
+/** A quantity this large is not a quantity of anything; past it the trouble is the size of the figure, not its decimals. */
+const HUGE_QUANTITY = 1_000_000_000;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Currency
+// ---------------------------------------------------------------------------------------------------------------------
+/** Every other currency code in ISO 4217, plus the common unofficial ones. Used only when the label is a bare code. */
+const FOREIGN_CODES = new Set(
+  (
+    "AED AFN ALL AMD ANG AOA ARS AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNH CNY COP CRC CUP CVE CZK " +
+    "DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF " +
+    "KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK " +
+    "PHP PKR PLN PYG QAR RMB RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS " +
+    "UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG ZWL"
+  ).split(" "),
+);
+/** The currencies a supplier to an Australian business might plausibly bill in, as they turn up inside a longer label. */
+const FOREIGN_MARK = /(^|[^A-Z])(USD|NZD|EUR|GBP|JPY|CNY|RMB|CAD|SGD|HKD|CHF|INR)([^A-Z]|$)|(^|[^A-Z])(US ?|NZ ?|CA ?|HK ?|C|S)\$|[€£¥]|US DOLLAR|NEW ZEALAND|CANADIAN|EURO|POUND|STERLING|YEN|YUAN/;
+const AUD_MARK = /(^|[^A-Z])(AUD|AU ?\$|A\$)([^A-Z]|$)|AUSTRALIAN DOLLAR/;
+/** Labels that can only mean Australian dollars on a document sent to an Australian business. */
+const AUD_BARE = new Set(["$", "AU", "AUS", "AUST", "AUSTRALIA", "AUSTRALIAN"]);
+
+/**
+ * What the reader's currency label says. The reader is asked for an ISO code but does not always give one ("AUD$",
+ * "Australian Dollars (AUD)"), and the label sits on the stored reading where nobody can correct it. So only a label
+ * that plainly names another currency is refused outright; one that cannot be told either way is put to the reviewer.
+ */
+function currencyOf(label: string): "aud" | "foreign" | "unclear" {
+  const upper = label.toUpperCase().replace(/\s+/g, " ").trim();
+  const australian = AUD_BARE.has(upper) || AUD_MARK.test(upper);
+  const letters = upper.replace(/[^A-Z]/g, "");
+  const foreign = (letters.length === 3 && letters !== "AUD" && FOREIGN_CODES.has(letters) && !australian) || FOREIGN_MARK.test(upper);
+  if (australian && !foreign) return "aud";
+  if (foreign && !australian) return "foreign";
+  return "unclear";
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The same document entered before
+// ---------------------------------------------------------------------------------------------------------------------
+/** A reference with everything but its letters and digits taken out: "INV 1001", "inv-1001" and "INV/1001" are one number. */
+const refKey = (s: string | null | undefined): string => (typeof s === "string" ? s.toLowerCase().replace(/[^a-z0-9]/g, "") : "");
+/** A shortened number has to keep at least this much of the original to be recognised by its ending. */
+const MIN_SUFFIX = 6;
+
+interface Numbered {
+  ref: string; // the Ref No. as a key
+  invoice: string; // the printed invoice number as a key
+}
+const numbered = (b: Pick<Bill, "ref_number" | "invoice_number">): Numbered => ({ ref: refKey(b.ref_number), invoice: refKey(b.invoice_number) });
+/** The Ref No. is not the printed invoice number: a person has shortened or retyped it. */
+const reworked = (n: Numbered) => !!n.ref && !!n.invoice && n.ref !== n.invoice;
+const endsWith = (long: string, short: string) => short.length >= MIN_SUFFIX && long.length > short.length && long.endsWith(short);
+
+/**
+ * True when two bills of one supplier look like the same document although their Ref Nos. are not written the same:
+ * the numbers match once spaces and punctuation are ignored, the printed invoice numbers match, one's Ref No. is the
+ * other's invoice number, or (when a Ref No. has been shortened by hand, as over-long ones must be) one number is the
+ * tail of the other.
+ */
+function looksLikeSameDocument(a: Numbered, b: Numbered): boolean {
+  if (a.ref && a.ref === b.ref) return true;
+  if (a.invoice && a.invoice === b.invoice) return true;
+  if ((a.ref && a.ref === b.invoice) || (b.ref && b.ref === a.invoice)) return true;
+  if (reworked(a) || reworked(b)) {
+    for (const x of [a.ref, a.invoice]) {
+      for (const y of [b.ref, b.invoice]) {
+        if (x && y && (endsWith(x, y) || endsWith(y, x))) return true;
+      }
+    }
+  }
+  return false;
+}
 
 const error = (code: string, message: string, extra: Pick<Issue, "line" | "field"> = {}): Issue => ({ code, level: "error", message, ...extra });
 const warning = (code: string, message: string, extra: Pick<Issue, "line" | "field"> = {}): Issue => ({ code, level: "warning", message, ...extra });
@@ -44,6 +143,12 @@ function lineLabel(line: BillLine): string {
   const d = (typeof line.description === "string" ? line.description : "").replace(/\s+/g, " ").trim();
   const short = d.length > 40 ? `${d.slice(0, 37)}...` : d;
   return short ? `Line ${line.position + 1} (${short})` : `Line ${line.position + 1}`;
+}
+
+/** Why a quantity cannot go to Reckon, as the rest of a sentence that starts with the line ("Line 2 ..."). */
+export function quantityProblem(quantity: number): string {
+  if (Math.abs(quantity) >= HUGE_QUANTITY) return `has a quantity of ${String(quantity)}, which is too large to be right and more than Reckon can take. Enter the quantity again, or clear it.`;
+  return `has a quantity of ${String(quantity)}, and Reckon takes five decimal places at most. Round the quantity, or clear it.`;
 }
 
 function describeOther(b: Bill): string {
@@ -64,10 +169,11 @@ function describeOther(b: Bill): string {
   }
 }
 
-export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[] {
+function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; warnings: Issue[] } {
   const errors: Issue[] = [];
   const warnings: Issue[] = [];
   const { refData, settings } = ctx;
+  const summary = bill.line_mode === "summary";
   const read = reading(bill);
   const lines = bill.lines.slice().sort((a, b) => a.position - b.position);
   const isBill = bill.doc_type !== "credit";
@@ -159,22 +265,47 @@ export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[]
     errors.push(error("total_too_large", `The total, ${formatMoney(total)}, is more than this app can send to Reckon. Check the figure against the document.`, { field: "total_cents" }));
   }
   const totalOk = isCents(total) && total > 0;
+  // A GST or subtotal that is there but is not a whole number of cents is an error in its own right. Treating it as
+  // "not stated" would quietly switch off the checks that depend on it.
+  const given = (v: unknown) => v !== null && v !== undefined;
+  if (given(bill.gst_cents) && !isCents(bill.gst_cents)) {
+    errors.push(error("gst_invalid", "The GST of this document is not a whole number of cents. Enter the GST again, or clear it if the document does not state its GST.", { field: "gst_cents" }));
+  }
+  if (given(bill.subtotal_cents) && !isCents(bill.subtotal_cents)) {
+    errors.push(error("subtotal_invalid", "The subtotal of this document is not a whole number of cents. Enter the subtotal again, or clear it.", { field: "subtotal_cents" }));
+  }
   const statedGst = isCents(bill.gst_cents) ? bill.gst_cents : null;
-  if (totalOk && statedGst !== null && isCents(bill.subtotal_cents) && bill.subtotal_cents + statedGst !== total) {
-    warnings.push(
-      warning(
-        "totals_inconsistent",
-        `The subtotal (${formatMoney(bill.subtotal_cents)}) plus the GST (${formatMoney(statedGst)}) comes to ${formatMoney(bill.subtotal_cents + statedGst)}, but the total is ${formatMoney(total)}. Check the three figures against the document.`,
-        { field: "total_cents" },
-      ),
-    );
+  const statedSubtotal = isCents(bill.subtotal_cents) ? bill.subtotal_cents : null;
+  if (totalOk && statedGst !== null && statedSubtotal !== null && statedSubtotal + statedGst !== total) {
+    const sums = `The subtotal (${formatMoney(statedSubtotal)}) plus the GST (${formatMoney(statedGst)}) comes to ${formatMoney(statedSubtotal + statedGst)}, but the total is ${formatMoney(total)}.`;
+    if (summary) {
+      // A summary bill's lines are built from the total and the GST, so they add up whatever those figures are. The
+      // subtotal is the one independent figure left to hold them against, and a disagreement cannot be waved through.
+      errors.push(
+        error(
+          "totals_inconsistent",
+          `${sums} This ${docWord} is a summary built from the total and the GST alone, so the three figures have to agree before it can go. Correct whichever is wrong against the document. If the document's subtotal leaves something out (freight or a levy, say), change the subtotal to the total less the GST.`,
+          { field: "total_cents" },
+        ),
+      );
+    } else {
+      warnings.push(warning("totals_inconsistent", `${sums} Check the three figures against the document.`, { field: "total_cents" }));
+    }
   }
 
   // --- currency ---------------------------------------------------------------------------------------------------
   const currency = text(read.currency);
-  if (currency && !AUD.has(currency.toUpperCase())) {
+  const currencyIs = currency ? currencyOf(currency) : "aud"; // nothing stated: Australian dollars, as the reader is told to assume
+  if (currency && currencyIs === "foreign") {
     errors.push(
       error("currency_not_aud", `This document is in ${currency.toUpperCase()}, not Australian dollars. Reckon Accounts Hosted cannot take a foreign-currency bill from this app, so enter it in Reckon by hand.`),
+    );
+  } else if (currency && currencyIs === "unclear") {
+    warnings.push(
+      warning(
+        "currency_unclear",
+        `The reader gave this document's currency as "${currency}", which cannot be told for certain to be Australian dollars. Check the currency on the document. If it is in another currency, do not approve it: enter it in Reckon by hand.`,
+      ),
     );
   }
 
@@ -227,7 +358,7 @@ export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[]
       else if (!item.is_active) errors.push(error("line_item_inactive", `${label} uses the item ${item.full_name}, which is marked inactive in Reckon. Choose a different item.`, at));
       // the quantity of an item line goes to Reckon, which takes five decimal places at most
       if (typeof line.quantity === "number" && Number.isFinite(line.quantity) && line.quantity > 0 && !isSendableQuantity(line.quantity)) {
-        errors.push(error("line_quantity_invalid", `${label} has a quantity of ${String(line.quantity)}, and Reckon takes five decimal places at most. Round the quantity, or clear it.`, at));
+        errors.push(error("line_quantity_invalid", `${label} ${quantityProblem(line.quantity)}`, at));
       }
     } else {
       const account = line.account_list_id ? refData.accounts.find((a) => a.list_id === line.account_list_id) : undefined;
@@ -266,7 +397,7 @@ export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[]
       // a couple of cents is rounding; on a large line so is up to 1% of the GST (many small lines rolled into one)
       if (off > 2 && off * 100 > Math.abs(expected)) {
         // a summary line rolls every invoice line into one, so GST the supplier rounded line by line can drift from the rate
-        const hint = bill.line_mode === "summary" ? " If the document has many small lines with GST rounded on each one, switch this bill from summary to every line." : "";
+        const hint = summary ? " If the document has many small lines with GST rounded on each one, switch this bill from summary to every line." : "";
         errors.push(
           error(
             "line_gst_mismatch",
@@ -320,6 +451,14 @@ export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[]
       );
     }
 
+    // --- a summary bill against the lines the reader saw ---------------------------------------------------------------
+    // The two checks above cannot fail on a summary bill by themselves: its lines are made from the total and the GST.
+    // The invoice lines kept on the reading are the only independent evidence, so they are held against the figures here.
+    if (summary && totalOk) {
+      const off = readingAgainst(bill, total, statedGst, ctx);
+      if (off) warnings.push(readingWarning(off, total, statedGst, docWord));
+    }
+
     // --- GST claimed with no ABN on the document --------------------------------------------------------------------
     if (linesGst > 0 && !normaliseAbn(bill.supplier_abn_printed) && !text(read.supplier_abn)) {
       warnings.push(
@@ -333,24 +472,42 @@ export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[]
   }
 
   // --- duplicates ---------------------------------------------------------------------------------------------------
-  if (ref && bill.supplier_list_id) {
-    const same = ctx.duplicates.filter(
-      (d) => d.id !== bill.id && d.status !== "discarded" && d.supplier_list_id === bill.supplier_list_id && (d.ref_number ?? "").trim().toLowerCase() === ref.toLowerCase(),
-    );
-    if (same.length === 1) {
-      const other = same[0];
+  const mine = numbered(bill);
+  if (bill.supplier_list_id && (mine.ref || mine.invoice)) {
+    const others = ctx.duplicates.filter((d) => d.id !== bill.id && d.status !== "discarded" && d.supplier_list_id === bill.supplier_list_id);
+    const exact = ref ? others.filter((d) => (d.ref_number ?? "").trim().toLowerCase() === ref.toLowerCase()) : [];
+    const alike = others.filter((d) => !exact.includes(d) && looksLikeSameDocument(mine, numbered(d)));
+    const kind = (d: Bill) => (d.doc_type === "credit" ? "credit note" : "bill");
+    const shown = (d: Bill) => text(d.ref_number) ?? text(d.invoice_number) ?? "none";
+    const at = { field: "ref_number" };
+    const all = [...exact, ...alike];
+    if (all.length > 1 && alike.length === 0) {
+      warnings.push(warning("duplicate_in_app", `${all.length} other documents from this supplier with Ref No. ${ref} are already in the app. Make sure this is not the same document entered again.`, at));
+    } else if (all.length > 1) {
+      const some = `${all.slice(0, 3).map(shown).join(", ")}${all.length > 3 ? " and more" : ""}`;
       warnings.push(
         warning(
           "duplicate_in_app",
-          `Another ${other.doc_type === "credit" ? "credit note" : "bill"} from this supplier with Ref No. ${ref} is already in the app (${describeOther(other)}). Make sure this is not the same document entered twice.`,
-          { field: "ref_number" },
+          `${all.length} other documents from this supplier already in the app have the same invoice number, or one that differs only in how it is written (Ref No. ${some}). Make sure this is not the same document entered again.`,
+          at,
         ),
       );
-    } else if (same.length > 1) {
+    } else if (exact.length === 1) {
+      const other = exact[0];
       warnings.push(
-        warning("duplicate_in_app", `${same.length} other documents from this supplier with Ref No. ${ref} are already in the app. Make sure this is not the same document entered again.`, {
-          field: "ref_number",
-        }),
+        warning("duplicate_in_app", `Another ${kind(other)} from this supplier with Ref No. ${ref} is already in the app (${describeOther(other)}). Make sure this is not the same document entered twice.`, at),
+      );
+    } else if (alike.length === 1) {
+      // not the same Ref No., but the same number once spaces, punctuation or a hand-shortened start are allowed for
+      const other = alike[0];
+      const invoiceNumber = text(other.invoice_number);
+      const number = invoiceNumber && refKey(invoiceNumber) !== refKey(other.ref_number) ? `Ref No. ${shown(other)} (invoice number ${invoiceNumber})` : `Ref No. ${shown(other)}`;
+      warnings.push(
+        warning(
+          "duplicate_in_app",
+          `Another ${kind(other)} from this supplier already in the app looks like this same document with its number written differently: ${number}, ${describeOther(other)}. Make sure this is not the same document entered twice.`,
+          at,
+        ),
       );
     }
   }
@@ -410,11 +567,68 @@ export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[]
   }
   const billTo = text(read.bill_to_name);
   const business = text(ctx.businessName);
-  if (billTo && business && namesPlainlyDifferent(billTo, business)) {
+  // sharing a word is not being the same business: "G&T Holdings" and "G&T Chickens" are two entities
+  if (billTo && business && !sameBusinessName(billTo, business)) {
     warnings.push(warning("addressed_to_other", `This document is addressed to ${billTo}, not to ${business}. Check that it is meant for this business before entering it.`));
   }
 
+  return { errors, warnings };
+}
+
+/** The stored reading's lines held against a summary bill's total and GST. Never throws: a reading that cannot be compared is itself something to look at. */
+function readingAgainst(bill: Bill, total: number, gst: number | null, ctx: BillCheckContext): ReadingMismatch | "unreadable" | null {
+  try {
+    return readingMismatch(bill.extraction, { totalCents: total, gstCents: gst }, ctx);
+  } catch {
+    return "unreadable";
+  }
+}
+
+function readingWarning(off: ReadingMismatch | "unreadable", total: number, gst: number | null, docWord: string): Issue {
+  const why = `A summary ${docWord} is built from the total and the GST alone, so nothing else would show up a figure that was misread.`;
+  const tick = "tick this once you have checked the document and the figures here are right";
+  if (off === "unreadable") {
+    return warning("reading_lines_mismatch", `The lines read from the document could not be compared with the total. ${why} Check the total and the GST against the document, then ${tick}.`, { field: "total_cents" });
+  }
+  const gap = (a: number, b: number) => formatMoney(Math.abs(a - b));
+  if (off.kind === "gst") {
+    return warning(
+      "reading_lines_mismatch",
+      `The lines read from the document carry ${formatMoney(off.linesCents)} of GST, but the GST here is ${formatMoney(gst ?? 0)}: a difference of ${gap(off.linesCents, gst ?? 0)}. ${why} Correct the GST if it is wrong, or ${tick}.`,
+      { field: "gst_cents" },
+    );
+  }
+  if (off.kind === "total") {
+    return warning(
+      "reading_lines_mismatch",
+      `The lines read from the document add up to ${formatMoney(off.linesCents)} including GST, but the total here is ${formatMoney(total)}: a difference of ${gap(off.linesCents, total)}. ${why} Correct the total or the GST if one is wrong (a balance brought forward is not part of this invoice), or ${tick}.`,
+      { field: "total_cents" },
+    );
+  }
+  const against = gst === null ? `which is not the total here (${formatMoney(total)}), and no GST is entered` : `which is neither the total here (${formatMoney(total)}) nor the total less GST (${formatMoney(total - gst)})`;
+  return warning(
+    "reading_lines_mismatch",
+    `The line amounts read from the document add up to ${formatMoney(off.linesCents)}, ${against}. ${why} Correct the total or the GST if one is wrong, or ${tick}.`,
+    { field: "total_cents" },
+  );
+}
+
+/**
+ * Everything wrong with a bill and everything a reviewer should look at: the errors first, then the warnings.
+ * Never throws, whatever state the bill is in.
+ */
+export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[] {
+  const { errors, warnings } = inspect(bill, ctx);
   return [...errors, ...warnings];
+}
+
+/**
+ * Only the errors: what stops a bill outright. They depend on nothing but the bill, the lists copied from Reckon and
+ * the settings, so this can be asked anywhere, and the mapping to Reckon asks it once more as the last thing before a
+ * request is built. Whatever is an error in validateBill is an error here, and the other way round.
+ */
+export function billErrors(bill: BillWithLines, ctx: BillCheckContext): Issue[] {
+  return inspect(bill, { refData: ctx.refData, settings: ctx.settings, supplierSettings: null, duplicates: [], today: "" }).errors;
 }
 
 /** A bill may be approved when nothing blocks it and the reviewer has ticked off every kind of warning it carries. */

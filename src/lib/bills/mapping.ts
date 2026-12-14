@@ -2,14 +2,24 @@
  * Turns an approved bill into the plain inputs the qbXML layer sends to Reckon (a Bill, or a Bill Credit for a credit
  * note), and makes the short marker that is written into the Reckon memo so the bill can be found again afterwards.
  *
- * Validation has already run by the time a bill gets here, but this is the last stop before the ledger, so the
- * essentials are checked once more and anything not fit to send is refused with a MappingError rather than patched up.
+ * Validation has already run by the time a bill gets here, but this is the last stop before the ledger, so nothing is
+ * taken on trust: the essentials are checked once more with messages of their own, then every error validation knows
+ * (billErrors) is asked for again, and anything not fit to send is refused with a MappingError rather than patched up.
+ * A caller that maps a bill without validating it first therefore cannot send what validation would have stopped.
+ *
+ * What is not checked here: the warnings a reviewer has to tick, and the bill's status. Those belong to approval.
  */
 import { isIsoDate } from "@/lib/dates";
 import { isCents } from "@/lib/money";
+import { valueFormatProblem } from "@/lib/reckon/qbxml";
 import type { BillAddInput, ExpenseLineInput, ItemLineInput, Ref, VendorCreditAddInput } from "@/lib/reckon/qbxml/types";
 import type { AppSettings, Bill, BillWithLines, Cents, RefData } from "@/lib/types";
-import { findTaxCode, rateFor } from "./gst";
+import { findTaxCode, MAX_CENTS, rateFor } from "./gst";
+import { billErrors, hasControlCharacter, isSendableQuantity, quantityProblem } from "./validate";
+
+// These two rules live with validation, which reports them to the reviewer first; they are handed on from here because
+// this is where callers have always found them.
+export { hasControlCharacter, isSendableQuantity };
 
 /** The bill is not in a fit state to send. The message is plain language, safe to show staff. */
 export class MappingError extends Error {
@@ -23,30 +33,30 @@ export interface MappingOptions {
   settings: AppSettings;
   refData: RefData;
   marker: string; // from makeMarker; written first in the Reckon memo
-  requestId: string; // echoed back by Reckon; pairs the response with this bill
+  requestId: string; // echoed back by Reckon; pairs the response with this bill; printable ASCII with no spaces
+  /**
+   * Whether the Reckon company file takes amounts including GST: TaxPreferencesRet.usesTaxInclusiveAmounts, read from
+   * Reckon (its preference "Allow tax inclusive (gross) prices and costs to be entered"). Only looked at in gross
+   * mode, where anything but true (off, not known, not passed) refuses the bill: amounts including GST sent to a file
+   * that takes them as excluding GST would post every bill 10% too high.
+   */
+  taxInclusiveAllowed?: boolean | null;
 }
 
 /** Reckon's limits (qbXML 6.1 BillAdd): Ref No. 20 characters, memo and line descriptions 4095. */
 const MAX_REF = 20;
 const MAX_MEMO = 4095;
 
-/** True for text holding a line break, a tab or another control character: Reckon's one-line fields cannot carry them. */
-export function hasControlCharacter(text: string): boolean {
-  return /[\u0000-\u001f\u007f]/.test(text);
-}
-
+/** What the qbXML layer takes as a request ID: printable ASCII, no spaces. Tested here so a bad one is refused in plain words first. */
+const REQUEST_ID = /^[\x21-\x7e]+$/;
+/** Reckon's limit for the name of a tax code (qbXML SalesTaxCodeRef FullName). */
+const MAX_TAX_CODE_NAME = 6;
 /**
- * True when a quantity can go to Reckon as it stands: a plain number with five decimal places at most. Float noise is
- * forgiven (0.1 + 0.2 is 0.3); a real sixth decimal is not, because sending it would mean rounding somebody's figure.
- * This is the rule the qbXML layer applies when it writes a quantity; it is tested here first so that a bill is
- * refused with a plain message before anything is built.
+ * True for an ID in the form Reckon gives its list entries ("80000009-1643949500"), by the qbXML layer's own test.
+ * Every ID copied from Reckon passes; one that does not was never Reckon's, and the request could not be built with it.
  */
-export function isSendableQuantity(quantity: number): boolean {
-  if (typeof quantity !== "number" || !Number.isFinite(quantity)) return false;
-  const scaled = quantity * 100000;
-  const whole = Math.round(scaled);
-  return Number.isSafeInteger(whole) && Math.abs(scaled - whole) <= Math.max(1e-6, Math.abs(scaled) * 1e-11);
-}
+const isReckonId = (id: string): boolean => valueFormatProblem("IDTYPE", id) === null;
+const NOT_RECKON_ID = "an ID that is not in the form Reckon gives them, so nothing was sent. Refresh the lists from Reckon and choose it again.";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Marker and memo
@@ -128,12 +138,19 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
 
   if (!MARKER_PATTERN.test(opts.marker) || opts.marker.length !== MARKER_PREFIX.length + 8) throw new MappingError("The marker for this send is not in the expected form, so nothing was sent.");
   if (typeof opts.requestId !== "string" || !opts.requestId.trim()) throw new MappingError("The request has no ID to pair Reckon's answer with, so nothing was sent.");
+  if (!REQUEST_ID.test(opts.requestId)) throw new MappingError("The ID that pairs Reckon's answer with this request holds a space or a character Reckon cannot take, so nothing was sent.");
+  if (gross && opts.taxInclusiveAllowed !== true) {
+    throw new MappingError(
+      `Settings say to send amounts including GST, but Reckon has not confirmed that this company file takes them, so nothing was sent. Sent to a file that does not, this ${what} would land 10% too high. In Reckon, check Edit > Preferences > Tax > Company Preferences for "Allow tax inclusive (gross) prices and costs to be entered" and refresh the lists, or ask an administrator to change Settings back to amounts excluding GST.`,
+    );
+  }
 
   // supplier
   if (!bill.supplier_list_id) throw new MappingError(`This ${what} has no supplier, so it cannot be sent to Reckon.`);
   const supplier = refData.suppliers.find((s) => s.list_id === bill.supplier_list_id);
   if (!supplier) throw new MappingError(`The supplier on this ${what} is not in the supplier list copied from Reckon, so it cannot be sent.`);
   if (!supplier.is_active) throw new MappingError(`${supplier.name} is marked inactive in Reckon, so this ${what} cannot be sent.`);
+  if (!isReckonId(supplier.list_id)) throw new MappingError(`The supplier on this ${what} has ${NOT_RECKON_ID}`);
 
   // Ref No. and date
   const ref = (bill.ref_number ?? "").trim();
@@ -148,11 +165,15 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
   if (lines.length === 0) throw new MappingError(`This ${what} has no lines, so it cannot be sent to Reckon.`);
   const total = bill.total_cents;
   if (!isCents(total) || total <= 0) throw new MappingError(`This ${what} has no total above zero, so it cannot be sent to Reckon.`);
+  if (total > MAX_CENTS) throw new MappingError(`The total of this ${what} is more than this app can send to Reckon, so nothing was sent. Check the figure against the document.`);
+  // a GST that is there but is not a whole number of cents must not pass as "no GST stated"
+  if (bill.gst_cents !== null && bill.gst_cents !== undefined && !isCents(bill.gst_cents)) throw new MappingError(`The GST of this ${what} is not a whole number of cents, so nothing was sent.`);
 
   // the Accounts Payable account, when one is chosen in Settings
   if (settings.ap_account_list_id) {
     const ap = refData.accounts.find((a) => a.list_id === settings.ap_account_list_id);
     if (!ap || !ap.is_active) throw new MappingError("The Accounts Payable account chosen in Settings is not active in the list copied from Reckon, so nothing was sent.");
+    if (!isReckonId(ap.list_id)) throw new MappingError(`The Accounts Payable account chosen in Settings has ${NOT_RECKON_ID}`);
   }
 
   const expenseLines: ExpenseLineInput[] = [];
@@ -168,6 +189,7 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
     if (!line.tax_code || !code) throw new MappingError(`${n} has no tax code that Reckon knows, so nothing was sent.`);
     if (rate === null) throw new MappingError(`${n} uses the tax code ${code.name}, whose rate is not known here, so nothing was sent.`);
     if (rate === 0 && line.gst_cents !== 0) throw new MappingError(`${n} has GST on a tax code that has none (${code.name}), so nothing was sent.`);
+    if (code.name.length > MAX_TAX_CODE_NAME) throw new MappingError(`${n} uses the tax code ${code.name}, and Reckon takes tax code names of ${MAX_TAX_CODE_NAME} characters at most, so nothing was sent.`);
 
     sumEx += line.amount_ex_cents;
     sumGst += line.gst_cents;
@@ -177,6 +199,7 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
     if (line.class_list_id) {
       const known = refData.classes.find((c) => c.list_id === line.class_list_id);
       if (!known || !known.is_active) throw new MappingError(`${n} uses a class that is not active in the list copied from Reckon, so nothing was sent.`);
+      if (!isReckonId(known.list_id)) throw new MappingError(`${n} uses a class with ${NOT_RECKON_ID}`);
     }
     const cls = line.class_list_id ? { class: { listId: line.class_list_id } } : {};
     const description = oneLine(line.description).slice(0, MAX_MEMO);
@@ -185,16 +208,16 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
       if (!line.item_list_id) throw new MappingError(`${n} has no item, so nothing was sent.`);
       const item = refData.items.find((i) => i.list_id === line.item_list_id);
       if (!item || !item.is_active) throw new MappingError(`${n} uses an item that is not active in the list copied from Reckon, so nothing was sent.`);
+      if (!isReckonId(item.list_id)) throw new MappingError(`${n} uses an item with ${NOT_RECKON_ID}`);
       const hasQuantity = typeof line.quantity === "number" && Number.isFinite(line.quantity) && line.quantity > 0;
-      if (hasQuantity && !isSendableQuantity(line.quantity!)) {
-        throw new MappingError(`${n} has a quantity of ${String(line.quantity)}, and Reckon takes five decimal places at most, so nothing was sent. Round the quantity or clear it.`);
-      }
+      if (hasQuantity && !isSendableQuantity(line.quantity!)) throw new MappingError(`${n} ${quantityProblem(line.quantity!)} Nothing was sent.`);
       const quantity = hasQuantity ? { quantity: line.quantity! } : {};
       itemLines.push({ item: { listId: line.item_list_id }, ...(description ? { desc: description } : {}), ...quantity, amount, ...tax, ...cls, taxCode: code.name });
     } else {
       if (!line.account_list_id) throw new MappingError(`${n} has no account, so nothing was sent.`);
       const account = refData.accounts.find((a) => a.list_id === line.account_list_id);
       if (!account || !account.is_active) throw new MappingError(`${n} uses an account that is not active in the list copied from Reckon, so nothing was sent.`);
+      if (!isReckonId(account.list_id)) throw new MappingError(`${n} uses an account with ${NOT_RECKON_ID}`);
       expenseLines.push({ account: { listId: line.account_list_id }, amount, ...tax, ...(description ? { memo: description } : {}), ...cls, taxCode: code.name });
     }
   }
@@ -202,6 +225,12 @@ function build(bill: BillWithLines, opts: MappingOptions): Payable {
   // the rule everything rests on: lines plus GST are the document total, and the GST is the document's GST
   if (sumEx + sumGst !== total) throw new MappingError(`The lines of this ${what} do not add up to its total, so nothing was sent. Open it, correct it and approve it again.`);
   if (isCents(bill.gst_cents) && sumGst !== bill.gst_cents) throw new MappingError(`The GST on the lines of this ${what} does not add up to the GST on the document, so nothing was sent. Open it, correct it and approve it again.`);
+
+  // Last, everything else validation calls an error: a date no bill can carry, GST that does not fit its tax code, a
+  // tax code or an Accounts Payable account Reckon would refuse, a foreign currency, a summary whose figures disagree.
+  // Asking validation itself, instead of repeating its rules here, is what keeps the two from drifting apart.
+  const stopped = billErrors(bill, { refData, settings })[0];
+  if (stopped) throw new MappingError(`This ${what} does not pass the checks, so nothing was sent. ${stopped.message}`);
 
   return {
     requestId: opts.requestId,

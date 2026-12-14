@@ -563,6 +563,35 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         await expect(repo.listBills({ status: ["sent" as never] })).rejects.toBeInstanceOf(RepoInputError);
       });
 
+      it("reads a part of the filter that is null or missing as 'not filtered', the supplier included", async () => {
+        const { seed, b2, b3, b4 } = await fourBills();
+        const noSupplier = await repo.createBill(newBill({ supplier_name_printed: "Nobody yet" }), []);
+        const all = [noSupplier.id, b4.id, b3.id, b2.id, seed.id];
+        // "no supplier asked for" is any supplier. It is never "the bills that have no supplier".
+        expect(ids(await repo.listBills({ supplierListId: null as never }))).toEqual(all);
+        expect(ids(await repo.listBills({ supplierListId: undefined }))).toEqual(all);
+        expect(ids(await repo.listBills({ status: null as never, supplierListId: null as never, search: null as never, limit: null as never, offset: null as never }))).toEqual(all);
+        expect(ids(await repo.listBills(null as never))).toEqual(all);
+        expect(ids(await repo.listBills(undefined))).toEqual(all);
+        expect(ids(await repo.listBills({ supplierListId: null as never, status: ["needs_review"] }))).toEqual([noSupplier.id, b4.id, seed.id]);
+        expect(ids(await repo.listBills({ supplierListId: null as never, search: "acme" }))).toEqual([b3.id, b2.id, seed.id]);
+        // an empty supplier id is an id like any other, and no bill has it
+        expect(await repo.listBills({ supplierListId: "" })).toEqual([]);
+      });
+
+      it("refuses a filter that is not what it says it is, instead of guessing", async () => {
+        await fourBills();
+        for (const supplierListId of [42, true, {}, ["S-1"]]) {
+          await expect(repo.listBills({ supplierListId: supplierListId as never }), JSON.stringify(supplierListId)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.listBills({ supplierListId: 42 as never })).rejects.toThrow("filter.supplierListId must be text.");
+        await expect(repo.listBills({ search: 42 as never })).rejects.toThrow("filter.search must be text.");
+        await expect(repo.listBills({ status: "approved" as never })).rejects.toThrow("filter.status must be a list of statuses.");
+        await expect(repo.listBills("approved" as never)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.listBills(["approved"] as never)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.listBills({ limit: "ten" as never })).rejects.toBeInstanceOf(RepoInputError);
+      });
+
       it("searches the supplier's name, the printed name and the invoice number as plain text", async () => {
         const { seed, b2, b3, b4 } = await fourBills();
         expect(ids(await repo.listBills({ search: "packaging pty" }))).toEqual([b3.id, b2.id, seed.id]);
@@ -841,6 +870,98 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(await repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "T-9" })).toMatchObject({ status: "posted", reckon_txn_id: "T-9" });
       });
 
+      it("gives that refusal as a RepoInputError in the same words from every Repo, and only when the bill would really end up without the id", async () => {
+        const WORDS = "A bill cannot be marked posted without the transaction id Reckon gave it.";
+        const refused = async (attempt: Promise<unknown>) => {
+          const failure = await attempt.then(
+            () => null,
+            (e: unknown) => e,
+          );
+          expect(failure).toBeInstanceOf(RepoInputError);
+          expect((failure as RepoInputError).message).toBe(WORDS);
+        };
+        const bill = await repo.createBill(newBill({ status: "posting" }), []);
+
+        // nothing said about the id, an empty one, none, and other fields without it
+        await refused(repo.transitionBill(bill.id, ["posting"], "posted"));
+        await refused(repo.transitionBill(bill.id, ["posting"], "posted", {}));
+        await refused(repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "" }));
+        await refused(repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: null }));
+        await refused(repo.transitionBill(bill.id, ["posting", "post_unknown"], "posted", { posted_at: "2026-12-14T02:10:00Z", reckon_total_cents: 11000 }));
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+
+        // a bill that is not where the caller thinks it is was never going to move: that is "null", not this refusal
+        expect(await repo.transitionBill(bill.id, ["approved"], "posted")).toBeNull();
+        expect(await repo.transitionBill(bill.id, ["approved"], "posted", { reckon_txn_id: "" })).toBeNull();
+        expect(await repo.transitionBill(MISSING, ["posting"], "posted")).toBeNull();
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+
+        // once posted, the id cannot be taken off again
+        expect(await repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "T-9" })).toMatchObject({ status: "posted", reckon_txn_id: "T-9" });
+        await refused(repo.transitionBill(bill.id, ["posted"], "posted", { reckon_txn_id: null }));
+        await refused(repo.transitionBill(bill.id, ["posted"], "posted", { reckon_txn_id: "" }));
+        // ... and a change that leaves it alone is fine, because the bill still has it
+        expect(await repo.transitionBill(bill.id, ["posted"], "posted", { post_error: null })).toMatchObject({ status: "posted", reckon_txn_id: "T-9" });
+        expect(await repo.getBill(bill.id)).toMatchObject({ status: "posted", reckon_txn_id: "T-9" });
+
+        // the id may already be on the bill before it is marked posted (found in Reckon while the answer was unknown)
+        const found = await repo.createBill(newBill({ status: "post_unknown", reckon_txn_id: "T-10" }), []);
+        expect(await repo.transitionBill(found.id, ["post_unknown"], "posted")).toMatchObject({ status: "posted", reckon_txn_id: "T-10" });
+
+        // creating one already posted is held to the same rule
+        await refused(repo.createBill(newBill({ status: "posted" }), []));
+        await refused(repo.createBill(newBill({ status: "posted", reckon_txn_id: "" }), []));
+      });
+
+      it("refuses a timestamp for a day or a time zone that does not exist, rather than storing another moment", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        const doc = await repo.createDocument(newDoc());
+        const attempt = await repo.createAttempt(newAttempt(bill.id));
+        const impossible = [
+          "2026-02-30T10:00:00Z", // JavaScript reads this as 2 March; the database refuses it
+          "2026-02-29T10:00:00Z", // 2026 is not a leap year
+          "2026-04-31T00:00:00+10:00",
+          "2026-06-31T23:59:59.999Z",
+          "0000-01-01T00:00:00Z", // there is no year 0000
+          "2026-13-01T00:00:00Z",
+          "2026-00-10T00:00:00Z",
+          "2026-12-00T00:00:00Z",
+          "2026-12-14T02:00:00+16:00", // the database takes offsets up to 15:59 either side of UTC
+          "2026-12-14T02:00:00-16:00",
+          "2026-12-14T02:00:00+23:00",
+          "2026-12-14T02:00:00+1600",
+        ];
+        for (const when of impossible) {
+          await expect(repo.createBill(newBill({ approved_at: when }), []), when).rejects.toBeInstanceOf(RepoInputError);
+          await expect(repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: when }), when).rejects.toBeInstanceOf(RepoInputError);
+          await expect(repo.updateDocument(doc.id, { read_at: when }), when).rejects.toBeInstanceOf(RepoInputError);
+          await expect(repo.updateAttempt(attempt.id, { resolved_at: when }), when).rejects.toBeInstanceOf(RepoInputError);
+          await expect(repo.saveConnection({ paused_until: when }), when).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "2026-02-30T10:00:00Z" })).rejects.toThrow("bill.approved_at is not a day that exists.");
+        await expect(repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "2026-12-14T02:00:00+16:00" })).rejects.toThrow(/bill\.approved_at has a time zone offset further from UTC/);
+        expect(await repo.listBills()).toHaveLength(1);
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+        expect(await repo.getDocument(doc.id)).toEqual(doc);
+        expect(await repo.listAttempts(bill.id)).toEqual([attempt]);
+        expect((await repo.getConnection()).paused_until).toBeNull();
+
+        // the edges that do exist are kept as the moment they name
+        const real = [
+          "2028-02-29T23:59:59Z", // a leap day
+          "2026-12-31T23:59:59.999Z",
+          "0001-01-01T12:00:00Z",
+          "2026-12-14T02:00:00+15:59",
+          "2026-12-14T02:00:00-15:59",
+          "2026-12-14T13:00:00+1100",
+          "2026-12-14T13:00:00+11:00",
+        ];
+        for (const when of real) {
+          const made = await repo.createBill(newBill({ approved_at: when }), []);
+          expect(moment(made.approved_at), when).toBe(Date.parse(when));
+        }
+      });
+
       it("lets exactly one of two concurrent senders take a bill", async () => {
         const bill = await repo.createBill(newBill({ status: "approved" }), [newLine(0)]);
         const results = await Promise.all([repo.transitionBill(bill.id, ["approved"], "posting"), repo.transitionBill(bill.id, ["approved"], "posting")]);
@@ -923,6 +1044,80 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(await repo.findBillsBySupplierRef("S-1", "   ")).toEqual([]);
         expect(await repo.findBillsBySupplierRef("S-1", null as never)).toEqual([]);
         expect(await repo.findBillsBySupplierRef("S-3", "INV-1001")).toEqual([]);
+      });
+
+      it("ignores every kind of white space that trim() removes around a Ref No., as the rest of the app does", async () => {
+        // text copied out of a PDF often ends in a non-breaking space; the app trims it off before sending to Reckon
+        const nbsp = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1\u00a0" }), []);
+        const wide = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "\u3000\ufeffinv-1\u2003\u2028\u000b\u000c" }), []);
+        const plain = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1" }), []);
+        // white space INSIDE a Ref No. is part of it
+        const inside = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV\u00a0-1" }), []);
+        // a zero-width space is not white space to trim(), so it is part of the Ref No. too
+        const zeroWidth = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1\u200b" }), []);
+
+        const same = [plain.id, wide.id, nbsp.id];
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "INV-1"))).toEqual(same);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "\u00a0inv-1\u202f"))).toEqual(same);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "\ufeffINV-1\u2029\u1680"))).toEqual(same);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "INV-1", nbsp.id))).toEqual([plain.id, wide.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "inv\u00a0-1"))).toEqual([inside.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", " INV-1\u200b "))).toEqual([zeroWidth.id]);
+
+        // a Ref No. that is nothing but white space is a blank one
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "\u00a0\u3000" }), []);
+        for (const blank of ["\u00a0", "\u3000\ufeff", "\u2028\u2029", "\u00a0\u3000"]) {
+          expect(await repo.findBillsBySupplierRef("S-1", blank), JSON.stringify(blank)).toEqual([]);
+        }
+        // what was stored is exactly what was given: nothing is trimmed on the way in
+        expect((await repo.getBill(nbsp.id))?.ref_number).toBe("INV-1\u00a0");
+        expect((await repo.getBill(wide.id))?.ref_number).toBe("\u3000\ufeffinv-1\u2003\u2028\u000b\u000c");
+      });
+
+      it("knows each of the white-space characters, one by one", async () => {
+        // every code point String.prototype.trim removes (tests/repo/checks.test.ts holds this list to trim itself)
+        const whiteSpace = [
+          0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x00a0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+          0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+        ];
+        const made: string[] = [];
+        for (const code of whiteSpace) {
+          const ws = String.fromCharCode(code);
+          expect(`${ws}x${ws}`.trim()).toBe("x");
+          made.push((await repo.createBill(newBill({ supplier_list_id: "S-WS", ref_number: `${ws}R-${code}${ws}` }), [])).id);
+        }
+        for (const [i, code] of whiteSpace.entries()) {
+          expect(ids(await repo.findBillsBySupplierRef("S-WS", `r-${code}`)), `U+${code.toString(16)}`).toEqual([made[i]]);
+        }
+        // asked for with the white space, each is still the one bill
+        const last = whiteSpace.length - 1;
+        expect(ids(await repo.findBillsBySupplierRef("S-WS", `${String.fromCharCode(...whiteSpace)}R-${whiteSpace[last]}`))).toEqual([made[last]]);
+      });
+
+      it("matches accented letters whatever their case (the database must be in a UTF-8 locale, as a Supabase project is)", async () => {
+        await repo.syncSuppliers([supplier("S-AE", "ÄRGER Müller GmbH")], true);
+        const upper = await repo.createBill(newBill({ supplier_list_id: "S-AE", ref_number: "ÄB-9", invoice_number: "ÄB-9" }), []);
+        const lower = await repo.createBill(newBill({ supplier_list_id: "S-AE", ref_number: "äb-9", supplier_name_printed: "CAFÉ Señor" }), []);
+
+        expect(ids(await repo.findBillsBySupplierRef("S-AE", "äb-9"))).toEqual([lower.id, upper.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-AE", "ÄB-9"))).toEqual([lower.id, upper.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-AE", "Äb-9", lower.id))).toEqual([upper.id]);
+        expect(ids(await repo.listBills({ search: "ärger müller" }))).toEqual([lower.id, upper.id]);
+        expect(ids(await repo.listBills({ search: "ÄRGER MÜLLER" }))).toEqual([lower.id, upper.id]);
+        expect(ids(await repo.listBills({ search: "café SEÑOR" }))).toEqual([lower.id]);
+        expect(ids(await repo.listBills({ search: "äb-9" }))).toEqual([upper.id]);
+        // an accented letter is still not the plain one
+        expect(await repo.findBillsBySupplierRef("S-AE", "ab-9")).toEqual([]);
+        expect(await repo.listBills({ search: "arger" })).toEqual([]);
+      });
+
+      it("finds nothing when asked with no supplier: never the bills that have none", async () => {
+        await repo.createBill(newBill({ supplier_list_id: null, ref_number: "INV-1001" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1001" }), []);
+        expect(await repo.findBillsBySupplierRef(null as never, "INV-1001")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef(undefined as never, "INV-1001")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef(42 as never, "INV-1001")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("", "INV-1001")).toEqual([]);
       });
 
       it("stops counting a bill once it is discarded, and counts it again when it is restored", async () => {
@@ -1545,6 +1740,170 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(approved).toMatchObject({ approved_by: staffId, created_by: staffId, posted_by: null });
         const attempt = await repo.createAttempt(newAttempt(bill.id, { started_by: staffId.toUpperCase() }));
         expect(attempt.started_by).toBe(staffId);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Postgres cannot hold the character U+0000 in text or JSON, and JSON cannot carry half of a surrogate pair.
+    // Both Repos refuse such text by the name of the field before anything is written. Nothing is taken out quietly.
+    describe("text the database cannot store", () => {
+      const NUL = "a\u0000b";
+      const HALVES = ["a\ud83db", "a\udc14b", "tail \ud83d", "\udc14\ud83d"]; // a high half alone, a low half alone, cut off at the end, the wrong way round
+      const UNSTORABLE = [NUL, "\u0000", ...HALVES];
+      const logEntry = { purpose: "post" as const, batch_id: null, request_xml: null, http_status: 200, request_id: null, response_xml: null, error: null, duration_ms: 5 };
+      const rule = { supplier_list_id: "S-1", match_text: "cartons", target: "account" as const, account_list_id: "A-1", item_list_id: null, class_list_id: null, tax_code: null };
+
+      /** The refusal: a RepoInputError that names the field and never repeats the text. */
+      async function refused(attempt: Promise<unknown>, field: string, text: string): Promise<void> {
+        const failure = await attempt.then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect(failure, `${field} ${JSON.stringify(text)}`).toBeInstanceOf(RepoInputError);
+        const message = (failure as RepoInputError).message;
+        expect(message.startsWith(`${field} contains `), message).toBe(true);
+        expect(message).toContain("which the database cannot store");
+        expect(message).not.toContain(text);
+      }
+
+      it("says which it is: a NUL character, or half of a two-part character", async () => {
+        await expect(repo.createBill(newBill({ memo: NUL }), [])).rejects.toThrow(
+          "bill.memo contains a NUL character (U+0000), which the database cannot store. Take it out before saving.",
+        );
+        for (const half of HALVES) {
+          await expect(repo.createBill(newBill({ memo: half }), []), JSON.stringify(half)).rejects.toThrow(
+            "bill.memo contains half of a two-part character (an unpaired surrogate), which the database cannot store. Take it out before saving.",
+          );
+        }
+        expect(await repo.listBills()).toEqual([]);
+      });
+
+      it("refuses it anywhere in a bill, its extraction and its lines, and stores nothing", async () => {
+        const bill = await repo.createBill(newBill({ memo: "as read", extraction: { supplier: "Acme" } }), [newLine(0)]);
+        for (const text of UNSTORABLE) {
+          // creating
+          await refused(repo.createBill(newBill({ memo: text }), []), "bill.memo", text);
+          await refused(repo.createBill(newBill({ ref_number: text }), []), "bill.ref_number", text);
+          await refused(repo.createBill(newBill({ supplier_list_id: text }), []), "bill.supplier_list_id", text);
+          await refused(repo.createBill(newBill({ supplier_name_printed: text }), []), "bill.supplier_name_printed", text);
+          await refused(repo.createBill(newBill({ reader_note: text }), []), "bill.reader_note", text);
+          await refused(repo.createBill(newBill({ acknowledged_warnings: ["fine", text] }), []), "bill.acknowledged_warnings", text);
+          await refused(repo.createBill(newBill(), [newLine(0), newLine(1, { description: text })]), "line 1.description", text);
+          await refused(repo.createBill(newBill(), [newLine(0, { account_list_id: text })]), "line 0.account_list_id", text);
+          // what the reader took off the page: a value, a key, and something deep inside
+          await refused(repo.createBill(newBill({ extraction: { text } }), []), "bill.extraction", text);
+          await refused(repo.createBill(newBill({ extraction: { [text]: 1 } }), []), "bill.extraction", text);
+          await refused(repo.createBill(newBill({ extraction: { pages: [{ lines: [["ok", { cells: ["ok", text] }]] }] } }), []), "bill.extraction", text);
+          await refused(repo.createBill(newBill({ extraction: text }), []), "bill.extraction", text);
+          // a reviewer's edits, as a whole
+          await refused(repo.saveBill(bill.id, 1, { memo: text }), "bill.memo", text);
+          await refused(repo.saveBill(bill.id, 1, { memo: "fine", acknowledged_warnings: [text] }), "bill.acknowledged_warnings", text);
+          await refused(repo.saveBill(bill.id, 1, { memo: "fine" }, [newLine(0, { description: text })]), "line 0.description", text);
+          // the system's fields
+          await refused(repo.transitionBill(bill.id, ["needs_review"], "post_failed", { post_error: text }), "bill.post_error", text);
+          await refused(repo.transitionBill(bill.id, ["needs_review"], "discarded", { discard_reason: text }), "bill.discard_reason", text);
+        }
+        expect(await repo.listBills()).toHaveLength(1);
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+      });
+
+      it("refuses it in everything else that is written", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        const doc = await repo.createDocument(newDoc());
+        const attempt = await repo.createAttempt(newAttempt(bill.id));
+        const settings = await repo.getSettings();
+        const connection = await repo.getConnection();
+        for (const text of UNSTORABLE) {
+          await refused(repo.createDocument(newDoc({ file_name: text })), "document.file_name", text);
+          await refused(repo.createDocument(newDoc({ storage_path: text })), "document.storage_path", text);
+          await refused(repo.createDocument(newDoc({ sha256: text })), "document.sha256", text);
+          await refused(repo.createDocument(newDoc({ source_from: text })), "document.source_from", text);
+          await refused(repo.updateDocument(doc.id, { error: text }), "document.error", text);
+          await refused(repo.updateDocument(doc.id, { kind_note: text }), "document.kind_note", text);
+
+          await refused(repo.createAttempt(newAttempt(bill.id, { marker: text })), "attempt.marker", text);
+          await refused(repo.createAttempt(newAttempt(bill.id, { batch_id: text })), "attempt.batch_id", text);
+          await refused(repo.updateAttempt(attempt.id, { status_message: text }), "attempt.status_message", text);
+          await refused(repo.updateAttempt(attempt.id, { txn_id: text }), "attempt.txn_id", text);
+
+          // the raw log: an answer from Reckon padded with NULs must be cleaned by whoever logs it, knowingly
+          await refused(repo.logReckonCall({ ...logEntry, request_xml: text }), "log entry.request_xml", text);
+          await refused(repo.logReckonCall({ ...logEntry, response_xml: `<QBXML/>${text}` }), "log entry.response_xml", text);
+          await refused(repo.logReckonCall({ ...logEntry, error: text }), "log entry.error", text);
+
+          await refused(repo.syncSuppliers([supplier("S-1", "fine"), supplier("S-2", text)], true), "suppliers 1.name", text);
+          await refused(repo.syncSuppliers([supplier(text, "fine")], false), "suppliers 0.list_id", text);
+          await refused(repo.syncAccounts([{ list_id: "A-1", full_name: text, account_type: "Expense", account_number: null, tax_code: null, description: null, is_active: true }], true), "accounts 0.full_name", text);
+          await refused(repo.syncClasses([{ list_id: "C-1", full_name: text, is_active: true }], true), "classes 0.full_name", text);
+
+          await refused(repo.saveSupplierSettings("S-1", { notes: text }), "supplier settings.notes", text);
+          await refused(repo.saveSupplierSettings(text, { notes: "fine" }), "supplier_list_id", text);
+          await refused(repo.upsertLineRule({ ...rule, match_text: text }), "rule.match_text", text);
+          await refused(repo.upsertLineRule({ ...rule, supplier_list_id: text }), "rule.supplier_list_id", text);
+          await refused(repo.upsertAlias({ alias: text, abn: null, supplier_list_id: "S-1" }), "alias.alias", text);
+          await refused(repo.upsertAlias({ alias: "acme", abn: text, supplier_list_id: "S-1" }), "alias.abn", text);
+
+          await refused(repo.saveSettings({ gst_tax_code: text }), "settings.gst_tax_code", text);
+          await refused(repo.saveConnection({ file_path: text }), "connection.file_path", text);
+          await refused(repo.saveConnection({ last_error: text }), "connection.last_error", text);
+
+          await refused(repo.acquireLock(text, "server-a", 60), "The lock's name", text);
+          await refused(repo.acquireLock("reckon", text, 60), "The lock's owner", text);
+          await refused(repo.releaseLock(text, "server-a"), "The lock's name", text);
+
+          await refused(repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: text, detail: null }), "event.type", text);
+          await refused(repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: "edited", detail: text }), "event.detail", text);
+        }
+        // none of it was written
+        expect(await repo.listDocuments()).toEqual([doc]);
+        expect(await repo.listAttempts(bill.id)).toEqual([attempt]);
+        expect(await repo.listReckonLog()).toEqual([]);
+        expect(await repo.getRefData({ includeInactive: true })).toEqual({ suppliers: [], accounts: [], taxCodes: [], items: [], classes: [] });
+        expect(await repo.listSupplierSettings()).toEqual([]);
+        expect(await repo.listLineRules("S-1")).toEqual([]);
+        expect(await repo.listAliases()).toEqual([]);
+        expect(await repo.getSettings()).toEqual(settings);
+        expect(await repo.getConnection()).toEqual(connection);
+        expect(await repo.listEvents(bill.id)).toEqual([]);
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(true);
+      });
+
+      it("keeps a whole two-part character, and every other character, exactly as given", async () => {
+        const text = "🐔 é \u00a0\u200b\uffff\u0001\t\n 𝒳 x\u0301";
+        const bill = await repo.createBill(
+          newBill({ memo: text, acknowledged_warnings: [text], extraction: { [text]: [text, { deep: text }] } }),
+          [newLine(0, { description: text })],
+        );
+        expect(bill).toMatchObject({ memo: text, acknowledged_warnings: [text], extraction: { [text]: [text, { deep: text }] } });
+        expect(bill.lines[0].description).toBe(text);
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+        await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: "edited", detail: text });
+        expect((await repo.listEvents(bill.id))[0].detail).toBe(text);
+        await repo.logReckonCall({ ...logEntry, response_xml: text });
+        expect((await repo.listReckonLog())[0].response_xml).toBe(text);
+      });
+
+      it("finds nothing, and does not fail, when asked to look for such text", async () => {
+        await repo.syncSuppliers([supplier("S-1", "Acme")], true);
+        await repo.saveSupplierSettings("S-1", { notes: "fine" });
+        await repo.upsertLineRule(rule);
+        await repo.createDocument(newDoc({ sha256: "ab" }));
+        await repo.createBill(newBill({ supplier_list_id: "S-1", supplier_name_printed: "ab", invoice_number: "ab", ref_number: "ab" }), []);
+        for (const text of UNSTORABLE) {
+          const label = JSON.stringify(text);
+          expect(await repo.findDocumentBySha(text), label).toBeNull();
+          expect(await repo.getSupplier(text), label).toBeNull();
+          expect(await repo.getSupplierSettings(text), label).toBeNull();
+          expect(await repo.listLineRules(text), label).toEqual([]);
+          expect(await repo.findBillsBySupplierRef(text, "ab"), label).toEqual([]);
+          expect(await repo.findBillsBySupplierRef("S-1", text), label).toEqual([]);
+          expect(await repo.listBills({ search: text }), label).toEqual([]);
+          expect(await repo.listBills({ supplierListId: text }), label).toEqual([]);
+          expect(await repo.getBill(text), label).toBeNull();
+        }
+        // the same questions without it are answered as usual
+        expect(await repo.listBills({ search: "ab" })).toHaveLength(1);
+        expect(await repo.findBillsBySupplierRef("S-1", "AB")).toHaveLength(1);
       });
     });
   });

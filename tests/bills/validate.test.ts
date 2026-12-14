@@ -283,7 +283,7 @@ describe("validateBill: warnings", () => {
   });
 
   it("duplicate_in_app ignores the bill itself, discarded bills and anything that is not really the same", () => {
-    const not = [other({ id: "bill-1" }), other({ status: "discarded" }), other({ supplier_list_id: "S-VISY" }), other({ ref_number: "INV-1002" })];
+    const not = [other({ id: "bill-1" }), other({ status: "discarded" }), other({ supplier_list_id: "S-VISY" }), other({ ref_number: "INV-1002", invoice_number: "INV-1002" })];
     expect(validateBill(bill(), ctx({ duplicates: not }))).toEqual([]);
   });
 

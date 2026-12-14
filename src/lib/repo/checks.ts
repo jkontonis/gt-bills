@@ -4,6 +4,11 @@
  * Why this exists when the database has its own constraints (supabase/schema.sql):
  *   * Some mistakes never reach a constraint. JSON turns NaN into null, so an amount that went wrong in arithmetic
  *     would be stored as "no amount"; Postgres reads the date 01/02/2026 the American way. Those are refused here.
+ *   * Some things Postgres cannot store at all: the character U+0000 (it can turn up in text taken out of a
+ *     document, or as padding after an answer from Reckon) and half of a two-part character such as half an emoji.
+ *     The database would refuse them with a message that names no field; here they are refused first, by name.
+ *     Nothing is ever taken out of the text quietly: what is stored is what the caller handed over, or nothing.
+ *     A caller that wants such text stored must clean it itself, knowingly.
  *   * The in-memory Repo has no database behind it, and must refuse the same things the real one does. Both call
  *     the same functions, so they refuse the same input with the same words.
  * The value lists below mirror the check constraints in schema.sql. Keep the two in step.
@@ -35,7 +40,7 @@ import type {
   SupplierSettings,
 } from "@/lib/types";
 import { RepoInputError } from "./errors";
-import type { BillPatch, BillSystemPatch, NewDocument } from "./types";
+import type { BillFilter, BillPatch, BillSystemPatch, NewDocument } from "./types";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The value lists (the check constraints in schema.sql)
@@ -76,14 +81,53 @@ function record(v: unknown, name: string): Record<string, unknown> {
   return v as Record<string, unknown>;
 }
 
+/**
+ * What Postgres cannot hold in a text or JSON column: "nul" for the character U+0000, "half" for one half of a
+ * surrogate pair on its own (JSON cannot carry it). Null when the text is fine.
+ */
+function unstorable(s: string): "nul" | "half" | null {
+  // Ordinary text has neither a NUL nor any surrogate: one quick look settles it without walking the string.
+  if (!/[\u0000\ud800-\udfff]/.test(s)) return null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0) return "nul";
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1; // a whole pair (an emoji, say): fine
+      else return "half";
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return "half";
+    }
+  }
+  return null;
+}
+
+/**
+ * True for text the database could hold. Text that fails this can never have been stored, so as a key or a search
+ * text it matches no row: reads answer "nothing there" for it without asking the database.
+ */
+export function isStorableText(v: unknown): v is string {
+  return typeof v === "string" && unstorable(v) === null;
+}
+
+/** Refuses text the database cannot store, naming the field and never quoting it. */
+function storable(v: string, name: string): string {
+  const why = unstorable(v);
+  if (why === "nul") bad(`${name} contains a NUL character (U+0000), which the database cannot store. Take it out before saving.`);
+  if (why === "half") {
+    bad(`${name} contains half of a two-part character (an unpaired surrogate), which the database cannot store. Take it out before saving.`);
+  }
+  return v;
+}
+
 function text(v: unknown, name: string): string {
   if (typeof v !== "string") bad(`${name} must be text.`);
-  return v;
+  return storable(v, name);
 }
 
 function filledText(v: unknown, name: string): string {
   if (typeof v !== "string" || v === "") bad(`${name} must be text and cannot be empty.`);
-  return v;
+  return storable(v, name);
 }
 
 function optText(v: unknown, name: string): string | null {
@@ -144,42 +188,54 @@ function optNumber(v: unknown, name: string): number | null {
   return v;
 }
 
+/** True when the calendar has this day (30 February does not exist; nor does anything in the year 0000). */
+function dayExists(year: number, month: number, day: number): boolean {
+  const d = new Date(Date.UTC(2000, month - 1, day));
+  d.setUTCFullYear(year);
+  return year >= 1 && d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
 /** yyyy-mm-dd and a day that exists. Anything else is refused, so Postgres never gets to guess at 01/02/2026. */
 function optIsoDate(v: unknown, name: string): string | null {
   if (v === null || v === undefined) return null;
   const m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) : null;
   if (!m) bad(`${name} must be a date written yyyy-mm-dd.`);
-  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const d = new Date(Date.UTC(2000, month - 1, day));
-  d.setUTCFullYear(year);
-  if (year < 1 || d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
-    bad(`${name} is not a day that exists.`);
-  }
+  if (!dayExists(Number(m[1]), Number(m[2]), Number(m[3]))) bad(`${name} is not a day that exists.`);
   return v as string;
 }
+
+const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-](\d{2})(?::?\d{2})?)$/;
+/** Postgres takes a time zone offset of up to 15:59 either side of UTC (no clock on Earth is further out than 14:00). */
+const MAX_OFFSET_HOURS = 15;
 
 /**
  * An ISO timestamp that says which time zone it is in (ends in Z or an offset). One without a zone would mean
  * different moments to the database and to JavaScript, so it is refused.
+ *
+ * So is one that only JavaScript or only the database would take, because then a test on the in-memory Repo would
+ * pass where the real one fails: JavaScript reads 30 February as 2 March and accepts an offset of +23:00; the
+ * database refuses both.
  */
 function optTimestamp(v: unknown, name: string): string | null {
   if (v === null || v === undefined) return null;
-  if (
-    typeof v !== "string" ||
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}(:?\d{2})?)$/.test(v) ||
-    Number.isNaN(Date.parse(v))
-  ) {
+  const m = typeof v === "string" ? TIMESTAMP.exec(v) : null;
+  if (!m || Number.isNaN(Date.parse(v as string))) {
     bad(`${name} must be an ISO timestamp with a time zone, like 2026-12-14T02:00:00Z.`);
   }
-  return v;
+  if (!dayExists(Number(m[1]), Number(m[2]), Number(m[3]))) bad(`${name} is not a day that exists.`);
+  if (m[4] !== undefined && Number(m[4]) > MAX_OFFSET_HOURS) bad(`${name} has a time zone offset further from UTC than the database accepts.`);
+  return v as string;
 }
 
 function textList(v: unknown, name: string): string[] {
   if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) bad(`${name} must be a list of text.`);
-  return [...(v as string[])];
+  return (v as string[]).map((x) => storable(x, name));
 }
 
-/** A value on its way into a jsonb column: what JSON makes of it, or null. Refuses what JSON cannot hold. */
+/**
+ * A value on its way into a jsonb column: what JSON makes of it, or null. Refuses what JSON cannot hold, and text
+ * anywhere inside it (a value or a key, however deep) that the database cannot store.
+ */
 function jsonValue(v: unknown, name: string): unknown {
   if (v === null || v === undefined) return null;
   let written: string | undefined;
@@ -188,7 +244,22 @@ function jsonValue(v: unknown, name: string): unknown {
   } catch {
     bad(`${name} cannot be stored as JSON.`);
   }
-  return written === undefined ? null : JSON.parse(written);
+  if (written === undefined) return null;
+  const clean: unknown = JSON.parse(written);
+  // (a list of what is still to be looked at, not a function calling itself, so depth is never a problem)
+  const todo: unknown[] = [clean];
+  while (todo.length > 0) {
+    const part = todo.pop();
+    if (typeof part === "string") storable(part, name);
+    else if (Array.isArray(part)) todo.push(...part);
+    else if (part !== null && typeof part === "object") {
+      for (const [key, value] of Object.entries(part)) {
+        storable(key, name);
+        todo.push(value);
+      }
+    }
+  }
+  return clean;
 }
 
 /** A secret column: empty, or something lib/crypto's encryptSecret wrote. The value itself is never quoted. */
@@ -259,9 +330,20 @@ export function checkedDocumentStatus(v: unknown, name: string): DocumentRow["st
 // ---------------------------------------------------------------------------------------------------------------------
 // Bills
 // ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The check constraint in schema.sql that says a posted bill carries Reckon's transaction id. The Supabase Repo
+ * recognises the database's refusal by this name (tools/sql/05_bills.sql checks the name is in the message).
+ */
+export const POSTED_HAS_TXN_CONSTRAINT = "bills_posted_has_txn";
+
+/** The refusal both Repos give for a bill that would end up posted with no transaction id. */
+export function postedWithoutTxn(): RepoInputError {
+  return new RepoInputError("A bill cannot be marked posted without the transaction id Reckon gave it.");
+}
+
 /** "Posted" means it is in Reckon, so it must carry the transaction id Reckon gave it (bills_posted_has_txn). */
 export function checkPostedHasTxn(status: BillStatus, reckonTxnId: string | null): void {
-  if (status === "posted" && !reckonTxnId) bad("A bill cannot be marked posted without the transaction id Reckon gave it.");
+  if (status === "posted" && !reckonTxnId) throw postedWithoutTxn();
 }
 
 export function checkedNewBill(bill: NewBill): NewBill {
@@ -367,6 +449,46 @@ export function checkedBillSystemPatch(patch: BillSystemPatch | undefined): Bill
 
 export function checkedBillStatus(v: unknown, name: string): BillStatus {
   return oneOf(v, BILL_STATUSES, name);
+}
+
+/** What listBills was asked for, checked and spelt out, so both Repos read a filter the same way. */
+export interface CheckedBillFilter {
+  /** The statuses wanted, or null for any status. */
+  statuses: BillStatus[] | null;
+  /** The supplier wanted, or null for any supplier. */
+  supplierListId: string | null;
+  /** The search text with the white space around it removed; "" for no search. */
+  search: string;
+  limit: number;
+  offset: number;
+  /** True when no bill could match (an empty list of statuses, or text the database cannot hold): no need to look. */
+  matchesNothing: boolean;
+}
+
+/**
+ * A part of the filter that is missing, undefined or null is not filtered on. That goes for the supplier too:
+ * `supplierListId: null` means "any supplier", never "bills with no supplier", so a caller that passes a value it
+ * might not have gets the same list from both Repos.
+ */
+export function checkedBillFilter(filter: BillFilter | null | undefined): CheckedBillFilter {
+  const f = record(filter ?? {}, "filter");
+  let statuses: BillStatus[] | null = null;
+  if (f.status !== undefined && f.status !== null) {
+    if (!Array.isArray(f.status)) bad("filter.status must be a list of statuses.");
+    statuses = f.status.map((s) => checkedBillStatus(s, "The bill status to list"));
+  }
+  if (f.supplierListId !== undefined && f.supplierListId !== null && typeof f.supplierListId !== "string") bad("filter.supplierListId must be text.");
+  if (f.search !== undefined && f.search !== null && typeof f.search !== "string") bad("filter.search must be text.");
+  const supplierListId = typeof f.supplierListId === "string" ? f.supplierListId : null;
+  const search = typeof f.search === "string" ? f.search.trim() : "";
+  return {
+    statuses,
+    supplierListId,
+    search,
+    limit: pageNumber(f.limit as number | undefined, 200, "limit"),
+    offset: pageNumber(f.offset as number | undefined, 0, "offset"),
+    matchesNothing: statuses?.length === 0 || !isStorableText(search) || (supplierListId !== null && !isStorableText(supplierListId)),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -620,9 +742,24 @@ export function pageNumber(v: number | undefined, fallback: number, name: string
 }
 
 /**
- * A Ref No. as the duplicate check compares it: without the spaces, tabs and line ends around it, in lower case.
- * find_bills_by_supplier_ref() in schema.sql does the same with btrim(..., E' \t\r\n') and lower().
+ * A Ref No. as the duplicate check compares it: without the white space around it, in lower case. Anything that is
+ * not text has no key ("").
+ *
+ * "White space" is exactly what trim() removes, because trim() is how the rest of the app tidies a Ref No. before
+ * it is compared, shown or sent to Reckon: a Ref No. stored with a non-breaking space after it (common in text
+ * copied out of a PDF) goes to Reckon without it, so it must count as the same Ref No. here.
+ * ref_key() in schema.sql is the same rule in SQL, and REF_WHITE_SPACE below is the list it works from; a test
+ * holds trim(), this list and the SQL to each other.
  */
 export function refKey(refNumber: string | null | undefined): string {
-  return (refNumber ?? "").replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").toLowerCase();
+  return typeof refNumber === "string" ? refNumber.trim().toLowerCase() : "";
 }
+
+/**
+ * Every character trim() removes (the white space and line ends of the JavaScript language), as code points.
+ * The same list is spelt out in ref_key() in supabase/schema.sql. Keep the two in step.
+ */
+export const REF_WHITE_SPACE: readonly number[] = [
+  0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x00a0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+  0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+];

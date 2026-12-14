@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nameVariants, namesPlainlyDifferent, normaliseDescription, normaliseName, similarity } from "@/lib/text";
+import { isDocumentHeading, nameVariants, normaliseDescription, normaliseName, sameBusinessName, similarity } from "@/lib/text";
 
 describe("normaliseName", () => {
   it("lower-cases, turns & into and, and drops punctuation", () => {
@@ -137,24 +137,76 @@ describe("similarity", () => {
   });
 });
 
-describe("namesPlainlyDifferent", () => {
-  it("is false for names that are the same business written differently", () => {
-    expect(namesPlainlyDifferent("G&T Chickens Pty Ltd", "G & T Chickens")).toBe(false);
-    expect(namesPlainlyDifferent("GT Chickens", "G&T Chickens Pty Ltd")).toBe(false);
-    expect(namesPlainlyDifferent("Inghams Enterprises Pty Limited", "Ingham's")).toBe(false);
-    expect(namesPlainlyDifferent("Smith Holdings Pty Ltd T/A Fresh Poultry", "Fresh Poultry")).toBe(false);
-    expect(namesPlainlyDifferent("Smith Holdings Pty Ltd T/A Fresh Poultry", "Smith Holdings")).toBe(false);
-    expect(namesPlainlyDifferent("G&T Chickens (Flemington)", "G&T Chickens")).toBe(false);
+describe("sameBusinessName", () => {
+  it("is true for names that are the same business written differently", () => {
+    expect(sameBusinessName("G&T Chickens Pty Ltd", "G & T Chickens")).toBe(true);
+    expect(sameBusinessName("GT Chickens", "G&T Chickens Pty Ltd")).toBe(true);
+    expect(sameBusinessName("G and T Chickens P/L", "G&T Chickens Pty Ltd")).toBe(true);
+    expect(sameBusinessName("Inghams Enterprises Pty Limited", "Ingham's")).toBe(true);
+    expect(sameBusinessName("Smith Holdings Pty Ltd T/A Fresh Poultry", "Fresh Poultry")).toBe(true);
+    expect(sameBusinessName("Smith Holdings Pty Ltd T/A Fresh Poultry", "Smith Holdings")).toBe(true);
+    // one name is the other with more on the end: a branch, a description of the trade
+    expect(sameBusinessName("G&T Chickens (Flemington)", "G&T Chickens")).toBe(true);
+    expect(sameBusinessName("Hazeldene's", "Hazeldene's Chicken Farm Pty Ltd")).toBe(true);
+    expect(sameBusinessName("Reece Plumbing", "Reece Plumbing Flemington")).toBe(true);
+    // the same but for spelling
+    expect(sameBusinessName("Hazeldene Chicken Farms", "Hazeldene's Chicken Farm")).toBe(true);
   });
 
-  it("is true for names with nothing real in common", () => {
-    expect(namesPlainlyDifferent("Baiada Poultry", "Visy Board")).toBe(true);
-    expect(namesPlainlyDifferent("Joe's Kebabs", "G&T Chickens Pty Ltd")).toBe(true);
-    expect(namesPlainlyDifferent("Melbourne Water", "Melbourne Cleaning Supplies")).toBe(true);
+  it("is false for names with nothing real in common", () => {
+    expect(sameBusinessName("Baiada Poultry", "Visy Board")).toBe(false);
+    expect(sameBusinessName("Joe's Kebabs", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("Melbourne Water", "Melbourne Cleaning Supplies")).toBe(false);
   });
 
-  it("is false when there is nothing to compare", () => {
-    expect(namesPlainlyDifferent(null, "Visy Board")).toBe(false);
-    expect(namesPlainlyDifferent("", "")).toBe(false);
+  it("is false for two businesses that share a word, however alike they look", () => {
+    // each of these passed the old, lenient test ("not plainly different") and so was waved through
+    expect(sameBusinessName("Melbourne Water", "Melbourne Packaging")).toBe(false);
+    expect(sameBusinessName("Smith Transport Pty Ltd", "Smith Meats")).toBe(false);
+    expect(sameBusinessName("Reece Plumbing Preston", "Reece Plumbing Flemington")).toBe(false);
+    expect(sameBusinessName("G&T Holdings Pty Ltd", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("GT Meats Pty Ltd", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("Flemington Chickens", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("T&G Chickens", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("G and T Poultry", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("G&T Chicken Shop Preston", "G&T Chickens Pty Ltd")).toBe(false);
+    // the words of one inside the other, but not as its start
+    expect(sameBusinessName("Flemington Chickens", "G&T Chickens (Flemington)")).toBe(false);
+  });
+
+  it("does not take initials, a place or a trade on their own for a business", () => {
+    expect(sameBusinessName("G T", "G&T Chickens Pty Ltd")).toBe(false);
+    expect(sameBusinessName("Melbourne", "Melbourne Packaging")).toBe(false);
+    expect(sameBusinessName("Poultry Supplies", "Baiada Poultry Supplies")).toBe(false);
+    expect(sameBusinessName("Poultry Supplies", "Poultry Supplies Australia")).toBe(false);
+  });
+
+  it("is false when a name is missing: no name is no evidence", () => {
+    expect(sameBusinessName(null, "Visy Board")).toBe(false);
+    expect(sameBusinessName("Visy Board", undefined)).toBe(false);
+    expect(sameBusinessName("", "")).toBe(false);
+    expect(sameBusinessName(" - ", "Visy Board")).toBe(false);
+  });
+
+  it("does not depend on the order of its arguments", () => {
+    const names = ["G&T Chickens Pty Ltd", "G&T Chickens (Flemington)", "G&T Holdings", "Hazeldene's", "Hazeldene's Chicken Farm", "Hazeldene Chicken Farms", "Visy Board", "Smith Meats", "Smith"];
+    for (const a of names) for (const b of names) expect(sameBusinessName(a, b), `${a} / ${b}`).toBe(sameBusinessName(b, a));
+    for (const a of names) expect(sameBusinessName(a, a), a).toBe(true);
+  });
+});
+
+describe("isDocumentHeading", () => {
+  it("is true for the heading of a document handed back as a name", () => {
+    for (const s of ["Tax Invoice", "TAX INVOICE", "Invoice", "Statement", "Credit Note", "Adjustment Note", "Remittance Advice", "Delivery Docket", "Purchase Order", "Tax Invoice 12345", "Invoice No. 1001", "Statement of Account", "Customer Copy", "Recipient Created Tax Invoice"]) {
+      expect(isDocumentHeading(s), s).toBe(true);
+    }
+  });
+
+  it("is false for a name, even one with a heading word in it, and for nothing", () => {
+    for (const s of ["Hazeldene's Chicken Farm", "Visy Board", "Invoice Factoring Australia", "Statement Printing Co", "Tax Invoice Pty Ltd", "G&T Chickens", "12345", "", "  "]) {
+      expect(isDocumentHeading(s), s).toBe(false);
+    }
+    expect(isDocumentHeading(null)).toBe(false);
+    expect(isDocumentHeading(undefined)).toBe(false);
   });
 });

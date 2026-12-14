@@ -479,10 +479,10 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
     let frame = 0;
     const work = () => {
       frame = 0;
-      const middle = root.scrollTop + root.clientHeight / 2;
+      const halfway = root.scrollTop + root.clientHeight / 2;
       let page = 1;
       el.querySelectorAll<HTMLElement>("[data-page]").forEach((node) => {
-        if (node.offsetTop <= middle) page = Number(node.dataset.page);
+        if (node.offsetTop <= halfway) page = Number(node.dataset.page);
       });
       onPageRef.current({ page, of: count });
       middle.current = root.scrollHeight > 0 && root.scrollWidth > 0
@@ -512,7 +512,7 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
           <div key={n} data-page={n} className="relative shrink-0 bg-white shadow-lg" style={{ width: w, height: h }}>
             <PdfPage pdf={pdf} number={n} width={w} height={h} scale={scale} turn={turn} draw={near.has(n)} />
             {tagged && (
-              <span className={`absolute top-1.5 left-1.5 rounded px-1.5 py-0.5 text-[.72rem] font-semibold leading-tight pointer-events-none ${mine ? "bg-accent text-accent-ink" : "bg-black/55 text-white"}`}>
+              <span className={`absolute top-1.5 left-1.5 rounded px-1.5 py-0.5 text-[.72rem] font-semibold leading-tight pointer-events-none ${mine ? "bg-accent text-accent-ink" : "bg-panel text-ink-2 border border-line"}`}>
                 {mine ? `This bill · page ${n}` : `Page ${n}`}
               </span>
             )}
