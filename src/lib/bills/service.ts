@@ -1,0 +1,547 @@
+/**
+ * What a person can do to a bill while checking it: open it, save edits, rebuild its lines from the reading, approve
+ * it, take the approval back, discard it and restore it. The route handlers under /api/bills call these and nothing
+ * else; every function takes the request's Ctx first, so the same code runs on the in-memory Repo in tests.
+ *
+ * Three rules hold throughout:
+ *   * A bill is only ever changed in a state that allows it. Anything else is refused with a sentence staff can read
+ *     (a Refusal), never done part-way.
+ *   * A tick against a warning belongs to the bill exactly as it was when the reviewer ticked it. Every save clears
+ *     the ticks; they are only recorded by approveBill, and only for warnings that are really there at that moment.
+ *   * An approval belongs to the bill exactly as it was approved. Changing an approved bill puts it back in the list
+ *     to be checked, so nothing reaches Reckon that a person has not approved as it stands.
+ */
+import type { Ctx } from "@/lib/app/ctx";
+import type { ApproveBody, BillDetail, RederiveBody, SaveBillBody, SaveBillResponse } from "@/lib/api/types";
+import type { ExtractedInvoice } from "@/lib/extract/types";
+import type { DocStore } from "@/lib/intake";
+import { melbourneToday } from "@/lib/dates";
+import { isCents } from "@/lib/money";
+import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPatch } from "@/lib/repo";
+import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
+import { deriveLines } from "./derive";
+import { aliasFromBill, rulesFromBill } from "./learn";
+import { matchSupplier } from "./supplierMatch";
+import { canApprove, validateBill } from "./validate";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------------------------------------------------
+/** What kind of "no" it is. lib/api/server turns it into the HTTP status: 400, 413, 404 or 409. */
+export type RefusalKind = "invalid" | "too_large" | "not_found" | "conflict";
+
+/**
+ * Something the app will not do, said in a complete sentence that can be shown to staff as it is. Thrown by the
+ * functions here and by lib/intake; `code` is the machine code the screen may react to ("busy", "wrong_state" ...).
+ */
+export class Refusal extends Error {
+  readonly kind: RefusalKind;
+  readonly code: string | undefined;
+  constructor(message: string, kind: RefusalKind = "conflict", code?: string) {
+    super(message);
+    this.name = "Refusal";
+    this.kind = kind;
+    this.code = code;
+  }
+}
+
+/**
+ * The bill did not pass its checks, so it was not approved. `issues` is everything validation found; `bill` is the
+ * bill as it now stands (the edits sent with the approval were saved, so its version has moved on).
+ */
+export class NotApprovable extends Error {
+  readonly issues: Issue[];
+  readonly bill: BillWithLines;
+  constructor(issues: Issue[], bill: BillWithLines, acknowledged: string[]) {
+    super(notApprovableSentence(issues, acknowledged));
+    this.name = "NotApprovable";
+    this.issues = issues;
+    this.bill = bill;
+  }
+}
+
+function notApprovableSentence(issues: Issue[], acknowledged: string[]): string {
+  const ticked = new Set(acknowledged);
+  const errors = issues.filter((i) => i.level === "error").length;
+  const unticked = new Set(issues.filter((i) => i.level === "warning" && !ticked.has(i.code)).map((i) => i.code)).size;
+  const things = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+  if (errors > 0 && unticked > 0) {
+    return `This bill cannot be approved yet. ${things(errors, "thing needs", "things need")} fixing, and ${things(unticked, "warning still needs", "warnings still need")} to be ticked.`;
+  }
+  if (errors > 0) return `This bill cannot be approved yet. ${things(errors, "thing needs", "things need")} fixing first.`;
+  return `This bill cannot be approved yet. Tick ${unticked === 1 ? "the warning" : `each of the ${unticked} warnings`} to show it has been checked, then approve again.`;
+}
+
+const NOT_FOUND = "That bill could not be found. It may have been removed. Refresh the page.";
+const CHANGED_MEANWHILE = "This bill changed while you were working on it. Reload it and try again.";
+
+/** Where a bill is up to, to finish the sentence "This bill ...". */
+const STATE: Record<BillStatus, string> = {
+  needs_review: "is waiting to be checked",
+  approved: "has been approved and is waiting to be sent",
+  posting: "is being sent to Reckon right now",
+  post_unknown: "has been sent to Reckon and is waiting to be confirmed",
+  posted: "is already in Reckon",
+  post_failed: "was not taken by Reckon and is waiting to be fixed",
+  discarded: "has been discarded",
+};
+
+type Action = "approve" | "unapprove" | "discard" | "restore";
+
+/** Why `action` cannot be done to a bill in `status`, as a sentence for staff. */
+function whyNot(action: Action, status: BillStatus): string {
+  const waiting = status === "posting" || status === "post_unknown" ? " Wait until Reckon has answered." : "";
+  switch (action) {
+    case "approve":
+      if (status === "approved") return "This bill has already been approved.";
+      if (status === "discarded") return "This bill has been discarded. Restore it before approving it.";
+      return `This bill ${STATE[status]}, so it cannot be approved.${waiting}`;
+    case "unapprove":
+      if (status === "needs_review") return "This bill is already waiting to be checked.";
+      if (status === "discarded") return "This bill has been discarded. Restore it to check it again.";
+      return `This bill ${STATE[status]}, so it cannot be taken back to checking.${waiting}`;
+    case "discard":
+      if (status === "discarded") return "This bill has already been discarded.";
+      if (status === "posted") return "This bill is already in Reckon, so it cannot be discarded here. If it should not be there, delete it in Reckon.";
+      return `This bill ${STATE[status]}, so it cannot be discarded.${waiting}`;
+    case "restore":
+      return "This bill has not been discarded, so there is nothing to restore.";
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reading and checking
+// ---------------------------------------------------------------------------------------------------------------------
+async function mustGetBill(ctx: Ctx, id: string): Promise<BillWithLines> {
+  const bill = await ctx.repo.getBill(id);
+  if (!bill) throw new Refusal(NOT_FOUND, "not_found");
+  return bill;
+}
+
+/** Runs every check on the bill as it is stored right now. Nothing is remembered between calls. */
+async function check(ctx: Ctx, bill: BillWithLines) {
+  const { repo } = ctx;
+  const [refData, settings, supplierSettings, duplicates] = await Promise.all([
+    repo.getRefData({ includeInactive: true }), // inactive entries included, so "inactive" can be told from "unknown"
+    repo.getSettings(),
+    bill.supplier_list_id ? repo.getSupplierSettings(bill.supplier_list_id) : Promise.resolve(null),
+    bill.supplier_list_id && bill.ref_number?.trim()
+      ? repo.findBillsBySupplierRef(bill.supplier_list_id, bill.ref_number, bill.id)
+      : Promise.resolve([] as Bill[]),
+  ]);
+  const issues = validateBill(bill, {
+    refData,
+    settings,
+    supplierSettings,
+    duplicates,
+    today: melbourneToday(ctx.now()),
+    businessName: ctx.env.BUSINESS_NAME?.trim() || undefined,
+  });
+  return { issues, refData, settings, supplierSettings, duplicates };
+}
+
+async function answer(ctx: Ctx, bill: BillWithLines): Promise<SaveBillResponse> {
+  return { bill, issues: (await check(ctx, bill)).issues };
+}
+
+/** The stored reading, when there is one that can be used. */
+function readingOf(bill: Bill): ExtractedInvoice | null {
+  return bill.extraction && typeof bill.extraction === "object" && !Array.isArray(bill.extraction) ? (bill.extraction as ExtractedInvoice) : null;
+}
+
+/** Everything the checking screen shows for one bill, or null when there is no such bill. */
+export async function getBillDetail(ctx: Ctx, store: DocStore, id: string): Promise<BillDetail | null> {
+  const { repo } = ctx;
+  const bill = await repo.getBill(id);
+  if (!bill) return null;
+
+  const [checked, document, attempts, events, counts] = await Promise.all([
+    check(ctx, bill),
+    bill.document_id ? repo.getDocument(bill.document_id) : Promise.resolve(null),
+    repo.listAttempts(bill.id),
+    repo.listEvents(bill.id),
+    repo.countBillsByStatus(),
+  ]);
+
+  // Likely suppliers, only while none is chosen. Worked out from the reading; a bill with no reading stored still
+  // has the name and ABN printed on the document to go by.
+  let candidates: BillDetail["candidates"] = [];
+  if (!bill.supplier_list_id) {
+    const reading = readingOf(bill) ?? ({ supplier_name: bill.supplier_name_printed, supplier_abn: bill.supplier_abn_printed, supplier_list_id: null } as ExtractedInvoice);
+    const match = matchSupplier(reading, checked.refData.suppliers, await repo.listAliases());
+    candidates = match.candidates.map((c) => ({ list_id: c.listId, name: c.name, score: c.score }));
+  }
+
+  let documentUrl: string | null = null;
+  if (document) {
+    try {
+      documentUrl = await store.signedUrl(document.storage_path, 3600);
+    } catch (e) {
+      // the bill can still be checked from its fields; the screen says the original could not be opened
+      console.error("getBillDetail: could not make a link to the stored document", e);
+    }
+  }
+
+  // "Approve and next": the bill that has been waiting longest, other than this one. Lists come newest first, so
+  // the oldest are the last rows; two are fetched in case this bill is one of them.
+  const waiting = counts.needs_review ?? 0;
+  let nextId: string | null = null;
+  if (waiting > 0) {
+    const oldest = await repo.listBills({ status: ["needs_review"], limit: 2, offset: Math.max(0, waiting - 2) });
+    nextId = oldest.reverse().find((b) => b.id !== bill.id)?.id ?? null;
+  }
+
+  return {
+    bill,
+    issues: checked.issues,
+    document,
+    document_url: documentUrl,
+    supplier: bill.supplier_list_id ? (checked.refData.suppliers.find((s) => s.list_id === bill.supplier_list_id) ?? null) : null,
+    supplier_settings: checked.supplierSettings,
+    candidates,
+    duplicates: checked.duplicates,
+    attempts,
+    events,
+    next_id: nextId,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tidying what the screen sends
+// ---------------------------------------------------------------------------------------------------------------------
+/** Text as typed, without the spaces around it; nothing typed is "not given" (null). Anything else is left for the Repo to refuse. */
+function tidyText<T>(v: T): T | string | null {
+  return typeof v === "string" ? v.trim() || null : v;
+}
+
+/**
+ * A reviewer's edits, tidied. Only the fields a reviewer may change are taken. `acknowledged_warnings` is never
+ * taken from the screen: ticks are recorded by approveBill alone.
+ */
+function cleanPatch(patch: BillPatch | null | undefined): BillPatch {
+  const p: BillPatch = patch && typeof patch === "object" ? patch : {};
+  const out: BillPatch = {};
+  if (p.doc_type !== undefined) out.doc_type = p.doc_type;
+  if (p.line_mode !== undefined) out.line_mode = p.line_mode;
+  if (p.supplier_list_id !== undefined) out.supplier_list_id = tidyText(p.supplier_list_id);
+  if (p.invoice_number !== undefined) out.invoice_number = tidyText(p.invoice_number);
+  if (p.ref_number !== undefined) out.ref_number = tidyText(p.ref_number);
+  if (p.invoice_date !== undefined) out.invoice_date = tidyText(p.invoice_date);
+  if (p.due_date !== undefined) out.due_date = tidyText(p.due_date);
+  if (p.po_number !== undefined) out.po_number = tidyText(p.po_number);
+  if (p.memo !== undefined) out.memo = tidyText(p.memo);
+  if (p.subtotal_cents !== undefined) out.subtotal_cents = p.subtotal_cents;
+  if (p.gst_cents !== undefined) out.gst_cents = p.gst_cents;
+  if (p.total_cents !== undefined) out.total_cents = p.total_cents;
+  return out;
+}
+
+/**
+ * The lines as they will be stored: in the order given, numbered 0 to n-1, text trimmed, amounts whole cents, and
+ * each line pointing at an account or an item, never both. An amount that is not whole cents is refused, not rounded.
+ */
+function cleanLines(lines: NewBillLine[]): NewBillLine[] {
+  if (!Array.isArray(lines)) throw new Refusal("The lines of this bill did not arrive in a form the app can read. Refresh the page and try again.", "invalid");
+  const order = (l: NewBillLine) => (l && typeof l.position === "number" && Number.isFinite(l.position) ? l.position : Number.MAX_SAFE_INTEGER);
+  return lines
+    .map((line, index) => ({ line, index }))
+    .sort((a, b) => order(a.line) - order(b.line) || a.index - b.index)
+    .map(({ line }, position) => {
+      const label = `Line ${position + 1}`;
+      if (!line || typeof line !== "object") throw new Refusal(`${label} did not arrive in a form the app can read. Refresh the page and try again.`, "invalid");
+      if (!isCents(line.amount_ex_cents) || !isCents(line.gst_cents)) {
+        throw new Refusal(`${label} has an amount that is not a whole number of cents. Enter the amount again.`, "invalid");
+      }
+      if (line.target !== "account" && line.target !== "item") {
+        throw new Refusal(`${label} does not say whether it belongs to an account or an item. Choose one and save again.`, "invalid");
+      }
+      const number = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+      const id = (v: unknown) => (typeof v === "string" ? v.trim() || null : null);
+      return {
+        position,
+        description: typeof line.description === "string" ? line.description.trim() : "",
+        quantity: number(line.quantity),
+        unit_price: number(line.unit_price),
+        amount_ex_cents: line.amount_ex_cents === 0 ? 0 : line.amount_ex_cents, // never -0
+        gst_cents: line.gst_cents === 0 ? 0 : line.gst_cents,
+        tax_code: id(line.tax_code),
+        target: line.target,
+        account_list_id: line.target === "account" ? id(line.account_list_id) : null,
+        item_list_id: line.target === "item" ? id(line.item_list_id) : null,
+        class_list_id: id(line.class_list_id),
+      };
+    });
+}
+
+const FIELD_WORDS: Array<[keyof BillPatch & keyof Bill, string]> = [
+  ["supplier_list_id", "supplier"],
+  ["doc_type", "bill or credit note"],
+  ["invoice_number", "invoice number"],
+  ["ref_number", "Ref No."],
+  ["invoice_date", "invoice date"],
+  ["due_date", "due date"],
+  ["po_number", "PO number"],
+  ["memo", "memo"],
+  ["subtotal_cents", "subtotal"],
+  ["gst_cents", "GST"],
+  ["total_cents", "total"],
+  ["line_mode", "summary or every line"],
+];
+
+/** What differs between two versions of a bill, in words for the history ("supplier", "total", "lines"). */
+function whatChanged(before: BillWithLines, after: BillWithLines): string[] {
+  const changed = FIELD_WORDS.filter(([key]) => before[key] !== after[key]).map(([, word]) => word);
+  const shape = (b: BillWithLines) => JSON.stringify(b.lines.map(({ id: _id, bill_id: _bill, ...rest }) => rest));
+  if (shape(before) !== shape(after)) changed.push("lines");
+  return changed;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Saving
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * Writes a change to a bill that is still open to changes. The ticks against warnings are always cleared. A bill
+ * that had been approved goes back to "to check" first: that step is the atomic one, so if the bill has just been
+ * picked up for sending the change is refused rather than slipping in behind the approval.
+ */
+async function write(ctx: Ctx, before: BillWithLines, version: number, patch: BillPatch, lines: NewBillLine[] | undefined, staffId: string): Promise<BillWithLines> {
+  const { repo } = ctx;
+  if (!SAVEABLE_STATUSES.includes(before.status)) throw new BillNotEditableError(before.status);
+  if (before.version !== version) throw new StaleVersionError();
+
+  if (before.status === "approved") {
+    const back = await repo.transitionBill(before.id, ["approved"], "needs_review", { approved_by: null, approved_at: null });
+    if (!back) {
+      const now = await repo.getBill(before.id);
+      throw now ? new BillNotEditableError(now.status) : new Refusal(NOT_FOUND, "not_found");
+    }
+    await repo.addEvent({
+      bill_id: before.id,
+      document_id: null,
+      actor_id: staffId,
+      type: "unapproved",
+      detail: "Changed after it was approved, so it is back in the list to be checked.",
+    });
+  }
+  return repo.saveBill(before.id, version, { ...patch, acknowledged_warnings: [] }, lines);
+}
+
+/** PUT /api/bills/[id]: saves a reviewer's edits and answers with the bill and its checks as they now stand. */
+export async function saveBillEdits(ctx: Ctx, id: string, body: SaveBillBody, staffId: string): Promise<SaveBillResponse> {
+  const before = await mustGetBill(ctx, id);
+  const saved = await write(ctx, before, body.version, cleanPatch(body.patch), body.lines === undefined ? undefined : cleanLines(body.lines), staffId);
+  const changed = whatChanged(before, saved);
+  await ctx.repo.addEvent({
+    bill_id: saved.id,
+    document_id: null,
+    actor_id: staffId,
+    type: "edited",
+    detail: changed.length ? `Changed: ${changed.join(", ")}.` : "Saved with nothing changed.",
+  });
+  return answer(ctx, saved);
+}
+
+/**
+ * POST /api/bills/[id]/rederive: rebuilds the lines from the AI's reading, in the mode asked for, with the coding of
+ * the supplier the bill has now. Whatever lines were there are replaced.
+ */
+export async function rederiveBill(ctx: Ctx, id: string, body: RederiveBody, staffId: string): Promise<SaveBillResponse> {
+  const { repo } = ctx;
+  const before = await mustGetBill(ctx, id);
+  if (!SAVEABLE_STATUSES.includes(before.status)) throw new BillNotEditableError(before.status);
+  if (before.version !== body.version) throw new StaleVersionError();
+
+  const reading = readingOf(before);
+  if (!reading) {
+    throw new Refusal("There is no reading of the original document stored with this bill, so its lines cannot be rebuilt. Enter the lines by hand.", "conflict", "no_reading");
+  }
+  const supplierListId = before.supplier_list_id;
+  const [refData, settings, supplierSettings, rules] = await Promise.all([
+    repo.getRefData({ includeInactive: true }),
+    repo.getSettings(),
+    supplierListId ? repo.getSupplierSettings(supplierListId) : Promise.resolve(null),
+    supplierListId ? repo.listLineRules(supplierListId) : Promise.resolve([]),
+  ]);
+  const lines = deriveLines(reading, body.line_mode, { supplierListId, refData, settings, supplierSettings, rules });
+  if (lines.length === 0) {
+    throw new Refusal(
+      body.line_mode === "lines"
+        ? "No separate lines could be read from the original document, so this bill cannot be shown line by line. Keep it as a summary, or add the lines by hand."
+        : "No total could be read from the original document, so a summary cannot be built for this bill. Enter the lines by hand.",
+      "conflict",
+      "nothing_to_derive",
+    );
+  }
+
+  const saved = await write(ctx, before, body.version, { line_mode: body.line_mode }, lines, staffId);
+  await repo.addEvent({
+    bill_id: saved.id,
+    document_id: null,
+    actor_id: staffId,
+    type: "edited",
+    detail: body.line_mode === "lines" ? "Lines rebuilt from the document, one for every invoice line." : "Lines rebuilt from the document as a summary.",
+  });
+  return answer(ctx, saved);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Approving
+// ---------------------------------------------------------------------------------------------------------------------
+const digits = (s: string | null | undefined) => (s ?? "").replace(/\D/g, "");
+const bsbWords = (d: string) => (d.length === 6 ? `${d.slice(0, 3)}-${d.slice(3)}` : d);
+
+/** The warnings of lib/bills/validate in a few words each, for the history line written when a bill is approved. */
+const WARNING_WORDS: Record<string, string> = {
+  duplicate_in_app: "possible duplicate",
+  bank_details_changed: "changed bank details",
+  abn_mismatch: "ABN differs from Reckon's",
+  abn_invalid: "ABN not valid",
+  gst_without_abn: "GST claimed with no ABN",
+  invoice_date_future: "invoice date in the future",
+  invoice_date_old: "old invoice date",
+  totals_inconsistent: "totals that do not agree",
+  gst_override_may_be_ignored: "GST rounding",
+  line_zero_amount: "line of zero",
+  low_confidence: "reader not confident",
+  reader_note: "reader's note",
+  addressed_to_other: "addressed to someone else",
+};
+const warningWords = (code: string) => WARNING_WORDS[code] ?? code.replace(/_/g, " ");
+
+/**
+ * What an approved bill teaches, kept for next time: how its lines were coded, which supplier its printed name
+ * belongs to, and the supplier's bank details when they are new or the reviewer has just confirmed a change.
+ * A failure here never undoes the approval; it is logged and the bill stays approved.
+ */
+async function learn(ctx: Ctx, bill: BillWithLines, bankChangeConfirmed: boolean, staffId: string): Promise<void> {
+  const { repo } = ctx;
+  const supplierListId = bill.supplier_list_id;
+  if (!supplierListId) return;
+  try {
+    for (const rule of rulesFromBill(bill)) await repo.upsertLineRule(rule);
+    const alias = aliasFromBill(bill);
+    if (alias) await repo.upsertAlias(alias);
+
+    const bsb = digits(bill.bank_bsb_printed);
+    const account = digits(bill.bank_account_printed);
+    if (bsb || account) {
+      const known = await repo.getSupplierSettings(supplierListId);
+      const noneSaved = !digits(known?.bank_bsb) && !digits(known?.bank_account);
+      if (noneSaved || bankChangeConfirmed) {
+        // only what is printed is written: a document that shows no BSB does not wipe the one on file
+        await repo.saveSupplierSettings(supplierListId, { ...(bsb ? { bank_bsb: bsb } : {}), ...(account ? { bank_account: account } : {}) });
+        const shown = [bsb ? `BSB ${bsbWords(bsb)}` : null, account ? `account ${account}` : null].filter(Boolean).join(", ");
+        await repo.addEvent({
+          bill_id: bill.id,
+          document_id: null,
+          actor_id: staffId,
+          type: "bank_details_saved",
+          detail: bankChangeConfirmed && !noneSaved ? `The supplier's bank details were changed to the ones on this document (${shown}).` : `The supplier's bank details were recorded from this document (${shown}).`,
+        });
+      }
+    }
+  } catch (e) {
+    console.error("approveBill: the bill was approved, but what it teaches could not all be saved", e);
+  }
+}
+
+/**
+ * POST /api/bills/[id]/approve: saves the last edits, runs every check, and marks the bill ready to send.
+ * Throws NotApprovable (with the checks) when an error remains or a warning has not been ticked; the edits stay saved.
+ */
+export async function approveBill(ctx: Ctx, id: string, body: ApproveBody, staffId: string): Promise<SaveBillResponse> {
+  const { repo } = ctx;
+  const before = await mustGetBill(ctx, id);
+  if (before.status !== "needs_review" && before.status !== "post_failed") {
+    throw new Refusal(whyNot("approve", before.status), "conflict", "wrong_state");
+  }
+
+  let bill = await write(ctx, before, body.version, cleanPatch(body.patch), body.lines === undefined ? undefined : cleanLines(body.lines), staffId);
+  const changed = whatChanged(before, bill);
+  if (changed.length) {
+    await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: staffId, type: "edited", detail: `Changed: ${changed.join(", ")}.` });
+  }
+
+  // Ticks count only for warnings this bill carries right now; anything else the screen sent is dropped.
+  const { issues } = await check(ctx, bill);
+  const present = new Set(issues.filter((i) => i.level === "warning").map((i) => i.code));
+  const asked = Array.isArray(body.acknowledged) ? body.acknowledged : [];
+  const ticked = Array.from(new Set(asked.filter((code) => typeof code === "string" && present.has(code))));
+  if (!canApprove(issues, ticked)) throw new NotApprovable(issues, bill, ticked);
+
+  if (ticked.length) bill = await repo.saveBill(bill.id, bill.version, { acknowledged_warnings: ticked });
+  const moved = await repo.transitionBill(bill.id, ["needs_review", "post_failed"], "approved", {
+    approved_by: staffId,
+    approved_at: ctx.now().toISOString(),
+    post_error: null, // the reason an earlier send failed no longer describes this bill
+  });
+  if (!moved) throw new Refusal(CHANGED_MEANWHILE, "conflict", "stale");
+
+  // What was approved must be what was checked. If someone else's save landed in between, the approval is taken back.
+  const approved = await repo.getBill(bill.id);
+  if (!approved || approved.status !== "approved" || approved.version !== bill.version) {
+    await repo.transitionBill(bill.id, ["approved"], "needs_review", { approved_by: null, approved_at: null });
+    throw new StaleVersionError();
+  }
+
+  await repo.addEvent({
+    bill_id: approved.id,
+    document_id: null,
+    actor_id: staffId,
+    type: "approved",
+    detail: ticked.length ? `Ticked as checked: ${ticked.map(warningWords).join(", ")}.` : null,
+  });
+  await learn(ctx, approved, ticked.includes("bank_details_changed"), staffId);
+  return { bill: approved, issues };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Moving a bill between states
+// ---------------------------------------------------------------------------------------------------------------------
+async function move(
+  ctx: Ctx,
+  id: string,
+  action: Action,
+  from: BillStatus[],
+  to: BillStatus,
+  patch: Parameters<Ctx["repo"]["transitionBill"]>[3],
+  event: { type: string; detail: string | null },
+  staffId: string,
+): Promise<SaveBillResponse> {
+  const { repo } = ctx;
+  const before = await mustGetBill(ctx, id);
+  if (!from.includes(before.status)) throw new Refusal(whyNot(action, before.status), "conflict", "wrong_state");
+  const moved = await repo.transitionBill(id, from, to, patch);
+  if (!moved) {
+    // it left the state between the look and the move: say where it is now
+    const now = await repo.getBill(id);
+    throw now ? new Refusal(whyNot(action, now.status), "conflict", "wrong_state") : new Refusal(NOT_FOUND, "not_found");
+  }
+  await repo.addEvent({ bill_id: before.id, document_id: null, actor_id: staffId, type: event.type, detail: event.detail });
+  return answer(ctx, await mustGetBill(ctx, id));
+}
+
+/** POST /api/bills/[id]/unapprove: an approved bill, or one Reckon did not take, goes back to be checked. */
+export function unapproveBill(ctx: Ctx, id: string, staffId: string): Promise<SaveBillResponse> {
+  return move(ctx, id, "unapprove", ["approved", "post_failed"], "needs_review", { approved_by: null, approved_at: null }, { type: "unapproved", detail: null }, staffId);
+}
+
+/** POST /api/bills/[id]/discard: throws the bill out. Only a bill that is not in Reckon and not on its way there. */
+export function discardBill(ctx: Ctx, id: string, reason: string | null | undefined, staffId: string): Promise<SaveBillResponse> {
+  const why = typeof reason === "string" ? reason.trim() || null : null;
+  return move(
+    ctx,
+    id,
+    "discard",
+    ["needs_review", "approved", "post_failed"],
+    "discarded",
+    { discard_reason: why, approved_by: null, approved_at: null },
+    { type: "discarded", detail: why },
+    staffId,
+  );
+}
+
+/** POST /api/bills/[id]/restore: a discarded bill comes back to be checked. */
+export function restoreBill(ctx: Ctx, id: string, staffId: string): Promise<SaveBillResponse> {
+  return move(ctx, id, "restore", ["discarded"], "needs_review", { discard_reason: null }, { type: "restored", detail: null }, staffId);
+}

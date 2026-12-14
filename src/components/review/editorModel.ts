@@ -1,0 +1,330 @@
+/**
+ * The review screen's working copy of a bill, and the plain sums done on it. Nothing in here touches React, the
+ * browser or the network, so every rule on the screen that involves a figure can be read (and tested) in one place.
+ *
+ *   draftFromBill(bill)            the bill as the form holds it (text boxes hold text, lines carry a stable key)
+ *   headerPatch(draft, base)       only the fields that differ from what is saved, ready for PUT /api/bills/[id]
+ *   linesChanged / toNewLines      whether the lines differ from what is saved, and the lines as the server takes them
+ *   withLineChange / ...           every way a line can change, including when its GST is worked out again
+ *   balanceOf(draft)               "the lines add up to X, the document says Y"
+ */
+import { gstAtRate, isWorkableCents, rateFor } from "@/lib/bills/gst";
+import type { BillPatch } from "@/lib/repo/types";
+import type { BillDocType, BillLine, BillWithLines, Cents, Issue, LineMode, LineTarget, NewBillLine, ReckonTaxCode } from "@/lib/types";
+
+/** Reckon's limit for a bill's Ref No. */
+export const MAX_REF_LENGTH = 20;
+
+export interface LineDraft {
+  /** Stays the same for as long as the line is on screen: the saved line's id, or "new-3" for one just added. */
+  key: string;
+  description: string;
+  quantity: number | null;
+  unit_price: number | null;
+  /** Null while the box is empty or does not hold an amount. A line cannot be saved like that. */
+  amount_ex_cents: Cents | null;
+  gst_cents: Cents | null;
+  /** The person typed this line's GST, so it is left alone when the amount or the tax code changes. */
+  gst_typed: boolean;
+  tax_code: string | null;
+  target: LineTarget;
+  /** Both are kept while editing, so switching between Account and Item and back loses nothing. */
+  account_list_id: string | null;
+  item_list_id: string | null;
+  class_list_id: string | null;
+}
+
+export interface BillDraft {
+  doc_type: BillDocType;
+  supplier_list_id: string | null;
+  ref_number: string;
+  invoice_date: string | null;
+  due_date: string | null;
+  po_number: string;
+  memo: string;
+  subtotal_cents: Cents | null;
+  gst_cents: Cents | null;
+  total_cents: Cents | null;
+  line_mode: LineMode;
+  lines: LineDraft[];
+}
+
+/** The header fields a person edits directly on the form. */
+export type DraftField = Exclude<keyof BillDraft, "lines" | "line_mode" | "supplier_list_id">;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// From the saved bill to the form, and back
+// ---------------------------------------------------------------------------------------------------------------------
+let newLines = 0;
+
+/** A key for a line that has not been saved yet. */
+export function newLineKey(): string {
+  newLines += 1;
+  return `new-${newLines}`;
+}
+
+function lineFromBill(line: BillLine, carry: LineDraft | undefined): LineDraft {
+  return {
+    key: carry ? carry.key : line.id,
+    description: line.description ?? "",
+    quantity: line.quantity,
+    unit_price: line.unit_price,
+    amount_ex_cents: line.amount_ex_cents,
+    gst_cents: line.gst_cents,
+    // what was typed stays "typed" for the rest of the visit, as long as the saved figure is still that one
+    gst_typed: !!carry && carry.gst_typed && carry.gst_cents === line.gst_cents,
+    tax_code: line.tax_code,
+    target: line.target,
+    account_list_id: line.account_list_id,
+    item_list_id: line.item_list_id,
+    class_list_id: line.class_list_id,
+  };
+}
+
+/**
+ * The bill as the form holds it. `carry` is the lines that were on screen when the bill was saved: when the saved
+ * bill has the same number of lines, each keeps its key (so the box being typed in is not rebuilt under the cursor).
+ */
+export function draftFromBill(bill: BillWithLines, carry?: readonly LineDraft[]): BillDraft {
+  const lines = bill.lines.slice().sort((a, b) => a.position - b.position);
+  const kept = carry && carry.length === lines.length ? carry : null;
+  return {
+    doc_type: bill.doc_type,
+    supplier_list_id: bill.supplier_list_id,
+    ref_number: bill.ref_number ?? "",
+    invoice_date: bill.invoice_date,
+    due_date: bill.due_date,
+    po_number: bill.po_number ?? "",
+    memo: bill.memo ?? "",
+    subtotal_cents: bill.subtotal_cents,
+    gst_cents: bill.gst_cents,
+    total_cents: bill.total_cents,
+    line_mode: bill.line_mode,
+    lines: lines.map((l, i) => lineFromBill(l, kept ? kept[i] : undefined)),
+  };
+}
+
+/** Text from a box as it is stored: trimmed, and nothing at all when the box is empty. */
+export function cleanText(s: string): string | null {
+  const t = s.trim();
+  return t === "" ? null : t;
+}
+
+/** The header fields that differ from what is saved. Empty when nothing has changed. */
+export function headerPatch(draft: BillDraft, base: BillDraft): BillPatch {
+  const patch: BillPatch = {};
+  if (draft.doc_type !== base.doc_type) patch.doc_type = draft.doc_type;
+  if (draft.supplier_list_id !== base.supplier_list_id) patch.supplier_list_id = draft.supplier_list_id;
+  if (cleanText(draft.ref_number) !== cleanText(base.ref_number)) patch.ref_number = cleanText(draft.ref_number);
+  if (draft.invoice_date !== base.invoice_date) patch.invoice_date = draft.invoice_date;
+  if (draft.due_date !== base.due_date) patch.due_date = draft.due_date;
+  if (cleanText(draft.po_number) !== cleanText(base.po_number)) patch.po_number = cleanText(draft.po_number);
+  if (cleanText(draft.memo) !== cleanText(base.memo)) patch.memo = cleanText(draft.memo);
+  if (draft.subtotal_cents !== base.subtotal_cents) patch.subtotal_cents = draft.subtotal_cents;
+  if (draft.gst_cents !== base.gst_cents) patch.gst_cents = draft.gst_cents;
+  if (draft.total_cents !== base.total_cents) patch.total_cents = draft.total_cents;
+  if (draft.line_mode !== base.line_mode) patch.line_mode = draft.line_mode;
+  return patch;
+}
+
+/** One line as it would be stored, with an empty amount left as null so "no amount" is not mistaken for zero. */
+function storedShape(l: LineDraft): unknown[] {
+  return [
+    l.description.trim(),
+    l.quantity,
+    l.unit_price,
+    l.amount_ex_cents,
+    l.gst_cents,
+    l.tax_code,
+    l.target,
+    l.target === "account" ? l.account_list_id : null,
+    l.target === "item" ? l.item_list_id : null,
+    l.class_list_id,
+  ];
+}
+
+export function sameLine(a: LineDraft | undefined, b: LineDraft | undefined): boolean {
+  if (!a || !b) return false;
+  return a === b || JSON.stringify(storedShape(a)) === JSON.stringify(storedShape(b));
+}
+
+export function sameLines(a: readonly LineDraft[], b: readonly LineDraft[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return a.every((l, i) => sameLine(l, b[i]));
+}
+
+export function linesChanged(draft: BillDraft, base: BillDraft): boolean {
+  return !sameLines(draft.lines, base.lines);
+}
+
+/** True when the two hold the same bill, whatever keys their lines carry. */
+export function sameContent(a: BillDraft, b: BillDraft): boolean {
+  return a === b || (Object.keys(headerPatch(a, b)).length === 0 && sameLines(a.lines, b.lines));
+}
+
+/**
+ * True when `saved` (the bill as the server now holds it) is what `sent` would have become once stored. Unlike
+ * sameContent this allows for what storing does to a draft: an empty GST box is stored as zero.
+ */
+export function sameAsSent(saved: BillDraft, sent: BillDraft): boolean {
+  return Object.keys(headerPatch(saved, sent)).length === 0 && JSON.stringify(toNewLines(saved.lines)) === JSON.stringify(toNewLines(sent.lines));
+}
+
+/** The first line with no amount in its box (counting from 0), or null when every line has one. */
+export function firstLineWithoutAmount(lines: readonly LineDraft[]): number | null {
+  const at = lines.findIndex((l) => l.amount_ex_cents === null);
+  return at < 0 ? null : at;
+}
+
+/** The lines as the server takes them. Call firstLineWithoutAmount first: an empty amount would go as zero. */
+export function toNewLines(lines: readonly LineDraft[]): NewBillLine[] {
+  return lines.map((l, i) => ({
+    position: i,
+    description: l.description.trim(),
+    quantity: l.quantity,
+    unit_price: l.unit_price,
+    amount_ex_cents: l.amount_ex_cents ?? 0,
+    gst_cents: l.gst_cents ?? 0,
+    tax_code: l.tax_code,
+    target: l.target,
+    account_list_id: l.target === "account" ? l.account_list_id : null,
+    item_list_id: l.target === "item" ? l.item_list_id : null,
+    class_list_id: l.class_list_id,
+  }));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Editing lines
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The GST for an amount under a tax code, rounded half up to the cent (half away from zero for a negative line, the
+ * same rule the server checks with). `undefined` means it cannot be worked out here (no tax code chosen, or Reckon
+ * gave no rate for it), so whatever the line already has is left alone.
+ */
+export function workedOutGst(amountEx: Cents | null, taxCode: string | null, taxCodes: readonly ReckonTaxCode[]): Cents | null | undefined {
+  const rate = rateFor(taxCode, taxCodes);
+  if (rate === null) return undefined;
+  if (amountEx === null) return null;
+  if (!isWorkableCents(amountEx)) return undefined;
+  return gstAtRate(amountEx, rate);
+}
+
+export type LineChange = Partial<Omit<LineDraft, "key" | "gst_cents" | "gst_typed">>;
+
+/**
+ * A line after the person changed something other than its GST. When the amount or the tax code changed, the GST is
+ * worked out again from the tax code's rate, unless they have typed a GST figure for this line.
+ */
+export function withLineChange(line: LineDraft, change: LineChange, taxCodes: readonly ReckonTaxCode[]): LineDraft {
+  const next: LineDraft = { ...line, ...change };
+  const affectsGst = next.amount_ex_cents !== line.amount_ex_cents || next.tax_code !== line.tax_code;
+  if (affectsGst && !next.gst_typed) {
+    const gst = workedOutGst(next.amount_ex_cents, next.tax_code, taxCodes);
+    if (gst !== undefined) next.gst_cents = gst;
+  }
+  return next;
+}
+
+/** A line after the person typed in its GST box. Emptying the box hands the GST back to the tax code (see below). */
+export function withTypedGst(line: LineDraft, cents: Cents | null): LineDraft {
+  return { ...line, gst_cents: cents, gst_typed: cents !== null };
+}
+
+/**
+ * Called when the person leaves the GST box. An empty box means "work it out for me", and that is done now rather
+ * than while they are still typing, so the box is not refilled under the cursor.
+ */
+export function withGstSettled(line: LineDraft, taxCodes: readonly ReckonTaxCode[]): LineDraft {
+  if (line.gst_typed || line.gst_cents !== null) return line;
+  const gst = workedOutGst(line.amount_ex_cents, line.tax_code, taxCodes);
+  return gst === undefined || gst === null ? line : { ...line, gst_cents: gst };
+}
+
+/** A blank line, coded the way this supplier's lines usually are when the app knows that. */
+export function blankLine(defaults: { account_list_id: string | null; class_list_id: string | null; tax_code: string | null }): LineDraft {
+  return {
+    key: newLineKey(),
+    description: "",
+    quantity: null,
+    unit_price: null,
+    amount_ex_cents: null,
+    gst_cents: null,
+    gst_typed: false,
+    tax_code: defaults.tax_code,
+    target: "account",
+    account_list_id: defaults.account_list_id,
+    item_list_id: null,
+    class_list_id: defaults.class_list_id,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Adding up
+// ---------------------------------------------------------------------------------------------------------------------
+export interface BalanceCheck {
+  /** "unknown": the document's figure has not been entered, so there is nothing to compare with. */
+  state: "ok" | "off" | "unknown";
+  lines: Cents;
+  document: Cents | null;
+  /** What the lines add up to, less the document's figure. */
+  difference: Cents;
+}
+
+export interface Balance {
+  linesEx: Cents;
+  linesGst: Cents;
+  linesTotal: Cents;
+  total: BalanceCheck;
+  gst: BalanceCheck;
+}
+
+function check(lines: Cents, document: Cents | null): BalanceCheck {
+  if (document === null) return { state: "unknown", lines, document, difference: 0 };
+  const difference = lines - document;
+  return { state: difference === 0 ? "ok" : "off", lines, document, difference };
+}
+
+/** What the lines add up to, against the totals printed on the document. An empty amount counts as nothing. */
+export function balanceOf(draft: BillDraft): Balance {
+  let linesEx = 0;
+  let linesGst = 0;
+  for (const l of draft.lines) {
+    linesEx += l.amount_ex_cents ?? 0;
+    linesGst += l.gst_cents ?? 0;
+  }
+  const linesTotal = linesEx + linesGst;
+  return { linesEx, linesGst, linesTotal, total: check(linesTotal, draft.total_cents), gst: check(linesGst, draft.gst_cents) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Checks and ticks
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The ticked warning codes that still mean something: only those for a warning the bill carries now, each once, in a
+ * steady order. This is what is saved and what is sent when approving, so a tick for a warning that has gone away is
+ * not kept for the day the warning comes back.
+ */
+export function tickedCodes(acknowledged: readonly string[], issues: readonly Issue[]): string[] {
+  const live = new Set(issues.filter((i) => i.level === "warning").map((i) => i.code));
+  return Array.from(new Set(acknowledged.filter((code) => live.has(code)))).sort();
+}
+
+/**
+ * The ticks that are still good after the checks were worked out again. A tick belongs to the warning exactly as it
+ * read when it was ticked: it stays while every warning with that code reads the same, about the same line or field,
+ * and goes when the warning has changed, so it gets looked at again.
+ */
+export function ticksThatStand(acknowledged: readonly string[], before: readonly Issue[], after: readonly Issue[]): string[] {
+  const reading = (issues: readonly Issue[], code: string) =>
+    issues
+      .filter((i) => i.level === "warning" && i.code === code)
+      .map((i) => `${i.line ?? ""}|${i.field ?? ""}|${i.message}`)
+      .sort()
+      .join("\n");
+  return acknowledged.filter((code, at) => {
+    if (acknowledged.indexOf(code) !== at) return false;
+    const now = reading(after, code);
+    return now !== "" && now === reading(before, code);
+  });
+}

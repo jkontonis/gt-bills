@@ -1,0 +1,168 @@
+/**
+ * The words, colours and grouping for where a bill (and its original document) is up to. Every screen takes its
+ * status wording from here, so a status never reads two different ways. Safe to import on the server and in the browser.
+ *
+ * How to use it:
+ *
+ *   import { BILL_STATUS, BILL_TABS, tabForStatus, countForTab, isEditable } from "@/lib/status";
+ *
+ *   BILL_STATUS[bill.status].label         // "To check"
+ *   BILL_STATUS[bill.status].explanation   // one sentence for a tooltip or a help line
+ *   BILL_STATUS[bill.status].pill          // class for <span className={`pill ${...}`}>; or use <StatusPill status> (components/ui/StatusPill)
+ *   BILL_TABS                              // the inbox tabs, in order, each with the statuses it shows
+ *   countForTab(counts, "send")            // adds up BillsResponse.counts for one tab
+ *
+ * The pill colours live in the "Bills" section at the end of app/globals.css.
+ */
+
+import type { BillStatus, DocumentStatus } from "@/lib/types";
+
+export type BillTabId = "check" | "send" | "done" | "discarded";
+
+export interface StatusInfo<Tab> {
+  /** The word shown to staff. */
+  label: string;
+  /** One plain sentence saying what it means and what happens next. */
+  explanation: string;
+  /** Class to put beside `pill`: <span className={`pill ${pill}`}>. */
+  pill: string;
+  /** Which inbox tab lists it. */
+  tab: Tab;
+}
+
+export const BILL_STATUS: Record<BillStatus, StatusInfo<BillTabId>> = {
+  needs_review: {
+    label: "To check",
+    explanation: "Read from the document and waiting for a person to check it against the original.",
+    pill: "pill-to-check",
+    tab: "check",
+  },
+  approved: {
+    label: "Ready to send",
+    explanation: "Checked and approved. It goes into Reckon the next time bills are sent.",
+    pill: "pill-ready",
+    tab: "send",
+  },
+  posting: {
+    label: "Sending",
+    explanation: "On its way to Reckon now. This can take a few minutes; the page updates by itself.",
+    pill: "pill-sending",
+    tab: "send",
+  },
+  posted: {
+    label: "In Reckon",
+    explanation: "Created in Reckon as a Bill. Nothing more to do here.",
+    pill: "pill-in-reckon",
+    tab: "done",
+  },
+  post_failed: {
+    label: "Not sent",
+    explanation: "Reckon did not create this bill. Read the reason, fix it, then send it again.",
+    pill: "pill-not-sent",
+    tab: "send",
+  },
+  post_unknown: {
+    label: "Checking with Reckon",
+    explanation: "It was sent but Reckon has not confirmed it yet. The app is checking Reckon and will not send it twice.",
+    pill: "pill-checking",
+    tab: "send",
+  },
+  discarded: {
+    label: "Discarded",
+    explanation: "Thrown out by a person. It will not go to Reckon unless it is restored.",
+    pill: "pill-discarded",
+    tab: "discarded",
+  },
+};
+
+/** Every bill status in the order a bill normally moves through them. */
+export const BILL_STATUS_ORDER: BillStatus[] = ["needs_review", "approved", "posting", "post_unknown", "post_failed", "posted", "discarded"];
+
+export interface BillTab {
+  id: BillTabId;
+  label: string;
+  /** One line under the tab strip, or for an empty list. */
+  explanation: string;
+  /** The statuses listed under this tab, in the order to show them (what needs attention first). */
+  statuses: BillStatus[];
+}
+
+/** The inbox tabs, in order. "check" is the default tab. */
+export const BILL_TABS: BillTab[] = [
+  { id: "check", label: "To check", explanation: "Bills read from documents, waiting for a person to check them.", statuses: ["needs_review"] },
+  { id: "send", label: "To send", explanation: "Bills that have been checked and are ready for, or on their way to, Reckon.", statuses: ["post_failed", "post_unknown", "posting", "approved"] },
+  { id: "done", label: "In Reckon", explanation: "Bills that have been created in Reckon.", statuses: ["posted"] },
+  { id: "discarded", label: "Discarded", explanation: "Bills that were thrown out. They can be restored.", statuses: ["discarded"] },
+];
+
+export const DEFAULT_BILL_TAB: BillTabId = "check";
+
+export function isBillTabId(v: string | null | undefined): v is BillTabId {
+  return v === "check" || v === "send" || v === "done" || v === "discarded";
+}
+
+/** The tab for a `?tab=` value from the address bar; anything unknown falls back to the default tab. */
+export function billTab(id: string | null | undefined): BillTab {
+  const wanted = isBillTabId(id) ? id : DEFAULT_BILL_TAB;
+  return BILL_TABS.find((t) => t.id === wanted) ?? BILL_TABS[0];
+}
+
+export function tabForStatus(status: BillStatus): BillTabId {
+  return BILL_STATUS[status].tab;
+}
+
+/** Adds up the per-status counts (BillsResponse.counts, Repo.countBillsByStatus) for one tab. */
+export function countForTab(counts: Partial<Record<BillStatus, number>> | null | undefined, tab: BillTabId): number {
+  if (!counts) return 0;
+  const t = BILL_TABS.find((x) => x.id === tab);
+  return t ? t.statuses.reduce((sum, s) => sum + (counts[s] ?? 0), 0) : 0;
+}
+
+/** With Reckon right now: the app keeps asking Reckon about these until they settle (see InFlightWatcher). */
+export const IN_FLIGHT_STATUSES: BillStatus[] = ["posting", "post_unknown"];
+
+/** The statuses in which a person may still change a bill's details and lines (the server refuses a save in any other). */
+export const EDITABLE_STATUSES: BillStatus[] = ["needs_review", "approved", "post_failed"];
+
+export function isInFlight(status: BillStatus): boolean {
+  return IN_FLIGHT_STATUSES.includes(status);
+}
+
+export function isEditable(status: BillStatus): boolean {
+  return EDITABLE_STATUSES.includes(status);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Documents (the original files)
+// ---------------------------------------------------------------------------------------------------------------------
+
+export const DOCUMENT_STATUS: Record<DocumentStatus, Omit<StatusInfo<never>, "tab">> = {
+  uploaded: {
+    label: "Waiting to be read",
+    explanation: "The file is stored and has not been read yet.",
+    pill: "pill-doc-uploaded",
+  },
+  reading: {
+    label: "Reading",
+    explanation: "The file is being read now. This usually takes under a minute.",
+    pill: "pill-doc-reading",
+  },
+  read: {
+    label: "Read",
+    explanation: "The file has been read and its bills are in the inbox.",
+    pill: "pill-doc-read",
+  },
+  no_bill: {
+    label: "Not an invoice",
+    explanation: "The file was read, but it is not an invoice or a credit note, so no bill was made from it.",
+    pill: "pill-doc-no-bill",
+  },
+  failed: {
+    label: "Could not be read",
+    explanation: "The file could not be read. Try reading it again, or remove it and add a clearer copy.",
+    pill: "pill-doc-failed",
+  },
+};
+
+/** Documents the app is working on right now. */
+export const DOCUMENT_IN_FLIGHT_STATUSES: DocumentStatus[] = ["reading"];

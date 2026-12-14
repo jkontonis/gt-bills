@@ -1,0 +1,559 @@
+/**
+ * Turns the AI reader's account of a document into a draft bill for a person to check.
+ *
+ * The lines produced here are stored exactly as they will later be sent to Reckon: an amount excluding GST and an
+ * explicit GST amount each. Two shapes are possible. "Summary" builds one or two lines from the document's totals
+ * (everything with GST, everything GST-free) coded to the supplier's usual account. "Lines" keeps one line per invoice
+ * line. Either way the aim is the same: the lines add up to the printed total, and their GST to the printed GST, to
+ * the cent. Where the reading cannot be made to add up, or does not say how a line is taxed, nothing is guessed:
+ * the gap is left visible for the reviewer and validation will not let the bill through until it is closed.
+ */
+import { normaliseAbn } from "@/lib/abn";
+import { resolveReaderDate } from "@/lib/dates";
+import type { ExtractedInvoice, ExtractedLine } from "@/lib/extract/types";
+import { dollarsToCents } from "@/lib/money";
+import { normaliseDescription } from "@/lib/text";
+import type { AppSettings, BillDocType, Cents, LineMode, NewBill, NewBillLine, RefData, SupplierLineRule, SupplierSettings } from "@/lib/types";
+import { findTaxCode, GST_RATE_PERCENT, gstAtRate, MAX_CENTS, rateFor, splitInclusive, spreadGst, taxableAmountForGst } from "./gst";
+
+export interface DeriveContext {
+  documentId: string | null;
+  createdBy: string | null;
+  supplierListId: string | null; // the matched Reckon supplier, if any (see matchSupplier)
+  refData: RefData;
+  settings: AppSettings;
+  supplierSettings: SupplierSettings | null; // what the app has learnt about that supplier
+  rules: SupplierLineRule[]; // that supplier's line-coding rules
+  today: string; // yyyy-mm-dd, Melbourne
+}
+
+/** What deriveLines needs. A full DeriveContext can be passed as it is. */
+export type DeriveLinesContext = Pick<DeriveContext, "supplierListId" | "refData" | "settings" | "supplierSettings" | "rules"> & Partial<DeriveContext>;
+
+/** Reckon's limit for a line memo / description. */
+const MAX_DESCRIPTION = 4095;
+
+const tidy = (s: unknown): string | null => {
+  if (typeof s !== "string") return null;
+  const t = s.replace(/\s+/g, " ").trim();
+  return t || null;
+};
+const digitsOnly = (s: unknown): string | null => (typeof s === "string" ? s.replace(/\D/g, "") || null : null);
+const sum = (xs: readonly Cents[]) => xs.reduce((a, b) => a + b, 0);
+
+/**
+ * The largest figure taken from a document: a hundred million dollars. Anything beyond it is a misreading (a barcode or
+ * a phone number in an amount column), and is treated as not read at all, so it shows up as a missing total or as
+ * lines that do not add up. Kept well inside what the GST arithmetic can hold, so nothing worked out here can overflow.
+ */
+const MAX_READ_CENTS: Cents = MAX_CENTS / 10;
+const believable = (v: Cents | null | undefined): Cents | null => (typeof v === "number" && Number.isSafeInteger(v) && Math.abs(v) <= MAX_READ_CENTS ? v : null);
+/** Dollars from the reading as whole cents; null when not shown, not an amount, or not a believable one. */
+const readCents = (v: unknown): Cents | null => believable(dollarsToCents(v as number | string | null | undefined));
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Header: what kind of document it is and its three totals
+// ---------------------------------------------------------------------------------------------------------------------
+interface Header {
+  docType: BillDocType;
+  subtotal: Cents | null;
+  gst: Cents | null;
+  total: Cents | null;
+  /** -1 when the line amounts are printed as negatives on a credit note and need turning over. */
+  lineSign: 1 | -1;
+}
+
+function readHeader(inv: ExtractedInvoice): Header {
+  let subtotal = readCents(inv.subtotal_ex_gst);
+  let gst = readCents(inv.gst_total);
+  let total = readCents(inv.total_inc_gst);
+  const lineSum = sum(readableLines(inv).map((l) => readCents(l.amount) ?? 0));
+
+  // A credit is a document the reader calls a credit note, or one whose total is printed as a negative.
+  // Credits are stored as positive amounts, whichever way round the supplier printed them.
+  const lead = [total, subtotal].find((v) => v !== null && v !== 0) ?? null;
+  const isCredit = inv.kind === "credit_note" || (lead !== null ? lead < 0 : lineSum < 0);
+  let lineSign: 1 | -1 = 1;
+  if (isCredit) {
+    const printed = { subtotal, gst, total };
+    subtotal = subtotal === null ? null : Math.abs(subtotal);
+    gst = gst === null ? null : Math.abs(gst);
+    total = total === null ? null : Math.abs(total);
+    // The bare amounts are right for nearly every credit note, whichever figures carry the minus sign. The exception
+    // is a credit whose GST runs the other way from its total (GST-free goods returned, less a taxable fee). When all
+    // three figures are printed and add up as printed but not as bare amounts, the signs mean something and are kept,
+    // turned over together when the total is printed as a negative.
+    if (printed.subtotal !== null && printed.gst !== null && printed.total !== null) {
+      const addsBare = subtotal! + gst! === total!;
+      const addsAsPrinted = printed.subtotal + printed.gst === printed.total;
+      if (!addsBare && addsAsPrinted) {
+        const turn = (v: Cents) => (printed.total! < 0 && v !== 0 ? -v : v);
+        subtotal = turn(printed.subtotal);
+        gst = turn(printed.gst);
+      }
+    }
+    if (lineSum < 0) lineSign = -1;
+  }
+
+  // When exactly one of the three is missing it follows from the other two. A negative answer would be nonsense, so it stays missing.
+  const missing = [subtotal, gst, total].filter((v) => v === null).length;
+  if (missing === 1) {
+    if (total === null) total = subtotal! + gst!;
+    else if (gst === null) gst = total - subtotal! >= 0 ? total - subtotal! : null;
+    else if (subtotal === null) subtotal = total - gst >= 0 ? total - gst : null;
+  }
+  return { docType: isCredit ? "credit" : "bill", subtotal, gst, total, lineSign };
+}
+
+function readableLines(inv: ExtractedInvoice): ExtractedLine[] {
+  return Array.isArray(inv.lines) ? inv.lines.filter((l): l is ExtractedLine => !!l && typeof l === "object") : [];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tax codes and coding
+// ---------------------------------------------------------------------------------------------------------------------
+interface Tax {
+  code: string | null; // null: the document does not say and nothing else settles it; the reviewer chooses
+  rate: number; // percent used for the arithmetic (0 while unresolved)
+  settled: boolean; // false when the code is missing or its rate is not known
+}
+const UNSETTLED: Tax = { code: null, rate: 0, settled: false };
+
+interface Coding {
+  gstRate: number; // the GST rate, from the GST tax code in Reckon (10 by law when Reckon has not said)
+  taxable(rule: SupplierLineRule | null): Tax;
+  gstFree(rule: SupplierLineRule | null): Tax;
+  supplierDefault: Tax | null; // the supplier's own default tax code, when one is set
+  hint(rule: SupplierLineRule | null): Tax | null; // how a remembered line was taxed last time
+  ruleFor(description: string): SupplierLineRule | null;
+  defaultAccount: string | null;
+  defaultClass: string | null;
+}
+
+function coding(ctx: DeriveLinesContext): Coding {
+  const codes = ctx.refData.taxCodes;
+  // settings for another supplier say nothing about this one
+  const supplier = ctx.supplierSettings && ctx.supplierListId && ctx.supplierSettings.supplier_list_id === ctx.supplierListId ? ctx.supplierSettings : null;
+  const rules = ctx.supplierListId ? ctx.rules.filter((r) => r.supplier_list_id === ctx.supplierListId) : [];
+
+  const known = rateFor(ctx.settings.gst_tax_code, codes);
+  const gstRate = known !== null && known > 0 ? known : GST_RATE_PERCENT;
+  const supplierCode = supplier?.default_tax_code?.trim() || null;
+
+  /**
+   * The first code on offer whose rate is the one the document calls for; the house code when none is.
+   * A remembered code that has since been made inactive in Reckon is passed over, not handed to the reviewer as an error.
+   */
+  const pick = (rate: number, rule: SupplierLineRule | null, house: string): Tax => {
+    for (const code of [rule?.tax_code, supplierCode]) {
+      if (code && rateFor(code, codes) === rate && findTaxCode(code, codes)?.is_active !== false) return { code, rate, settled: true };
+    }
+    return { code: house, rate, settled: true };
+  };
+
+  let supplierDefault: Tax | null = null;
+  if (supplierCode) {
+    const rate = rateFor(supplierCode, codes);
+    supplierDefault = rate === null ? { code: supplierCode, rate: 0, settled: false } : { code: supplierCode, rate, settled: true };
+  }
+
+  return {
+    gstRate,
+    taxable: (rule) => pick(gstRate, rule, ctx.settings.gst_tax_code),
+    gstFree: (rule) => pick(0, rule, ctx.settings.gst_free_tax_code),
+    supplierDefault,
+    hint: (rule) => {
+      const rate = rule?.tax_code ? rateFor(rule.tax_code, codes) : null;
+      return rule?.tax_code && rate !== null ? { code: rule.tax_code, rate, settled: true } : null;
+    },
+    ruleFor: (description) => {
+      const key = normaliseDescription(description);
+      if (key.length < 3) return null;
+      const hits = rules.filter((r) => r.match_text === key);
+      hits.sort((a, b) => b.uses - a.uses || (a.updated_at < b.updated_at ? 1 : -1));
+      return hits[0] ?? null;
+    },
+    defaultAccount: supplier?.default_account_list_id ?? null,
+    defaultClass: supplier?.default_class_list_id ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reading the lines
+// ---------------------------------------------------------------------------------------------------------------------
+interface RawLine {
+  description: string;
+  quantity: number | null;
+  unitPrice: number | null;
+  amount: Cents; // the printed amount, sign already turned for credits
+  printedGst: Cents | null; // GST printed against this line, when the document has a GST column
+  includesGst: boolean | null; // null: the reader could not tell
+  treatment: "taxable" | "gst_free" | "unknown";
+  rule: SupplierLineRule | null;
+}
+
+interface Reading {
+  raw: RawLine[];
+  ex: Cents[];
+  gst: Cents[];
+  tax: Tax[];
+  /** The lines add up to the printed total (and their GST to the printed GST) exactly. */
+  reconciled: boolean;
+  /** Every line has a tax code whose rate is known. */
+  settled: boolean;
+}
+
+function rawLines(inv: ExtractedInvoice, header: Header, c: Coding): RawLine[] {
+  const out: RawLine[] = [];
+  for (const l of readableLines(inv)) {
+    // a row with no amount is a heading or a note, not something to post; a real line that lost its amount shows up as lines not adding up
+    const printed = readCents(l.amount);
+    if (printed === null) continue;
+    const amount = printed === 0 ? 0 : printed * header.lineSign;
+    const gstRead = readCents(l.gst_amount);
+    const printedGst = gstRead === null ? null : gstRead === 0 ? 0 : gstRead * header.lineSign;
+
+    // GST printed against the line settles how it is taxed, whatever else the reading says
+    let treatment: RawLine["treatment"] = l.gst_treatment === "taxable" || l.gst_treatment === "gst_free" ? l.gst_treatment : "unknown";
+    if (printedGst !== null && printedGst !== 0) treatment = "taxable";
+    else if (printedGst === 0 && treatment === "unknown") treatment = "gst_free";
+
+    let quantity = typeof l.quantity === "number" && Number.isFinite(l.quantity) ? l.quantity : null;
+    let unitPrice = typeof l.unit_price === "number" && Number.isFinite(l.unit_price) ? l.unit_price : null;
+    if (header.lineSign === -1) {
+      // a credit printed as "-5 x 10.00" or "5 x -10.00": turn over whichever one carries the minus
+      if (quantity !== null && quantity < 0) quantity = -quantity;
+      else if (unitPrice !== null && unitPrice < 0) unitPrice = -unitPrice;
+    }
+
+    const description = (tidy(l.description) ?? tidy(l.product_code) ?? "").slice(0, MAX_DESCRIPTION);
+    out.push({
+      description,
+      quantity,
+      unitPrice,
+      amount,
+      printedGst,
+      includesGst: typeof l.amount_includes_gst === "boolean" ? l.amount_includes_gst : null,
+      treatment,
+      rule: c.ruleFor(description),
+    });
+  }
+  return out;
+}
+
+interface Attempt {
+  ex: Cents[];
+  gst: Cents[];
+  residual: Cents; // printed GST minus the lines' GST, when it could not be spread
+  rounding: boolean; // the GST difference before spreading is no more than rounding can explain
+  totalOk: boolean | null; // the lines add up to the printed total (null: there is no total to test against)
+  gap: number; // how far the lines are from the printed total, for choosing the least bad reading
+}
+
+/** Works the lines out one way (each line's tax, and whether its amount includes GST) and tests it against the totals. */
+function attempt(raw: RawLine[], tax: Tax[], includes: boolean[], header: Header): Attempt {
+  const base: Cents[] = [];
+  const eligible: boolean[] = [];
+  raw.forEach((l, i) => {
+    const rate = tax[i].rate;
+    if (rate <= 0) base.push(0);
+    else if (l.printedGst !== null) base.push(l.printedGst);
+    else base.push(includes[i] ? splitInclusive(l.amount, rate).gst : gstAtRate(l.amount, rate));
+    eligible.push(rate > 0 && l.amount !== 0);
+  });
+
+  const count = eligible.filter(Boolean).length;
+  const before = header.gst === null ? 0 : header.gst - sum(base);
+  const { gst, residual } = spreadGst(
+    base,
+    raw.map((l) => l.amount),
+    eligible,
+    header.gst,
+  );
+  // a line printed including GST keeps its printed amount: a cent moved onto its GST comes off its ex-GST amount
+  const ex = raw.map((l, i) => (includes[i] ? l.amount - gst[i] : l.amount));
+
+  const linesTotal = sum(ex) + sum(gst);
+  let totalOk: boolean | null = null;
+  let gap = 0;
+  if (header.total !== null) {
+    totalOk = linesTotal === header.total;
+    gap = Math.abs(linesTotal - header.total);
+  } else if (header.subtotal !== null) {
+    totalOk = sum(ex) === header.subtotal;
+    gap = Math.abs(sum(ex) - header.subtotal);
+  }
+  // each line's GST is within half a cent of exact, and so is the printed total: anything beyond that is not rounding
+  return { ex, gst, residual, rounding: Math.abs(before) <= Math.floor((count + 1) / 2), totalOk, gap };
+}
+
+function readLines(inv: ExtractedInvoice, header: Header, c: Coding): Reading {
+  const raw = rawLines(inv, header, c);
+  if (!raw.length) return { raw, ex: [], gst: [], tax: [], reconciled: false, settled: false };
+
+  const unknown = raw.map((l) => l.treatment === "unknown");
+  const anyUnknown = unknown.some(Boolean);
+  const anyHint = raw.some((l, i) => unknown[i] && c.hint(l.rule) !== null);
+
+  /** Tax for every line, given a way of settling the lines the document says nothing about. */
+  const taxWith = (forUnknown: (l: RawLine) => Tax): Tax[] =>
+    raw.map((l, i) => (unknown[i] ? forUnknown(l) : l.treatment === "taxable" ? c.taxable(l.rule) : c.gstFree(l.rule)));
+
+  // Ways to settle the unknown lines, most trusted first. `assumed` ones are accepted only when the GST they
+  // produce matches the printed GST to within rounding; `fallback` is what is used when nothing adds up.
+  interface Plan {
+    tax: Tax[];
+    assumed: boolean;
+  }
+  const plans: Plan[] = [];
+  let fallback: Tax[];
+  if (!anyUnknown) {
+    fallback = taxWith(() => UNSETTLED);
+    plans.push({ tax: fallback, assumed: false });
+  } else if (c.supplierDefault) {
+    // the supplier has a default tax code: unknown lines take it, unless a remembered line says otherwise and that adds up
+    const byDefault = c.supplierDefault;
+    fallback = taxWith(() => byDefault);
+    if (anyHint && byDefault.settled) plans.push({ tax: taxWith((l) => c.hint(l.rule) ?? byDefault), assumed: true });
+    plans.push({ tax: fallback, assumed: false });
+  } else {
+    fallback = taxWith(() => UNSETTLED);
+    if (header.gst !== null) {
+      if (anyHint) {
+        plans.push({ tax: taxWith((l) => c.hint(l.rule) ?? c.taxable(l.rule)), assumed: true });
+        plans.push({ tax: taxWith((l) => c.hint(l.rule) ?? c.gstFree(l.rule)), assumed: true });
+      }
+      plans.push({ tax: taxWith((l) => c.taxable(l.rule)), assumed: true });
+      plans.push({ tax: taxWith((l) => c.gstFree(l.rule)), assumed: true });
+    }
+    // with no GST printed there is nothing to test an assumption against, so the lines stay unsettled
+    plans.push({ tax: fallback, assumed: false });
+  }
+
+  // Whether each printed amount includes GST: as the reader says, and where it does not say, whichever way adds up.
+  const anyUnsaid = raw.some((l) => l.includesGst === null);
+  const asRead = (unsaid: boolean) => raw.map((l) => (l.includesGst === null ? unsaid : l.includesGst));
+  const includesOptions: boolean[][] = anyUnsaid ? [asRead(false), asRead(true)] : [asRead(false)];
+  const sameAs = (a: boolean[]) => includesOptions.some((b) => b.every((v, i) => v === a[i]));
+
+  const accept = (tax: Tax[], a: Attempt): Reading => ({ raw, ex: a.ex, gst: a.gst, tax, reconciled: true, settled: tax.every((t) => t.settled) });
+  const good = (a: Attempt, strict: boolean) => a.totalOk === true && a.residual === 0 && (!strict || a.rounding);
+
+  for (const plan of plans) {
+    for (const includes of includesOptions) {
+      const a = attempt(raw, plan.tax, includes, header);
+      if (good(a, plan.assumed)) return accept(plan.tax, a);
+    }
+  }
+
+  // Nothing adds up as read. The reader's "includes GST" flag is the likeliest thing to be wrong, so the other
+  // reading is tried for all lines at once, and taken only when it matches the printed total and GST exactly.
+  for (const plan of plans) {
+    for (const includes of [raw.map(() => false), raw.map(() => true)]) {
+      if (sameAs(includes)) continue;
+      const a = attempt(raw, plan.tax, includes, header);
+      if (good(a, true)) return accept(plan.tax, a);
+    }
+  }
+
+  // Still nothing: keep the reading that comes closest and leave the difference for the reviewer to see.
+  let best: Attempt | null = null;
+  for (const includes of includesOptions) {
+    const a = attempt(raw, fallback, includes, header);
+    if (best === null || a.gap < best.gap) best = a;
+  }
+  return { raw, ex: best!.ex, gst: best!.gst, tax: fallback, reconciled: false, settled: fallback.every((t) => t.settled) };
+}
+
+function toBillLines(reading: Reading, c: Coding): NewBillLine[] {
+  return reading.raw.map((l, i) => {
+    const rule = l.rule;
+    const toItem = rule?.target === "item" && !!rule.item_list_id;
+    const account = rule?.target === "account" && rule.account_list_id ? rule.account_list_id : c.defaultAccount;
+    return {
+      position: i,
+      description: l.description,
+      quantity: l.quantity,
+      unit_price: l.unitPrice,
+      amount_ex_cents: reading.ex[i],
+      gst_cents: reading.gst[i],
+      tax_code: reading.tax[i].code,
+      target: toItem ? "item" : "account",
+      account_list_id: toItem ? null : account,
+      item_list_id: toItem ? rule!.item_list_id : null,
+      class_list_id: rule?.class_list_id ?? c.defaultClass,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Summary lines
+// ---------------------------------------------------------------------------------------------------------------------
+export interface SummaryInput {
+  docType: BillDocType;
+  refNumber: string | null; // goes into the line descriptions ("Invoice 12345: ...")
+  totalCents: Cents | null; // including GST, positive
+  gstCents: Cents | null; // null when the document does not state its GST
+  /**
+   * The amount excluding GST that carries the GST, when it is known from the invoice lines. Leave it out (or null) to
+   * have the split worked out from the GST total.
+   */
+  taxableExCents?: Cents | null;
+}
+
+/**
+ * Builds the one or two lines of a "summary" bill from its totals, so that they add up to the total and their GST is
+ * the stated GST, exactly. One line when everything carries GST or nothing does; two when the document is mixed.
+ * The lines are coded to the supplier's usual account. Returns no lines when there is no total to build from (none
+ * given, or a figure no bill could be for).
+ *
+ * The screen can call this again when a person corrects the total or the GST of a summary bill.
+ */
+export function summaryLines(input: SummaryInput, ctx: DeriveLinesContext): NewBillLine[] {
+  const c = coding(ctx);
+  const total = believable(input.totalCents);
+  if (total === null) return [];
+  const gst = believable(input.gstCents);
+
+  const label = `${input.docType === "credit" ? "Credit note" : "Invoice"}${input.refNumber ? ` ${input.refNumber}` : ""}: goods and services`;
+  const line = (suffix: string, ex: Cents, gstCents: Cents, tax: Tax): NewBillLine => ({
+    position: 0,
+    description: `${label}${suffix}`.slice(0, MAX_DESCRIPTION),
+    quantity: null,
+    unit_price: null,
+    amount_ex_cents: ex,
+    gst_cents: gstCents,
+    tax_code: tax.code,
+    target: "account",
+    account_list_id: c.defaultAccount,
+    item_list_id: null,
+    class_list_id: c.defaultClass,
+  });
+  const withGst = (ex: Cents, g: Cents) => line(" with GST", ex, g, c.taxable(null));
+  const gstFree = (ex: Cents) => line(" GST-free", ex, 0, c.gstFree(null));
+  const number = (lines: NewBillLine[]) => lines.map((l, i) => ({ ...l, position: i }));
+
+  if (gst === null) {
+    // The document does not state its GST. The supplier's default tax code decides if there is one; otherwise the
+    // reviewer does, and until then the whole total sits on one line with no tax code.
+    const byDefault = c.supplierDefault;
+    if (byDefault && byDefault.settled) {
+      const split = splitInclusive(total, byDefault.rate);
+      return [line(byDefault.rate > 0 ? " with GST" : " GST-free", split.ex, split.gst, byDefault)];
+    }
+    return [line("", total, 0, byDefault ?? UNSETTLED)];
+  }
+
+  const ex = total - gst; // everything excluding GST
+  if (gst === 0) return [gstFree(ex)];
+
+  let taxableEx: Cents;
+  const givenTaxableEx = believable(input.taxableExCents);
+  if (givenTaxableEx !== null) {
+    taxableEx = givenTaxableEx;
+  } else {
+    // No lines to go by. GST within two cents of the rate on the whole amount means the whole amount is taxable
+    // (a GST-free part of a few cents is not a thing). Otherwise the GST says how much of it was taxable.
+    if (Math.abs(gst - gstAtRate(ex, c.gstRate)) <= 2) return [withGst(ex, gst)];
+    taxableEx = taxableAmountForGst(gst, c.gstRate);
+    // More GST than the rate allows on the whole amount cannot be split. It goes on one line as printed and
+    // validation points out that the GST does not fit the tax code.
+    if (ex - taxableEx < 0) return [withGst(ex, gst)];
+  }
+  const freeEx = ex - taxableEx;
+  if (freeEx === 0) return [withGst(ex, gst)];
+  return number([withGst(taxableEx, gst), gstFree(freeEx)]);
+}
+
+function summaryFromReading(inv: ExtractedInvoice, header: Header, ctx: DeriveLinesContext): NewBillLine[] {
+  const c = coding(ctx);
+  const input: SummaryInput = { docType: header.docType, refNumber: tidy(inv.invoice_number), totalCents: header.total, gstCents: header.gst };
+  if (header.total === null) return [];
+
+  // When the invoice lines add up and every one has a settled tax treatment, they say exactly how much carries GST.
+  const reading = readLines(inv, header, c);
+  const usable = reading.reconciled && reading.settled && reading.tax.every((t) => t.rate === 0 || t.rate === c.gstRate);
+  if (usable) {
+    const taxableEx = sum(reading.ex.filter((_, i) => reading.tax[i].rate > 0));
+    const lineGst = sum(reading.gst);
+    // with no GST printed, the GST worked out from the lines stands in for it (the bill itself still records "not stated")
+    if (header.gst === null && lineGst === 0) return summaryLines({ ...input, gstCents: 0 }, ctx);
+    return summaryLines({ ...input, gstCents: header.gst ?? lineGst, taxableExCents: taxableEx }, ctx);
+  }
+  return summaryLines(input, ctx);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The bill lines for a reading, in the given mode. Used when a bill is first made and again whenever a person switches
+ * between "summary" and "lines" (the reading is kept on the bill for exactly this).
+ * "lines" gives no lines when the reading has none with an amount; "summary" gives none when there is no total.
+ */
+export function deriveLines(inv: ExtractedInvoice, mode: LineMode, ctx: DeriveLinesContext): NewBillLine[] {
+  // a bill with no reading stored (the column is nullable) has nothing to derive from
+  if (!inv || typeof inv !== "object") return [];
+  const header = readHeader(inv);
+  if (mode === "summary") return summaryFromReading(inv, header, ctx);
+  const c = coding(ctx);
+  return toBillLines(readLines(inv, header, c), c);
+}
+
+/**
+ * A draft bill, with its lines, from one invoice or credit note in the reader's output. Nothing is saved here.
+ * Throws for a document the reader says is not an invoice or credit note: those never become bills.
+ */
+export function deriveBill(inv: ExtractedInvoice, ctx: DeriveContext): { bill: NewBill; lines: NewBillLine[] } {
+  if (!inv || typeof inv !== "object" || (inv.kind !== "invoice" && inv.kind !== "credit_note")) {
+    throw new Error("Only an invoice or a credit note can be turned into a bill. This document was read as something else.");
+  }
+  const header = readHeader(inv);
+  const supplier = ctx.supplierSettings && ctx.supplierListId && ctx.supplierSettings.supplier_list_id === ctx.supplierListId ? ctx.supplierSettings : null;
+
+  let mode: LineMode = supplier?.line_mode === "lines" ? "lines" : "summary";
+  let lines = deriveLines(inv, mode, ctx);
+  if (mode === "lines" && lines.length === 0) {
+    // nothing readable line by line: fall back to the totals rather than hand the reviewer an empty bill
+    mode = "summary";
+    lines = deriveLines(inv, mode, ctx);
+  }
+
+  const invoiceNumber = tidy(inv.invoice_number);
+  const bill: NewBill = {
+    document_id: ctx.documentId,
+    doc_type: header.docType,
+    status: "needs_review",
+    supplier_list_id: ctx.supplierListId,
+    supplier_name_printed: tidy(inv.supplier_name),
+    supplier_abn_printed: normaliseAbn(inv.supplier_abn),
+    invoice_number: invoiceNumber,
+    ref_number: invoiceNumber, // not shortened here: an over-long number is for a person to shorten, knowingly
+    invoice_date: resolveReaderDate(inv.invoice_date_printed, inv.invoice_date, ctx.today),
+    due_date: resolveReaderDate(inv.due_date_printed, inv.due_date, ctx.today),
+    po_number: tidy(inv.po_number),
+    memo: null,
+    subtotal_cents: header.subtotal,
+    gst_cents: header.gst,
+    total_cents: header.total,
+    line_mode: mode,
+    page_from: Number.isInteger(inv.page_from) ? inv.page_from : null,
+    page_to: Number.isInteger(inv.page_to) ? inv.page_to : null,
+    extraction: inv,
+    reader_note: tidy(inv.note),
+    confidence: inv.confidence === "high" || inv.confidence === "medium" || inv.confidence === "low" ? inv.confidence : null,
+    bank_bsb_printed: digitsOnly(inv.bank_bsb),
+    bank_account_printed: digitsOnly(inv.bank_account),
+    acknowledged_warnings: [],
+    approved_by: null,
+    approved_at: null,
+    posted_by: null,
+    posted_at: null,
+    reckon_txn_id: null,
+    reckon_total_cents: null,
+    post_error: null,
+    discard_reason: null,
+    created_by: ctx.createdBy,
+  };
+  return { bill, lines };
+}

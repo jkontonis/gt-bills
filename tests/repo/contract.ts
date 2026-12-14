@@ -1,0 +1,1551 @@
+/**
+ * What every implementation of the Repo (src/lib/repo/types.ts) must do. One suite, run against each of them:
+ *
+ *   tests/repo/memory.test.ts      the in-memory Repo
+ *   tests/repo/supabase.test.ts    the Supabase Repo, against a real database (skipped unless one is configured)
+ *
+ * `makeRepo` is called before every test and must hand back a Repo over an EMPTY store: no documents, bills,
+ * attempts, log entries, reference data, supplier knowledge, locks or events, and the settings and the connection
+ * as they are on a new database. (The Supabase run wipes its test database to get there.)
+ *
+ * Nothing here looks inside an implementation. Timestamps are compared as moments, not as text, because the two
+ * implementations write them differently (2026-12-14T02:00:00.000Z and 2026-12-14T02:00:00+00:00).
+ */
+import { beforeEach, describe, expect, it } from "vitest";
+import { BillNotEditableError, NotFoundError, RepoInputError } from "@/lib/repo/errors";
+import { StaleVersionError, type NewDocument, type Repo } from "@/lib/repo/types";
+import type { AttemptOutcome, BillStatus, NewBill, NewBillLine, PostAttempt, ReckonSupplier } from "@/lib/types";
+
+export interface ContractOptions {
+  /**
+   * Adds a person to the staff list the Repo takes names from and returns their staff id. The Repo interface has no
+   * way to add staff (admins do that in the app), so each test file supplies its own. Without it, the few tests that
+   * need a real staff member are skipped.
+   */
+  addStaff?: (fullName: string) => Promise<string> | string;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** An id in the right shape that no row has. */
+const MISSING = "99999999-9999-4999-8999-999999999999";
+/** What lib/crypto's encryptSecret writes: v1.<iv>.<tag>.<ciphertext>. */
+const ENCRYPTED = "v1.q83vEjRWeJA.ASNFZ4mrze8BI0VniavN7w.3q2-7w";
+const ENCRYPTED_2 = "v1.AAECAwQFBgcICQoL.ASNFZ4mrze8BI0VniavN7w.c2VjcmV0";
+
+const DOCUMENT_KEYS = [
+  "content_type", "created_at", "error", "file_name", "id", "kind_note", "read_at", "sha256", "size_bytes", "source",
+  "source_from", "source_ref", "status", "storage_path", "uploaded_by",
+];
+const BILL_KEYS = [
+  "acknowledged_warnings", "approved_at", "approved_by", "bank_account_printed", "bank_bsb_printed", "confidence", "created_at",
+  "created_by", "discard_reason", "doc_type", "document_id", "due_date", "extraction", "gst_cents", "id", "invoice_date",
+  "invoice_number", "line_mode", "memo", "page_from", "page_to", "po_number", "post_error", "posted_at", "posted_by",
+  "reader_note", "reckon_total_cents", "reckon_txn_id", "ref_number", "status", "subtotal_cents", "supplier_abn_printed",
+  "supplier_list_id", "supplier_name_printed", "total_cents", "updated_at", "version",
+];
+const LINE_KEYS = [
+  "account_list_id", "amount_ex_cents", "bill_id", "class_list_id", "description", "gst_cents", "id", "item_list_id", "position",
+  "quantity", "target", "tax_code", "unit_price",
+];
+const ATTEMPT_KEYS = [
+  "batch_id", "bill_id", "http_status", "id", "marker", "outcome", "request_id", "resolved_at", "started_at", "started_by",
+  "status_code", "status_message", "txn_id",
+];
+const LOG_KEYS = ["batch_id", "created_at", "duration_ms", "error", "http_status", "id", "purpose", "request_id", "request_xml", "response_xml"];
+const CONNECTION_KEYS = [
+  "access_token_enc", "access_token_expires_at", "company_name", "connected_at", "connected_by", "consecutive_errors", "file_password_enc",
+  "file_path", "file_username", "id", "last_error", "last_sync_at", "last_sync_error", "paused_until", "pending_request_id",
+  "pending_request_purpose", "pending_request_started_at", "refresh_token_enc", "refresh_token_obtained_at", "updated_at",
+];
+const ALL_STATUSES: BillStatus[] = ["needs_review", "approved", "posting", "posted", "post_failed", "post_unknown", "discarded"];
+
+let counter = 0;
+function unique(prefix: string): string {
+  counter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${counter}`;
+}
+
+function newDoc(overrides: Partial<NewDocument> = {}): NewDocument {
+  const tag = unique("doc");
+  return {
+    storage_path: `2026/12/${tag}.pdf`,
+    file_name: "invoice.pdf",
+    content_type: "application/pdf",
+    size_bytes: 1000,
+    sha256: tag,
+    source: "upload",
+    source_ref: null,
+    source_from: null,
+    uploaded_by: null,
+    ...overrides,
+  };
+}
+
+function newBill(overrides: Partial<NewBill> = {}): NewBill {
+  return {
+    document_id: null,
+    doc_type: "bill",
+    status: "needs_review",
+    supplier_list_id: null,
+    supplier_name_printed: null,
+    supplier_abn_printed: null,
+    invoice_number: null,
+    ref_number: null,
+    invoice_date: null,
+    due_date: null,
+    po_number: null,
+    memo: null,
+    subtotal_cents: null,
+    gst_cents: null,
+    total_cents: null,
+    line_mode: "summary",
+    page_from: null,
+    page_to: null,
+    extraction: null,
+    reader_note: null,
+    confidence: null,
+    bank_bsb_printed: null,
+    bank_account_printed: null,
+    acknowledged_warnings: [],
+    approved_by: null,
+    approved_at: null,
+    posted_by: null,
+    posted_at: null,
+    reckon_txn_id: null,
+    reckon_total_cents: null,
+    post_error: null,
+    discard_reason: null,
+    created_by: null,
+    ...overrides,
+  };
+}
+
+function newLine(position: number, overrides: Partial<NewBillLine> = {}): NewBillLine {
+  return {
+    position,
+    description: `Line ${position}`,
+    quantity: null,
+    unit_price: null,
+    amount_ex_cents: 1000,
+    gst_cents: 100,
+    tax_code: "NCG",
+    target: "account",
+    account_list_id: "A-1",
+    item_list_id: null,
+    class_list_id: null,
+    ...overrides,
+  };
+}
+
+function newAttempt(billId: string, overrides: Partial<Omit<PostAttempt, "id" | "started_at" | "resolved_at">> = {}) {
+  return {
+    bill_id: billId,
+    batch_id: "batch-1",
+    marker: unique("GTB"),
+    outcome: "sending" as AttemptOutcome,
+    request_id: null,
+    http_status: null,
+    status_code: null,
+    status_message: null,
+    txn_id: null,
+    started_by: null,
+    ...overrides,
+  };
+}
+
+function supplier(listId: string, name: string, overrides: Partial<Omit<ReckonSupplier, "synced_at">> = {}): Omit<ReckonSupplier, "synced_at"> {
+  return { list_id: listId, name, company_name: null, abn: null, terms_name: null, is_active: true, time_modified: null, ...overrides };
+}
+
+/** A timestamp as a moment in time. */
+function moment(iso: string | null): number {
+  expect(typeof iso).toBe("string");
+  const ms = Date.parse(iso as string);
+  expect(Number.isNaN(ms)).toBe(false);
+  return ms;
+}
+
+/** The store's clock and this machine's are the same clock, give or take. */
+function expectRecent(iso: string | null): void {
+  expect(Math.abs(moment(iso) - Date.now())).toBeLessThan(120_000);
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
+const sortedKeys = (row: object) => Object.keys(row).sort();
+
+export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Repo, options: ContractOptions = {}): void {
+  const withStaff = options.addStaff ? it : it.skip;
+  const addStaff = async (fullName: string) => {
+    if (!options.addStaff) throw new Error("this test needs options.addStaff");
+    return options.addStaff(fullName);
+  };
+
+  describe(`Repo contract: ${name}`, () => {
+    let repo: Repo;
+    beforeEach(async () => {
+      repo = await makeRepo();
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("documents", () => {
+      it("records a document and hands it back complete", async () => {
+        const doc = await repo.createDocument(
+          newDoc({
+            file_name: "Tax Invoice 1001.pdf",
+            size_bytes: 3_000_000_000,
+            source: "email",
+            source_ref: "<msg-1@example.test>",
+            source_from: "Accounts <accounts@acme.test>",
+          }),
+        );
+        expect(sortedKeys(doc)).toEqual(DOCUMENT_KEYS);
+        expect(doc.id).toMatch(UUID);
+        expect(doc).toMatchObject({
+          file_name: "Tax Invoice 1001.pdf",
+          content_type: "application/pdf",
+          size_bytes: 3_000_000_000,
+          source: "email",
+          source_ref: "<msg-1@example.test>",
+          source_from: "Accounts <accounts@acme.test>",
+          status: "uploaded",
+          error: null,
+          kind_note: null,
+          uploaded_by: null,
+          read_at: null,
+        });
+        expectRecent(doc.created_at);
+        expect(await repo.getDocument(doc.id)).toEqual(doc);
+      });
+
+      it("returns null for a document that is not there", async () => {
+        expect(await repo.getDocument(MISSING)).toBeNull();
+        expect(await repo.getDocument("not-an-id")).toBeNull();
+        expect(await repo.getDocument("")).toBeNull();
+        expect(await repo.findDocumentBySha("no-such-sha")).toBeNull();
+      });
+
+      it("finds a document by its SHA-256, and the first one when the same file was recorded twice", async () => {
+        const first = await repo.createDocument(newDoc({ sha256: "same-bytes" }));
+        await repo.createDocument(newDoc({ sha256: "other-bytes" }));
+        const again = await repo.createDocument(newDoc({ sha256: "same-bytes" }));
+        expect(again.id).not.toBe(first.id);
+        expect((await repo.findDocumentBySha("same-bytes"))?.id).toBe(first.id);
+        expect((await repo.findDocumentBySha("other-bytes"))?.sha256).toBe("other-bytes");
+      });
+
+      it("refuses a second document at the same storage path", async () => {
+        const doc = await repo.createDocument(newDoc());
+        await expect(repo.createDocument(newDoc({ storage_path: doc.storage_path }))).rejects.toMatchObject({ code: "23505" });
+        expect(await repo.listDocuments()).toHaveLength(1);
+      });
+
+      it("refuses a document that cannot be stored as it is", async () => {
+        const bad: Partial<Record<keyof NewDocument, unknown>>[] = [
+          { source: "fax" },
+          { size_bytes: -1 },
+          { size_bytes: 1.5 },
+          { size_bytes: Number.NaN },
+          { storage_path: "" },
+          { file_name: null },
+          { uploaded_by: "not-an-id" },
+        ];
+        for (const overrides of bad) {
+          await expect(repo.createDocument(newDoc(overrides as Partial<NewDocument>))).rejects.toBeInstanceOf(RepoInputError);
+        }
+        expect(await repo.listDocuments()).toEqual([]);
+      });
+
+      it("updates only what the patch names", async () => {
+        const doc = await repo.createDocument(newDoc());
+        const failed = await repo.updateDocument(doc.id, { status: "failed", error: "The file is password protected." });
+        expect(failed).toMatchObject({ id: doc.id, status: "failed", error: "The file is password protected.", kind_note: null, read_at: null });
+
+        const noBill = await repo.updateDocument(doc.id, { status: "no_bill", error: null, kind_note: "supplier statement", read_at: "2026-12-14T02:03:04.000Z" });
+        expect(noBill).toMatchObject({ status: "no_bill", error: null, kind_note: "supplier statement", file_name: doc.file_name, sha256: doc.sha256 });
+        expect(moment(noBill.read_at)).toBe(Date.parse("2026-12-14T02:03:04.000Z"));
+        expect(moment(noBill.created_at)).toBe(moment(doc.created_at));
+        expect(await repo.getDocument(doc.id)).toEqual(noBill);
+
+        // undefined means "leave it alone", exactly like a key that is not there
+        const same = await repo.updateDocument(doc.id, { status: undefined, kind_note: undefined });
+        expect(same).toEqual(noBill);
+        expect(await repo.updateDocument(doc.id, {})).toEqual(noBill);
+      });
+
+      it("ignores anything in a patch that is not a patchable column", async () => {
+        const doc = await repo.createDocument(newDoc());
+        const patch = { status: "read", file_name: "renamed.pdf", sha256: "forged", id: MISSING } as unknown as { status: "read" };
+        const updated = await repo.updateDocument(doc.id, patch);
+        expect(updated).toMatchObject({ id: doc.id, status: "read", file_name: doc.file_name, sha256: doc.sha256 });
+      });
+
+      it("refuses a bad patch and an update to a document that is not there", async () => {
+        const doc = await repo.createDocument(newDoc());
+        await expect(repo.updateDocument(doc.id, { status: "done" as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.updateDocument(doc.id, { read_at: "14/12/2026" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.updateDocument(doc.id, { read_at: "2026-12-14T02:03:04" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.updateDocument(MISSING, { status: "read" })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(repo.updateDocument("not-an-id", { status: "read" })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(repo.updateDocument(MISSING, {})).rejects.toBeInstanceOf(NotFoundError);
+        expect((await repo.getDocument(doc.id))?.status).toBe("uploaded");
+      });
+
+      it("moves a document from one status to another only when it is where the caller thinks it is", async () => {
+        const doc = await repo.createDocument(newDoc());
+        const reading = await repo.transitionDocument(doc.id, ["uploaded", "failed"], "reading");
+        expect(reading).toMatchObject({ id: doc.id, status: "reading" });
+        expect(await repo.transitionDocument(doc.id, ["uploaded", "failed"], "reading")).toBeNull();
+        expect((await repo.getDocument(doc.id))?.status).toBe("reading");
+        expect(await repo.transitionDocument(MISSING, ["uploaded"], "reading")).toBeNull();
+        expect(await repo.transitionDocument("not-an-id", ["uploaded"], "reading")).toBeNull();
+        expect(await repo.transitionDocument(doc.id, [], "read")).toBeNull();
+        await expect(repo.transitionDocument(doc.id, ["reading"], "finished" as never)).rejects.toBeInstanceOf(RepoInputError);
+        expect((await repo.getDocument(doc.id))?.status).toBe("reading");
+      });
+
+      it("lets exactly one of several readers take a document", async () => {
+        const doc = await repo.createDocument(newDoc());
+        const results = await Promise.all(Array.from({ length: 6 }, () => repo.transitionDocument(doc.id, ["uploaded"], "reading")));
+        expect(results.filter((r) => r !== null)).toHaveLength(1);
+        expect(results.find((r) => r !== null)).toMatchObject({ id: doc.id, status: "reading" });
+      });
+
+      it("lists documents newest first, by status and up to a limit", async () => {
+        const a = await repo.createDocument(newDoc());
+        const b = await repo.createDocument(newDoc());
+        const c = await repo.createDocument(newDoc());
+        await repo.updateDocument(b.id, { status: "failed", error: "unreadable" });
+        expect(ids(await repo.listDocuments())).toEqual([c.id, b.id, a.id]);
+        expect(ids(await repo.listDocuments({}))).toEqual([c.id, b.id, a.id]);
+        expect(ids(await repo.listDocuments({ status: ["uploaded"] }))).toEqual([c.id, a.id]);
+        expect(ids(await repo.listDocuments({ status: ["failed", "reading"] }))).toEqual([b.id]);
+        expect(await repo.listDocuments({ status: [] })).toEqual([]);
+        expect(ids(await repo.listDocuments({ limit: 2 }))).toEqual([c.id, b.id]);
+        expect(ids(await repo.listDocuments({ status: ["uploaded"], limit: 1 }))).toEqual([c.id]);
+        expect(await repo.listDocuments({ limit: 0 })).toEqual([]);
+        expect((await repo.listDocuments())[1]).toEqual(await repo.getDocument(b.id));
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: creating and reading", () => {
+      it("creates a bill with its lines and hands it back complete", async () => {
+        const doc = await repo.createDocument(newDoc());
+        const extraction = { supplier: { name: "Bob's Bins & Co", abn: null }, lines: [{ description: "Bin hire", amount: 12.5, tags: ["a", "b"] }], pages: 2, ok: true };
+        const bill = await repo.createBill(
+          newBill({
+            document_id: doc.id,
+            doc_type: "credit",
+            supplier_list_id: "S-1",
+            supplier_name_printed: "Bob's Bins & Co",
+            supplier_abn_printed: "12345678901",
+            invoice_number: "CN-77",
+            ref_number: "CN-77",
+            invoice_date: "2026-11-30",
+            due_date: "2026-12-31",
+            po_number: "PO 4411",
+            memo: "Returned bins",
+            subtotal_cents: 123_456_789_012,
+            gst_cents: 0,
+            total_cents: 123_456_789_012,
+            line_mode: "lines",
+            page_from: 2,
+            page_to: 3,
+            extraction,
+            reader_note: "Handwritten total",
+            confidence: "low",
+            bank_bsb_printed: "063000",
+            bank_account_printed: "12345678",
+            acknowledged_warnings: ["total_mismatch", "new_bank_details"],
+          }),
+          [
+            newLine(1, { description: "Second", quantity: 2.5, unit_price: 1.23456, amount_ex_cents: -309, gst_cents: 0, tax_code: "NCF", target: "item", account_list_id: null, item_list_id: "I-1" }),
+            newLine(0, { description: "First", amount_ex_cents: 123_456_789_321, gst_cents: 0, tax_code: null, class_list_id: "C-1" }),
+          ],
+        );
+
+        expect(sortedKeys(bill)).toEqual([...BILL_KEYS, "lines"].sort());
+        expect(bill.id).toMatch(UUID);
+        expect(bill).toMatchObject({
+          document_id: doc.id,
+          doc_type: "credit",
+          status: "needs_review",
+          version: 1,
+          supplier_list_id: "S-1",
+          supplier_name_printed: "Bob's Bins & Co",
+          supplier_abn_printed: "12345678901",
+          invoice_number: "CN-77",
+          ref_number: "CN-77",
+          invoice_date: "2026-11-30",
+          due_date: "2026-12-31",
+          po_number: "PO 4411",
+          memo: "Returned bins",
+          subtotal_cents: 123_456_789_012,
+          gst_cents: 0,
+          total_cents: 123_456_789_012,
+          line_mode: "lines",
+          page_from: 2,
+          page_to: 3,
+          reader_note: "Handwritten total",
+          confidence: "low",
+          bank_bsb_printed: "063000",
+          bank_account_printed: "12345678",
+          acknowledged_warnings: ["total_mismatch", "new_bank_details"],
+          approved_by: null,
+          approved_at: null,
+          posted_by: null,
+          posted_at: null,
+          reckon_txn_id: null,
+          reckon_total_cents: null,
+          post_error: null,
+          discard_reason: null,
+          created_by: null,
+        });
+        expect(bill.extraction).toEqual(extraction);
+        expectRecent(bill.created_at);
+        expect(moment(bill.updated_at)).toBe(moment(bill.created_at));
+
+        expect(bill.lines).toHaveLength(2);
+        expect(sortedKeys(bill.lines[0])).toEqual(LINE_KEYS);
+        expect(bill.lines.map((l) => l.position)).toEqual([0, 1]);
+        expect(bill.lines[0]).toMatchObject({ bill_id: bill.id, description: "First", quantity: null, unit_price: null, amount_ex_cents: 123_456_789_321, gst_cents: 0, tax_code: null, target: "account", account_list_id: "A-1", item_list_id: null, class_list_id: "C-1" });
+        expect(bill.lines[1]).toMatchObject({ bill_id: bill.id, description: "Second", quantity: 2.5, unit_price: 1.23456, amount_ex_cents: -309, gst_cents: 0, tax_code: "NCF", target: "item", account_list_id: null, item_list_id: "I-1", class_list_id: null });
+        expect(bill.lines[0].id).toMatch(UUID);
+        expect(bill.lines[0].id).not.toBe(bill.lines[1].id);
+
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+      });
+
+      it("creates a bill with nothing filled in and no lines", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        expect(bill).toMatchObject({ version: 1, status: "needs_review", doc_type: "bill", line_mode: "summary", total_cents: null, invoice_date: null, extraction: null, acknowledged_warnings: [], lines: [] });
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+      });
+
+      it("gives its own id, version and timestamps whatever was sent", async () => {
+        const sneaky = { ...newBill({ memo: "sneaky" }), id: MISSING, version: 42, created_at: "2001-01-01T00:00:00Z", updated_at: "2001-01-01T00:00:00Z" };
+        const bill = await repo.createBill(sneaky, [{ ...newLine(0), id: MISSING, bill_id: MISSING } as NewBillLine]);
+        expect(bill.id).not.toBe(MISSING);
+        expect(bill.version).toBe(1);
+        expectRecent(bill.created_at);
+        expectRecent(bill.updated_at);
+        expect(bill.lines[0].id).not.toBe(MISSING);
+        expect(bill.lines[0].bill_id).toBe(bill.id);
+        expect(await repo.getBill(MISSING)).toBeNull();
+      });
+
+      it("keeps the timestamps and Reckon details a bill is created with", async () => {
+        const bill = await repo.createBill(
+          newBill({ status: "posted", approved_at: "2026-12-01T09:30:00+11:00", posted_at: "2026-12-01T22:45:10.250Z", reckon_txn_id: "1A2B-1700000000", reckon_total_cents: 11000 }),
+          [],
+        );
+        expect(bill.status).toBe("posted");
+        expect(moment(bill.approved_at)).toBe(Date.parse("2026-11-30T22:30:00Z"));
+        expect(moment(bill.posted_at)).toBe(Date.parse("2026-12-01T22:45:10.250Z"));
+        expect(bill).toMatchObject({ reckon_txn_id: "1A2B-1700000000", reckon_total_cents: 11000 });
+      });
+
+      it("returns null for a bill that is not there", async () => {
+        expect(await repo.getBill(MISSING)).toBeNull();
+        expect(await repo.getBill("not-an-id")).toBeNull();
+        expect(await repo.getBill("")).toBeNull();
+      });
+
+      it("finds a bill by its id whatever the case of the letters", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        expect((await repo.getBill(bill.id.toUpperCase()))?.id).toBe(bill.id);
+      });
+
+      it("refuses a bill that cannot be stored as it is, and creates nothing", async () => {
+        const badBills: Record<string, unknown>[] = [
+          { doc_type: "invoice" },
+          { status: "sent" },
+          { line_mode: "each" },
+          { confidence: "sure" },
+          { total_cents: 12.5 },
+          { total_cents: Number.NaN },
+          { gst_cents: "1000" },
+          { subtotal_cents: Number.MAX_SAFE_INTEGER + 2 },
+          { invoice_date: "31/12/2026" },
+          { invoice_date: "12/31/2026" },
+          { due_date: "2026-02-30" },
+          { approved_at: "yesterday" },
+          { acknowledged_warnings: null },
+          { acknowledged_warnings: "total_mismatch" },
+          { page_from: 1.5 },
+          { document_id: "not-an-id" },
+          { status: "posted" }, // posted means it is in Reckon: it must carry Reckon's transaction id
+          { status: "posted", reckon_txn_id: "" },
+        ];
+        for (const overrides of badBills) {
+          await expect(repo.createBill(newBill(overrides as Partial<NewBill>), [newLine(0)])).rejects.toBeInstanceOf(RepoInputError);
+        }
+        const badLines: Record<string, unknown>[][] = [
+          [newLine(0), newLine(0)] as never,
+          [{ position: -1 }],
+          [{ position: 0.5 }],
+          [{ target: "stock" }],
+          [{ amount_ex_cents: 10.5 }],
+          [{ amount_ex_cents: Number.NaN }],
+          [{ amount_ex_cents: null }],
+          [{ gst_cents: null }],
+          [{ description: null }],
+          [{ quantity: Number.POSITIVE_INFINITY }],
+        ];
+        for (const lines of badLines) {
+          const built = lines.map((l, i) => ({ ...newLine(i), ...l })) as NewBillLine[];
+          await expect(repo.createBill(newBill({ memo: "half" }), built)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.createBill(newBill(), "not a list" as never)).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.listBills()).toEqual([]);
+      });
+
+      it("refuses a bill for a document that does not exist", async () => {
+        await expect(repo.createBill(newBill({ document_id: MISSING }), [newLine(0)])).rejects.toMatchObject({ code: "23503" });
+        expect(await repo.listBills()).toEqual([]);
+      });
+
+      it("hands back copies: changing what was returned changes nothing stored", async () => {
+        const bill = await repo.createBill(newBill({ memo: "original", acknowledged_warnings: ["a"], extraction: { n: 1 } }), [newLine(0)]);
+        bill.memo = "changed";
+        bill.acknowledged_warnings.push("b");
+        (bill.extraction as { n: number }).n = 2;
+        bill.lines[0].amount_ex_cents = 999_999;
+        bill.lines.pop();
+        const again = await repo.getBill(bill.id);
+        expect(again).toMatchObject({ memo: "original", acknowledged_warnings: ["a"], extraction: { n: 1 } });
+        expect(again?.lines).toHaveLength(1);
+        expect(again?.lines[0].amount_ex_cents).toBe(1000);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: lists and counts", () => {
+      async function fourBills() {
+        await repo.syncSuppliers([supplier("S-1", "Acme Packaging Pty Ltd")], true);
+        const doc = await repo.createDocument(newDoc({ file_name: "acme-1001.pdf" }));
+        const seed = await repo.createBill(newBill({ document_id: doc.id, supplier_list_id: "S-1", supplier_name_printed: "ACME PACKAGING", invoice_number: "INV-1001", ref_number: "INV-1001", total_cents: 11000 }), [newLine(0), newLine(1)]);
+        const b2 = await repo.createBill(newBill({ status: "approved", supplier_list_id: "S-1", supplier_name_printed: "Acme", invoice_number: "A_50%", ref_number: "  inv-1001 " }), []);
+        const b3 = await repo.createBill(newBill({ status: "discarded", supplier_list_id: "S-1", supplier_name_printed: "Acme", invoice_number: "INV-1001", ref_number: "INV-1001" }), []);
+        const b4 = await repo.createBill(newBill({ supplier_list_id: "S-UNKNOWN", supplier_name_printed: "Zed Transport", invoice_number: "Z-9", ref_number: "INV-1001" }), []);
+        return { doc, seed, b2, b3, b4 };
+      }
+
+      it("lists bills newest first with the supplier's name and the document's file name", async () => {
+        const { seed, b2, b3, b4 } = await fourBills();
+        const list = await repo.listBills();
+        expect(ids(list)).toEqual([b4.id, b3.id, b2.id, seed.id]);
+        expect(sortedKeys(list[3])).toEqual([...BILL_KEYS, "document_file_name", "supplier_name"].sort());
+        // the name in Reckon when the supplier is matched, the printed name otherwise
+        expect(list[3]).toMatchObject({ supplier_name: "Acme Packaging Pty Ltd", document_file_name: "acme-1001.pdf", total_cents: 11000, version: 1 });
+        expect(list[0]).toMatchObject({ supplier_name: "Zed Transport", document_file_name: null });
+        expect(ids(await repo.listBills({}))).toEqual([b4.id, b3.id, b2.id, seed.id]);
+        const { lines, ...withoutLines } = seed;
+        expect(lines).toHaveLength(2);
+        expect(list[3]).toEqual({ ...withoutLines, supplier_name: "Acme Packaging Pty Ltd", document_file_name: "acme-1001.pdf" });
+      });
+
+      it("shows no supplier name when there is neither a match nor a printed name", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        expect((await repo.listBills())[0]).toMatchObject({ id: bill.id, supplier_name: null, document_file_name: null });
+      });
+
+      it("filters by status and supplier", async () => {
+        const { seed, b2, b3, b4 } = await fourBills();
+        expect(ids(await repo.listBills({ status: ["needs_review"] }))).toEqual([b4.id, seed.id]);
+        expect(ids(await repo.listBills({ status: ["approved", "discarded"] }))).toEqual([b3.id, b2.id]);
+        expect(await repo.listBills({ status: [] })).toEqual([]);
+        expect(await repo.listBills({ status: ["posted"] })).toEqual([]);
+        expect(ids(await repo.listBills({ supplierListId: "S-1" }))).toEqual([b3.id, b2.id, seed.id]);
+        expect(ids(await repo.listBills({ status: ["needs_review"], supplierListId: "S-1" }))).toEqual([seed.id]);
+        expect(await repo.listBills({ supplierListId: "S-2" })).toEqual([]);
+        await expect(repo.listBills({ status: ["sent" as never] })).rejects.toBeInstanceOf(RepoInputError);
+      });
+
+      it("searches the supplier's name, the printed name and the invoice number as plain text", async () => {
+        const { seed, b2, b3, b4 } = await fourBills();
+        expect(ids(await repo.listBills({ search: "packaging pty" }))).toEqual([b3.id, b2.id, seed.id]);
+        expect(ids(await repo.listBills({ search: "ZED" }))).toEqual([b4.id]);
+        expect(ids(await repo.listBills({ search: "inv-10" }))).toEqual([b3.id, seed.id]);
+        expect(ids(await repo.listBills({ search: "  zed transport " }))).toEqual([b4.id]);
+        // % and _ are ordinary characters, not wildcards
+        expect(ids(await repo.listBills({ search: "_50%" }))).toEqual([b2.id]);
+        expect(ids(await repo.listBills({ search: "%" }))).toEqual([b2.id]);
+        expect(await repo.listBills({ search: "no such thing" })).toEqual([]);
+        expect(await repo.listBills({ search: "" })).toHaveLength(4);
+        expect(await repo.listBills({ search: "   " })).toHaveLength(4);
+        expect(ids(await repo.listBills({ search: "acme", status: ["approved"] }))).toEqual([b2.id]);
+      });
+
+      it("pages with limit and offset", async () => {
+        const { seed, b2, b3, b4 } = await fourBills();
+        expect(ids(await repo.listBills({ limit: 2 }))).toEqual([b4.id, b3.id]);
+        expect(ids(await repo.listBills({ limit: 2, offset: 1 }))).toEqual([b3.id, b2.id]);
+        expect(ids(await repo.listBills({ offset: 3 }))).toEqual([seed.id]);
+        expect(await repo.listBills({ offset: 10 })).toEqual([]);
+        expect(await repo.listBills({ limit: 0 })).toEqual([]);
+      });
+
+      it("counts bills by status, with a zero for every status that has none", async () => {
+        expect(await repo.countBillsByStatus()).toEqual({ needs_review: 0, approved: 0, posting: 0, posted: 0, post_failed: 0, post_unknown: 0, discarded: 0 });
+        await fourBills();
+        expect(await repo.countBillsByStatus()).toEqual({ needs_review: 2, approved: 1, posting: 0, posted: 0, post_failed: 0, post_unknown: 0, discarded: 1 });
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: saving a reviewer's edits", () => {
+      async function seedBill(overrides: Partial<NewBill> = {}) {
+        return repo.createBill(
+          newBill({ supplier_list_id: "S-1", supplier_name_printed: "ACME PACKAGING", invoice_number: "INV-1001", ref_number: "INV-1001", invoice_date: "2026-12-01", due_date: "2026-12-31", subtotal_cents: 10000, gst_cents: 1000, total_cents: 11000, line_mode: "lines", ...overrides }),
+          [newLine(0, { description: "Cartons", amount_ex_cents: 8500, gst_cents: 850 }), newLine(1, { description: "Freight", amount_ex_cents: 1500, gst_cents: 150 })],
+        );
+      }
+
+      it("applies the keys that are present, leaves the rest alone and moves the version on", async () => {
+        const bill = await seedBill();
+        const saved = await repo.saveBill(bill.id, 1, {
+          invoice_number: "INV-1001A",
+          ref_number: "INV-1001A",
+          due_date: null,
+          memo: "Checked",
+          total_cents: 11550,
+          doc_type: "credit",
+          line_mode: "summary",
+          acknowledged_warnings: ["total_mismatch"],
+          po_number: undefined,
+        });
+        expect(sortedKeys(saved)).toEqual([...BILL_KEYS, "lines"].sort());
+        expect(saved).toMatchObject({
+          id: bill.id,
+          version: 2,
+          invoice_number: "INV-1001A",
+          ref_number: "INV-1001A",
+          due_date: null,
+          memo: "Checked",
+          total_cents: 11550,
+          doc_type: "credit",
+          line_mode: "summary",
+          acknowledged_warnings: ["total_mismatch"],
+          invoice_date: "2026-12-01",
+          subtotal_cents: 10000,
+          gst_cents: 1000,
+          supplier_list_id: "S-1",
+          po_number: null,
+          status: "needs_review",
+        });
+        expect(moment(saved.created_at)).toBe(moment(bill.created_at));
+        expect(moment(saved.updated_at)).toBeGreaterThanOrEqual(moment(bill.updated_at));
+        expectRecent(saved.updated_at);
+        // no lines were given, so the lines are exactly the ones that were there
+        expect(saved.lines).toEqual(bill.lines);
+        expect(await repo.getBill(bill.id)).toEqual(saved);
+      });
+
+      it("takes nothing but the reviewer's columns from the patch", async () => {
+        const bill = await seedBill();
+        const patch = {
+          memo: "legit",
+          status: "posted",
+          version: 99,
+          id: MISSING,
+          reckon_txn_id: "FAKE-1",
+          reckon_total_cents: 1,
+          approved_by: MISSING,
+          posted_at: "2026-12-01T00:00:00Z",
+          created_at: "1999-01-01T00:00:00Z",
+          supplier_name_printed: "Somebody Else",
+          extraction: { forged: true },
+          document_id: MISSING,
+        };
+        const saved = await repo.saveBill(bill.id, 1, patch as never);
+        expect(saved).toMatchObject({ id: bill.id, memo: "legit", version: 2, status: "needs_review", reckon_txn_id: null, reckon_total_cents: null, approved_by: null, posted_at: null, supplier_name_printed: "ACME PACKAGING", extraction: null, document_id: null });
+        expect(moment(saved.created_at)).toBe(moment(bill.created_at));
+        expect(await repo.getBill(MISSING)).toBeNull();
+      });
+
+      it("replaces the lines when lines are given, and removes them all for an empty list", async () => {
+        const bill = await seedBill();
+        const saved = await repo.saveBill(bill.id, 1, {}, [newLine(0, { description: "Only line", quantity: 1, unit_price: 105, amount_ex_cents: 10500, gst_cents: 1050, target: "item", account_list_id: null, item_list_id: "I-1" })]);
+        expect(saved.version).toBe(2);
+        expect(saved.memo).toBeNull();
+        expect(saved.lines).toHaveLength(1);
+        expect(saved.lines[0]).toMatchObject({ bill_id: bill.id, position: 0, description: "Only line", quantity: 1, unit_price: 105, amount_ex_cents: 10500, gst_cents: 1050, target: "item", item_list_id: "I-1" });
+        expect(ids(bill.lines)).not.toContain(saved.lines[0].id);
+
+        const reordered = await repo.saveBill(bill.id, 2, { memo: "two lines" }, [newLine(5, { description: "later" }), newLine(2, { description: "earlier" })]);
+        expect(reordered.lines.map((l) => l.description)).toEqual(["earlier", "later"]);
+        expect(reordered.lines.map((l) => l.position)).toEqual([2, 5]);
+
+        const emptied = await repo.saveBill(bill.id, 3, {}, []);
+        expect(emptied.version).toBe(4);
+        expect(emptied.lines).toEqual([]);
+        expect((await repo.getBill(bill.id))?.lines).toEqual([]);
+      });
+
+      it("refuses a stale version with StaleVersionError and changes nothing", async () => {
+        const bill = await seedBill();
+        await repo.saveBill(bill.id, 1, { memo: "first save" });
+        for (const version of [1, 3, 0, -1, 1.5, Number.NaN, undefined, null, "2"]) {
+          await expect(repo.saveBill(bill.id, version as number, { memo: "late" }, [])).rejects.toBeInstanceOf(StaleVersionError);
+        }
+        await expect(repo.saveBill(bill.id, 1, { memo: "late" })).rejects.toThrow("This bill was changed by someone else. Reload it and try again.");
+        const stored = await repo.getBill(bill.id);
+        expect(stored).toMatchObject({ memo: "first save", version: 2 });
+        expect(stored?.lines).toHaveLength(2);
+      });
+
+      it("lets exactly one of two people saving the same version win", async () => {
+        const bill = await seedBill();
+        const results = await Promise.allSettled([repo.saveBill(bill.id, 1, { memo: "from A" }), repo.saveBill(bill.id, 1, { memo: "from B" })]);
+        const won = results.filter((r) => r.status === "fulfilled");
+        const lost = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+        expect(won).toHaveLength(1);
+        expect(lost).toHaveLength(1);
+        expect(lost[0].reason).toBeInstanceOf(StaleVersionError);
+        const stored = await repo.getBill(bill.id);
+        expect(stored?.version).toBe(2);
+        expect(["from A", "from B"]).toContain(stored?.memo);
+      });
+
+      it("can be saved while needs_review, approved or post_failed", async () => {
+        const bill = await seedBill();
+        expect((await repo.saveBill(bill.id, 1, { memo: "while needs_review" })).version).toBe(2);
+        await repo.transitionBill(bill.id, ["needs_review"], "approved");
+        expect((await repo.saveBill(bill.id, 2, { memo: "while approved" })).version).toBe(3);
+        await repo.transitionBill(bill.id, ["approved"], "posting");
+        await repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: "Reckon said no." });
+        const saved = await repo.saveBill(bill.id, 3, { memo: "while post_failed" });
+        expect(saved).toMatchObject({ version: 4, status: "post_failed", post_error: "Reckon said no.", memo: "while post_failed" });
+      });
+
+      it("refuses a save in any other status with BillNotEditableError and changes nothing", async () => {
+        const cases: { status: BillStatus; extra?: Partial<NewBill> }[] = [
+          { status: "posting" },
+          { status: "post_unknown" },
+          { status: "posted", extra: { reckon_txn_id: "TXN-1" } },
+          { status: "discarded" },
+        ];
+        for (const c of cases) {
+          const bill = await seedBill({ status: c.status, ...c.extra });
+          const attempt = repo.saveBill(bill.id, 1, { memo: "too late" }, []);
+          await expect(attempt).rejects.toBeInstanceOf(BillNotEditableError);
+          await expect(attempt).rejects.toMatchObject({ status: c.status });
+          const stored = await repo.getBill(bill.id);
+          expect(stored).toMatchObject({ memo: null, version: 1, status: c.status });
+          expect(stored?.lines).toHaveLength(2);
+          // someone else's save is reported before "it can no longer be changed"
+          await expect(repo.saveBill(bill.id, 7, { memo: "too late" })).rejects.toBeInstanceOf(StaleVersionError);
+        }
+      });
+
+      it("says so in plain words when a bill can no longer be changed", async () => {
+        const bill = await seedBill({ status: "posted", reckon_txn_id: "TXN-1" });
+        await expect(repo.saveBill(bill.id, 1, {})).rejects.toThrow("This bill is already in Reckon, so it can no longer be changed here.");
+      });
+
+      it("refuses a save of a bill that is not there", async () => {
+        await expect(repo.saveBill(MISSING, 1, { memo: "x" })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(repo.saveBill("not-an-id", 1, { memo: "x" })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(repo.saveBill(MISSING, Number.NaN, {})).rejects.toBeInstanceOf(NotFoundError);
+      });
+
+      it("refuses edits that cannot be stored, as a whole: neither the bill nor its lines change", async () => {
+        const bill = await seedBill();
+        const badPatches: Record<string, unknown>[] = [
+          { doc_type: null },
+          { doc_type: "invoice" },
+          { line_mode: "each" },
+          { line_mode: null },
+          { gst_cents: "ten" },
+          { total_cents: 0.5 },
+          { total_cents: Number.NaN },
+          { invoice_date: "31/12/2026" },
+          { due_date: "2026-13-01" },
+          { acknowledged_warnings: null },
+          { memo: 42 },
+        ];
+        for (const patch of badPatches) {
+          await expect(repo.saveBill(bill.id, 1, { memo: "should not stick", ...patch } as never, [])).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.saveBill(bill.id, 1, [1, 2] as never)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.saveBill(bill.id, 1, { memo: "should not stick" }, [newLine(0), newLine(0)])).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.saveBill(bill.id, 1, { memo: "should not stick" }, [newLine(0, { target: "stock" as never })])).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.saveBill(bill.id, 1, { memo: "should not stick" }, { position: 0 } as never)).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+      });
+
+      it("clears a column with null and keeps amounts exact", async () => {
+        const bill = await seedBill({ memo: "to be cleared", po_number: "PO-1" });
+        const saved = await repo.saveBill(bill.id, 1, { memo: null, po_number: null, supplier_list_id: null, invoice_date: null, subtotal_cents: null, gst_cents: 0, total_cents: 9_007_199_254_740_991 });
+        expect(saved).toMatchObject({ memo: null, po_number: null, supplier_list_id: null, invoice_date: null, subtotal_cents: null, gst_cents: 0, total_cents: 9_007_199_254_740_991 });
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: status changes", () => {
+      it("moves a bill and applies the system's fields, without touching the version or anything else", async () => {
+        const bill = await repo.createBill(newBill({ memo: "as checked", total_cents: 11000 }), [newLine(0)]);
+        const approved = await repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "2026-12-14T02:03:04.000Z" });
+        expect(approved).not.toBeNull();
+        expect(sortedKeys(approved as object)).toEqual(BILL_KEYS);
+        expect(approved).toMatchObject({ id: bill.id, status: "approved", version: 1, memo: "as checked", total_cents: 11000, approved_by: null });
+        expect(moment(approved?.approved_at ?? null)).toBe(Date.parse("2026-12-14T02:03:04.000Z"));
+        expect(moment(approved?.updated_at ?? null)).toBeGreaterThanOrEqual(moment(bill.updated_at));
+
+        const posting = await repo.transitionBill(bill.id, ["approved"], "posting");
+        expect(posting).toMatchObject({ status: "posting", version: 1 });
+        expect(moment(posting?.approved_at ?? null)).toBe(Date.parse("2026-12-14T02:03:04.000Z"));
+
+        const posted = await repo.transitionBill(bill.id, ["posting", "post_unknown"], "posted", { posted_at: "2026-12-14T02:10:00Z", reckon_txn_id: "1A2B-1700000000", reckon_total_cents: 11000, post_error: null });
+        expect(posted).toMatchObject({ status: "posted", reckon_txn_id: "1A2B-1700000000", reckon_total_cents: 11000, post_error: null, version: 1 });
+
+        const stored = await repo.getBill(bill.id);
+        expect(stored).toMatchObject({ status: "posted", reckon_txn_id: "1A2B-1700000000", memo: "as checked" });
+        expect(stored?.lines).toHaveLength(1);
+      });
+
+      it("returns null and changes nothing when the bill is not in one of the 'from' statuses", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        expect(await repo.transitionBill(bill.id, ["approved"], "posting")).toBeNull();
+        expect(await repo.transitionBill(bill.id, ["approved", "post_failed"], "discarded", { discard_reason: "should not stick" })).toBeNull();
+        expect(await repo.transitionBill(bill.id, [], "approved")).toBeNull();
+        expect(await repo.transitionBill(MISSING, ["needs_review"], "approved")).toBeNull();
+        expect(await repo.transitionBill("not-an-id", ["needs_review"], "approved")).toBeNull();
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+      });
+
+      it("takes nothing but the system's fields from the patch", async () => {
+        const bill = await repo.createBill(newBill({ memo: "kept", total_cents: 11000 }), [newLine(0)]);
+        const patch = { discard_reason: "Duplicate", memo: "overwritten", total_cents: 1, version: 50, status: "posted", id: MISSING, ref_number: "X" };
+        const discarded = await repo.transitionBill(bill.id, ["needs_review"], "discarded", patch as never);
+        expect(discarded).toMatchObject({ id: bill.id, status: "discarded", discard_reason: "Duplicate", memo: "kept", total_cents: 11000, version: 1, ref_number: null });
+      });
+
+      it("refuses a status it does not know and a patch that cannot be stored", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        await expect(repo.transitionBill(bill.id, ["needs_review"], "finished" as never)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.transitionBill(bill.id, ["draft" as never], "approved")).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.transitionBill(bill.id, ["needs_review"], "approved", { reckon_total_cents: 10.5 })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "today" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_by: "not-an-id" })).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.getBill(bill.id)).toEqual(bill);
+      });
+
+      it("refuses to mark a bill posted without Reckon's transaction id", async () => {
+        const bill = await repo.createBill(newBill({ status: "posting" }), []);
+        await expect(repo.transitionBill(bill.id, ["posting"], "posted")).rejects.toThrow();
+        await expect(repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "" })).rejects.toThrow();
+        expect((await repo.getBill(bill.id))?.status).toBe("posting");
+        expect(await repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "T-9" })).toMatchObject({ status: "posted", reckon_txn_id: "T-9" });
+      });
+
+      it("lets exactly one of two concurrent senders take a bill", async () => {
+        const bill = await repo.createBill(newBill({ status: "approved" }), [newLine(0)]);
+        const results = await Promise.all([repo.transitionBill(bill.id, ["approved"], "posting"), repo.transitionBill(bill.id, ["approved"], "posting")]);
+        expect(results.filter((r) => r !== null)).toHaveLength(1);
+        expect(results.find((r) => r !== null)).toMatchObject({ id: bill.id, status: "posting" });
+        expect((await repo.getBill(bill.id))?.status).toBe("posting");
+      });
+
+      it("lets exactly one of many concurrent status changes win, whatever they are racing to do", async () => {
+        const bill = await repo.createBill(newBill({ status: "approved" }), []);
+        const racers = Array.from({ length: 12 }, (_, i) =>
+          i % 3 === 0
+            ? repo.transitionBill(bill.id, ["approved"], "needs_review")
+            : i % 3 === 1
+              ? repo.transitionBill(bill.id, ["approved"], "posting")
+              : repo.transitionBill(bill.id, ["approved"], "discarded", { discard_reason: `racer ${i}` }),
+        );
+        const results = await Promise.all(racers);
+        const winners = results.filter((r) => r !== null);
+        expect(winners).toHaveLength(1);
+        const stored = await repo.getBill(bill.id);
+        expect(stored?.status).toBe(winners[0]?.status);
+        expect(stored?.discard_reason ?? null).toBe(winners[0]?.discard_reason ?? null);
+      });
+
+      it("can walk a bill through every status", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        const steps: [BillStatus[], BillStatus, Record<string, unknown>?][] = [
+          [["needs_review"], "approved"],
+          [["approved"], "posting"],
+          [["posting"], "post_unknown", { post_error: "No answer from Reckon yet." }],
+          [["post_unknown"], "post_failed", { post_error: "Not found in Reckon." }],
+          [["post_failed"], "needs_review", { post_error: null }],
+          [["needs_review"], "discarded", { discard_reason: "Not ours" }],
+          [["discarded"], "needs_review", { discard_reason: null }],
+        ];
+        for (const [from, to, patch] of steps) {
+          expect(await repo.transitionBill(bill.id, from, to, patch as never)).toMatchObject({ status: to });
+        }
+        expect(await repo.getBill(bill.id)).toMatchObject({ status: "needs_review", post_error: null, discard_reason: null, version: 1 });
+        expect(ALL_STATUSES).toHaveLength(7);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: the duplicate check", () => {
+      it("finds other bills for the same supplier and Ref No., ignoring case and the white space around it", async () => {
+        const seed = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1001", total_cents: 11000 }), [newLine(0)]);
+        const spaced = await repo.createBill(newBill({ status: "approved", supplier_list_id: "S-1", ref_number: "  inv-1001 \t" }), []);
+        const discarded = await repo.createBill(newBill({ status: "discarded", supplier_list_id: "S-1", ref_number: "INV-1001" }), []);
+        const otherSupplier = await repo.createBill(newBill({ supplier_list_id: "S-2", ref_number: "INV-1001" }), []);
+        const posted = await repo.createBill(newBill({ status: "posted", reckon_txn_id: "T-1", supplier_list_id: "S-1", ref_number: "Inv-1001" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1001-B" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV 1001" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: null }), []);
+        await repo.createBill(newBill({ supplier_list_id: null, ref_number: "INV-1001" }), []);
+
+        const found = await repo.findBillsBySupplierRef("S-1", "INV-1001");
+        expect(ids(found)).toEqual([posted.id, spaced.id, seed.id]); // newest first, any status but discarded
+        expect(sortedKeys(found[2])).toEqual(BILL_KEYS);
+        expect(found[2]).toMatchObject({ id: seed.id, total_cents: 11000, ref_number: "INV-1001" });
+        expect(ids(found)).not.toContain(discarded.id);
+        expect(ids(found)).not.toContain(otherSupplier.id);
+
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "\tInv-1001\r\n"))).toEqual([posted.id, spaced.id, seed.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "INV-1001", seed.id))).toEqual([posted.id, spaced.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "INV-1001", MISSING))).toEqual([posted.id, spaced.id, seed.id]);
+        expect(ids(await repo.findBillsBySupplierRef("S-2", "inv-1001"))).toEqual([otherSupplier.id]);
+      });
+
+      it("matches the whole Ref No. only, and nothing for a blank one", async () => {
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-1001" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "" }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "   " }), []);
+        await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: null }), []);
+        expect(await repo.findBillsBySupplierRef("S-1", "INV-100")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("S-1", "INV-10011")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("S-1", "INV%")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("S-1", "")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("S-1", "   ")).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("S-1", null as never)).toEqual([]);
+        expect(await repo.findBillsBySupplierRef("S-3", "INV-1001")).toEqual([]);
+      });
+
+      it("stops counting a bill once it is discarded, and counts it again when it is restored", async () => {
+        const a = await repo.createBill(newBill({ supplier_list_id: "S-1", ref_number: "INV-7" }), []);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "inv-7"))).toEqual([a.id]);
+        await repo.transitionBill(a.id, ["needs_review"], "discarded");
+        expect(await repo.findBillsBySupplierRef("S-1", "inv-7")).toEqual([]);
+        await repo.transitionBill(a.id, ["discarded"], "needs_review");
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "inv-7"))).toEqual([a.id]);
+        // changing the Ref No. in a save is seen straight away
+        await repo.saveBill(a.id, 1, { ref_number: "INV-8" });
+        expect(await repo.findBillsBySupplierRef("S-1", "inv-7")).toEqual([]);
+        expect(ids(await repo.findBillsBySupplierRef("S-1", "inv-8"))).toEqual([a.id]);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("send attempts and the Reckon log", () => {
+      it("records an attempt before the request leaves and updates it as the answer comes in", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        const attempt = await repo.createAttempt(newAttempt(bill.id, { batch_id: "batch-7", marker: "GTB-7K2M9QXA" }));
+        expect(sortedKeys(attempt)).toEqual(ATTEMPT_KEYS);
+        expect(attempt.id).toMatch(UUID);
+        expect(attempt).toMatchObject({ bill_id: bill.id, batch_id: "batch-7", marker: "GTB-7K2M9QXA", outcome: "sending", request_id: null, http_status: null, status_code: null, status_message: null, txn_id: null, started_by: null, resolved_at: null });
+        expectRecent(attempt.started_at);
+
+        const pending = await repo.updateAttempt(attempt.id, { outcome: "pending", request_id: "req-123", http_status: 202 });
+        expect(pending).toMatchObject({ id: attempt.id, outcome: "pending", request_id: "req-123", http_status: 202, status_code: null, resolved_at: null, marker: "GTB-7K2M9QXA" });
+
+        const done = await repo.updateAttempt(attempt.id, { outcome: "succeeded", http_status: 200, status_code: 0, status_message: "Status OK", txn_id: "1A2B-1700000000", resolved_at: "2026-12-14T02:10:00.000Z" });
+        expect(done).toMatchObject({ outcome: "succeeded", request_id: "req-123", http_status: 200, status_code: 0, status_message: "Status OK", txn_id: "1A2B-1700000000" });
+        expect(moment(done.resolved_at)).toBe(Date.parse("2026-12-14T02:10:00.000Z"));
+        expect(moment(done.started_at)).toBe(moment(attempt.started_at));
+
+        expect(await repo.updateAttempt(attempt.id, {})).toEqual(done);
+        expect(await repo.listAttempts(bill.id)).toEqual([done]);
+      });
+
+      it("refuses an attempt that cannot be stored, or for a bill that does not exist", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        await expect(repo.createAttempt(newAttempt(bill.id, { outcome: "maybe" as never }))).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.createAttempt(newAttempt(bill.id, { marker: "" }))).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.createAttempt(newAttempt(bill.id, { http_status: 200.5 }))).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.createAttempt(newAttempt("not-an-id"))).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.createAttempt(newAttempt(MISSING))).rejects.toMatchObject({ code: "23503" });
+        expect(await repo.listAttempts(bill.id)).toEqual([]);
+
+        const attempt = await repo.createAttempt(newAttempt(bill.id));
+        await expect(repo.updateAttempt(attempt.id, { outcome: "done" as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.updateAttempt(MISSING, { outcome: "failed" })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(repo.updateAttempt("not-an-id", { outcome: "failed" })).rejects.toBeInstanceOf(NotFoundError);
+        await expect(repo.updateAttempt(MISSING, {})).rejects.toBeInstanceOf(NotFoundError);
+        expect((await repo.listAttempts(bill.id))[0].outcome).toBe("sending");
+      });
+
+      it("lists a bill's attempts newest first, and attempts by outcome oldest first", async () => {
+        const billA = await repo.createBill(newBill(), []);
+        const billB = await repo.createBill(newBill(), []);
+        const a1 = await repo.createAttempt(newAttempt(billA.id, { outcome: "failed" }));
+        const b1 = await repo.createAttempt(newAttempt(billB.id, { outcome: "sending" }));
+        const a2 = await repo.createAttempt(newAttempt(billA.id, { outcome: "pending", request_id: "req-9" }));
+        const a3 = await repo.createAttempt(newAttempt(billA.id, { outcome: "sending" }));
+
+        expect(ids(await repo.listAttempts(billA.id))).toEqual([a3.id, a2.id, a1.id]);
+        expect(ids(await repo.listAttempts(billB.id))).toEqual([b1.id]);
+        expect(await repo.listAttempts(MISSING)).toEqual([]);
+        expect(await repo.listAttempts("not-an-id")).toEqual([]);
+
+        expect(ids(await repo.listAttemptsByOutcome(["sending"]))).toEqual([b1.id, a3.id]);
+        expect(ids(await repo.listAttemptsByOutcome(["sending", "pending", "unknown"]))).toEqual([b1.id, a2.id, a3.id]);
+        expect(await repo.listAttemptsByOutcome(["succeeded"])).toEqual([]);
+        expect(await repo.listAttemptsByOutcome([])).toEqual([]);
+        await expect(repo.listAttemptsByOutcome(["lost" as never])).rejects.toBeInstanceOf(RepoInputError);
+
+        await repo.updateAttempt(a3.id, { outcome: "unknown" });
+        expect(ids(await repo.listAttemptsByOutcome(["sending"]))).toEqual([b1.id]);
+        expect(ids(await repo.listAttemptsByOutcome(["unknown"]))).toEqual([a3.id]);
+      });
+
+      it("keeps the raw Reckon log, newest first", async () => {
+        expect(await repo.listReckonLog()).toEqual([]);
+        await repo.logReckonCall({ purpose: "post", batch_id: "batch-1", request_xml: '<?xml version="1.0"?><QBXML>é & 🐔</QBXML>', http_status: 200, request_id: null, response_xml: "<QBXML/>", error: null, duration_ms: 123456 });
+        await repo.logReckonCall({ purpose: "poll", batch_id: null, request_xml: null, http_status: null, request_id: "req-1", response_xml: null, error: "Timed out", duration_ms: null });
+        await repo.logReckonCall({ purpose: "sync", batch_id: null, request_xml: "<QBXML/>", http_status: 202, request_id: "req-2", response_xml: null, error: null, duration_ms: 15 });
+
+        const log = await repo.listReckonLog();
+        expect(log.map((e) => e.purpose)).toEqual(["sync", "poll", "post"]);
+        expect(sortedKeys(log[0])).toEqual(LOG_KEYS);
+        expect(log[2]).toMatchObject({ purpose: "post", batch_id: "batch-1", request_xml: '<?xml version="1.0"?><QBXML>é & 🐔</QBXML>', http_status: 200, request_id: null, response_xml: "<QBXML/>", error: null, duration_ms: 123456 });
+        expect(log[1]).toMatchObject({ purpose: "poll", request_xml: null, http_status: null, request_id: "req-1", error: "Timed out", duration_ms: null });
+        expect(log[0].id).toMatch(UUID);
+        expectRecent(log[0].created_at);
+
+        expect((await repo.listReckonLog(2)).map((e) => e.purpose)).toEqual(["sync", "poll"]);
+        expect(await repo.listReckonLog(0)).toEqual([]);
+        await expect(repo.logReckonCall({ purpose: "gossip" as never, batch_id: null, request_xml: null, http_status: null, request_id: null, response_xml: null, error: null, duration_ms: null })).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.listReckonLog()).toHaveLength(3);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("reference data copied from Reckon", () => {
+      it("starts empty", async () => {
+        expect(await repo.getRefData()).toEqual({ suppliers: [], accounts: [], taxCodes: [], items: [], classes: [] });
+        expect(await repo.getRefData({ includeInactive: true })).toEqual({ suppliers: [], accounts: [], taxCodes: [], items: [], classes: [] });
+        expect(await repo.getSupplier("S-1")).toBeNull();
+      });
+
+      it("adds and refreshes suppliers, and a partial sync leaves the others alone", async () => {
+        await repo.syncSuppliers([supplier("S-1", "acme packaging", { company_name: "Acme Packaging Pty Ltd", abn: "12345678901", terms_name: "30 Days", time_modified: "2026-12-01T10:00:00+11:00" })], true);
+        const first = await repo.getSupplier("S-1");
+        expect(first && sortedKeys(first)).toEqual(["abn", "company_name", "is_active", "list_id", "name", "synced_at", "terms_name", "time_modified"]);
+        expect(first).toMatchObject({ list_id: "S-1", name: "acme packaging", company_name: "Acme Packaging Pty Ltd", abn: "12345678901", terms_name: "30 Days", is_active: true, time_modified: "2026-12-01T10:00:00+11:00" });
+        expectRecent(first?.synced_at ?? null);
+
+        await repo.syncSuppliers([supplier("S-2", "bobs bins"), supplier("S-3", "cool stores", { abn: "98765432109" })], false);
+        const { suppliers } = await repo.getRefData();
+        expect(suppliers.map((s) => s.list_id)).toEqual(["S-1", "S-2", "S-3"]);
+        expect(suppliers[0]).toEqual(first); // not mentioned by the partial sync: exactly as it was
+        expect(await repo.getSupplier("S-3")).toMatchObject({ name: "cool stores", abn: "98765432109", company_name: null, time_modified: null });
+        expect(await repo.getSupplier("s-3")).toBeNull();
+      });
+
+      it("marks what is missing from a complete sync inactive, and never deletes", async () => {
+        await repo.syncSuppliers([supplier("S-1", "acme packaging"), supplier("S-2", "bobs bins"), supplier("S-3", "cool stores")], true);
+        await repo.syncSuppliers(
+          [supplier("S-1", "acme packaging aust", { terms_name: "14 Days" }), supplier("S-3", "cool stores"), supplier("S-4", "old supplier", { is_active: false })],
+          true,
+        );
+        expect((await repo.getRefData()).suppliers.map((s) => s.list_id)).toEqual(["S-1", "S-3"]);
+        const all = (await repo.getRefData({ includeInactive: true })).suppliers;
+        expect(all.map((s) => `${s.list_id}:${s.is_active}`)).toEqual(["S-1:true", "S-2:false", "S-3:true", "S-4:false"]);
+        expect(await repo.getSupplier("S-1")).toMatchObject({ name: "acme packaging aust", terms_name: "14 Days", is_active: true });
+        // gone from Reckon, but still here with its details, so an old bill can still show its name
+        expect(await repo.getSupplier("S-2")).toMatchObject({ name: "bobs bins", is_active: false });
+
+        // it comes back when Reckon lists it again
+        await repo.syncSuppliers([supplier("S-2", "bobs bins")], false);
+        expect(await repo.getSupplier("S-2")).toMatchObject({ is_active: true });
+        expect(await repo.getSupplier("S-3")).toMatchObject({ is_active: true });
+
+        // an empty partial sync changes nothing; an empty complete sync means Reckon has none
+        await repo.syncSuppliers([], false);
+        expect((await repo.getRefData()).suppliers).toHaveLength(3);
+        await repo.syncSuppliers([], true);
+        expect((await repo.getRefData()).suppliers).toEqual([]);
+        expect((await repo.getRefData({ includeInactive: true })).suppliers).toHaveLength(4);
+      });
+
+      it("syncs accounts, tax codes, items and classes the same way", async () => {
+        await repo.syncAccounts([{ list_id: "A-1", full_name: "packaging", account_type: "CostOfGoodsSold", account_number: "5100", tax_code: "NCG", description: null, is_active: true }], true);
+        await repo.syncAccounts([{ list_id: "A-2", full_name: "freight:inwards", account_type: "Expense", account_number: null, tax_code: null, description: "Freight in", is_active: true }], true);
+        await repo.syncTaxCodes(
+          [
+            { list_id: "T-1", name: "ncg", description: "Non-capital with GST", is_taxable: true, purchase_rate_percent: 10, is_active: true },
+            { list_id: "T-2", name: "ncf", description: null, is_taxable: false, purchase_rate_percent: 0, is_active: true },
+            { list_id: "T-3", name: "inp", description: "Input taxed", is_taxable: false, purchase_rate_percent: null, is_active: true },
+            { list_id: "T-4", name: "odd", description: null, is_taxable: true, purchase_rate_percent: 12.5, is_active: false },
+          ],
+          true,
+        );
+        await repo.syncItems([{ list_id: "I-1", full_name: "cartons", item_type: "NonInventory", description: "Cartons", purchase_tax_code: "NCG", is_active: true }], true);
+        await repo.syncClasses([{ list_id: "C-1", full_name: "flemington", is_active: true }], true);
+        await repo.syncClasses([{ list_id: "C-1", full_name: "flemington plant", is_active: true }, { list_id: "C-2", full_name: "office", is_active: true }], false);
+
+        const active = await repo.getRefData();
+        expect(active.accounts).toHaveLength(1);
+        expect(sortedKeys(active.accounts[0])).toEqual(["account_number", "account_type", "description", "full_name", "is_active", "list_id", "synced_at", "tax_code"]);
+        expect(active.accounts[0]).toMatchObject({ list_id: "A-2", full_name: "freight:inwards", account_type: "Expense", account_number: null, tax_code: null, description: "Freight in", is_active: true });
+        // a rate of zero is a rate; no rate at all is null
+        expect(active.taxCodes.map((t) => [t.list_id, t.purchase_rate_percent])).toEqual([["T-3", null], ["T-2", 0], ["T-1", 10]]);
+        expect(sortedKeys(active.taxCodes[0])).toEqual(["description", "is_active", "is_taxable", "list_id", "name", "purchase_rate_percent", "synced_at"]);
+        expect(active.taxCodes[2]).toMatchObject({ name: "ncg", description: "Non-capital with GST", is_taxable: true, is_active: true });
+        expect(active.items).toHaveLength(1);
+        expect(sortedKeys(active.items[0])).toEqual(["description", "full_name", "is_active", "item_type", "list_id", "purchase_tax_code", "synced_at"]);
+        expect(active.items[0]).toMatchObject({ list_id: "I-1", full_name: "cartons", item_type: "NonInventory", description: "Cartons", purchase_tax_code: "NCG" });
+        expect(active.classes.map((c) => c.full_name)).toEqual(["flemington plant", "office"]);
+        expect(sortedKeys(active.classes[0])).toEqual(["full_name", "is_active", "list_id", "synced_at"]);
+
+        const all = await repo.getRefData({ includeInactive: true });
+        expect(all.accounts.map((a) => `${a.list_id}:${a.is_active}`)).toEqual(["A-2:true", "A-1:false"]);
+        expect(all.taxCodes.find((t) => t.list_id === "T-4")).toMatchObject({ purchase_rate_percent: 12.5, is_active: false });
+        for (const row of [...all.accounts, ...all.taxCodes, ...all.items, ...all.classes]) expectRecent(row.synced_at);
+      });
+
+      it("refuses rows that cannot be stored, and a refused sync changes nothing", async () => {
+        await repo.syncSuppliers([supplier("S-1", "acme packaging"), supplier("S-2", "bobs bins")], true);
+        const before = await repo.getRefData({ includeInactive: true });
+        const bad: unknown[][] = [
+          [supplier("S-9", "twice"), supplier("S-9", "twice")],
+          [{ ...supplier("S-9", "no flag"), is_active: undefined }],
+          [{ ...supplier("S-9", "no id"), list_id: undefined }],
+          [{ ...supplier("S-9", "empty id"), list_id: "" }],
+          [{ ...supplier("S-9", "x"), name: null }],
+          [supplier("S-8", "fine"), "not a row"],
+        ];
+        for (const rows of bad) {
+          await expect(repo.syncSuppliers(rows as never, true)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.syncSuppliers("nope" as never, true)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.syncSuppliers([supplier("S-9", "x")], undefined as never)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.syncTaxCodes([{ list_id: "T-1", name: "ncg", description: null, is_taxable: true, purchase_rate_percent: Number.NaN, is_active: true }], true)).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.getRefData({ includeInactive: true })).toEqual(before);
+        expect((await repo.getRefData({ includeInactive: true })).taxCodes).toEqual([]);
+      });
+
+      it("handles a long list in one go", async () => {
+        const many = Array.from({ length: 1200 }, (_, i) => supplier(`S-${String(i).padStart(5, "0")}`, `supplier ${String(i).padStart(5, "0")}`));
+        await repo.syncSuppliers(many, true);
+        const { suppliers } = await repo.getRefData();
+        expect(suppliers).toHaveLength(1200);
+        expect(suppliers[0].list_id).toBe("S-00000");
+        expect(suppliers[1199].list_id).toBe("S-01199");
+        await repo.syncSuppliers(many.slice(0, 5), true);
+        expect((await repo.getRefData()).suppliers).toHaveLength(5);
+        expect((await repo.getRefData({ includeInactive: true })).suppliers).toHaveLength(1200);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("what the app has learnt about suppliers", () => {
+      it("keeps settings per supplier, creating them with defaults on the first save", async () => {
+        expect(await repo.getSupplierSettings("S-1")).toBeNull();
+        expect(await repo.listSupplierSettings()).toEqual([]);
+
+        const created = await repo.saveSupplierSettings("S-1", { default_account_list_id: "A-1", notes: "Prices include freight." });
+        expect(sortedKeys(created)).toEqual(["bank_account", "bank_bsb", "default_account_list_id", "default_class_list_id", "default_tax_code", "line_mode", "notes", "supplier_list_id", "updated_at"]);
+        expect(created).toMatchObject({ supplier_list_id: "S-1", line_mode: "summary", default_account_list_id: "A-1", default_class_list_id: null, default_tax_code: null, notes: "Prices include freight.", bank_bsb: null, bank_account: null });
+        expectRecent(created.updated_at);
+
+        const changed = await repo.saveSupplierSettings("S-1", { line_mode: "lines", notes: null, bank_bsb: "063000", bank_account: "12345678", default_tax_code: undefined });
+        expect(changed).toMatchObject({ supplier_list_id: "S-1", line_mode: "lines", default_account_list_id: "A-1", notes: null, bank_bsb: "063000", bank_account: "12345678", default_tax_code: null });
+        expect(moment(changed.updated_at)).toBeGreaterThanOrEqual(moment(created.updated_at));
+        expect(await repo.getSupplierSettings("S-1")).toEqual(changed);
+
+        const untouched = await repo.saveSupplierSettings("S-1", {});
+        expect({ ...untouched, updated_at: null }).toEqual({ ...changed, updated_at: null });
+
+        const other = await repo.saveSupplierSettings("S-0", {});
+        expect(other).toMatchObject({ supplier_list_id: "S-0", line_mode: "summary", default_account_list_id: null, notes: null });
+        expect((await repo.listSupplierSettings()).map((s) => s.supplier_list_id)).toEqual(["S-0", "S-1"]);
+        expect(await repo.getSupplierSettings("S-2")).toBeNull();
+      });
+
+      it("refuses supplier settings that cannot be stored", async () => {
+        await expect(repo.saveSupplierSettings("S-1", { line_mode: "each" as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.saveSupplierSettings("S-1", { line_mode: null as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.saveSupplierSettings("", { notes: "x" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.saveSupplierSettings("S-1", { notes: 42 as never })).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.listSupplierSettings()).toEqual([]);
+      });
+
+      it("learns coding rules: a new one starts at one use, the same one again updates the coding and counts another", async () => {
+        expect(await repo.listLineRules("S-1")).toEqual([]);
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "cartons", target: "account", account_list_id: "A-1", item_list_id: null, class_list_id: null, tax_code: "NCG" });
+        const [first] = await repo.listLineRules("S-1");
+        expect(sortedKeys(first)).toEqual(["account_list_id", "class_list_id", "id", "item_list_id", "match_text", "supplier_list_id", "target", "tax_code", "updated_at", "uses"]);
+        expect(first.id).toMatch(UUID);
+        expect(first).toMatchObject({ supplier_list_id: "S-1", match_text: "cartons", target: "account", account_list_id: "A-1", item_list_id: null, class_list_id: null, tax_code: "NCG", uses: 1 });
+        expectRecent(first.updated_at);
+
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "cartons", target: "item", account_list_id: null, item_list_id: "I-1", class_list_id: "C-1", tax_code: "NCF" });
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "cartons", target: "item", account_list_id: null, item_list_id: "I-1", class_list_id: "C-1", tax_code: "NCF" });
+        const again = await repo.listLineRules("S-1");
+        expect(again).toHaveLength(1);
+        expect(again[0]).toMatchObject({ id: first.id, target: "item", account_list_id: null, item_list_id: "I-1", class_list_id: "C-1", tax_code: "NCF", uses: 3 });
+        expect(moment(again[0].updated_at)).toBeGreaterThanOrEqual(moment(first.updated_at));
+
+        // another text, or another supplier, is another rule
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "freight", target: "account", account_list_id: "A-2", item_list_id: null, class_list_id: null, tax_code: null });
+        await repo.upsertLineRule({ supplier_list_id: "S-2", match_text: "cartons", target: "account", account_list_id: "A-9", item_list_id: null, class_list_id: null, tax_code: null });
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "Cartons", target: "account", account_list_id: "A-3", item_list_id: null, class_list_id: null, tax_code: null });
+        const rules = await repo.listLineRules("S-1");
+        expect(rules.map((r) => r.match_text).sort()).toEqual(["Cartons", "cartons", "freight"]);
+        expect(rules.find((r) => r.match_text === "cartons")?.uses).toBe(3);
+        expect((await repo.listLineRules("S-2")).map((r) => [r.match_text, r.account_list_id, r.uses])).toEqual([["cartons", "A-9", 1]]);
+        expect(await repo.listLineRules("S-3")).toEqual([]);
+      });
+
+      it("lists a supplier's rules in order of their text", async () => {
+        for (const text of ["pallets", "cartons", "freight"]) {
+          await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: text, target: "account", account_list_id: "A-1", item_list_id: null, class_list_id: null, tax_code: null });
+        }
+        expect((await repo.listLineRules("S-1")).map((r) => r.match_text)).toEqual(["cartons", "freight", "pallets"]);
+      });
+
+      it("deletes a rule by id, and deleting one that is not there is not an error", async () => {
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "cartons", target: "account", account_list_id: "A-1", item_list_id: null, class_list_id: null, tax_code: null });
+        await repo.upsertLineRule({ supplier_list_id: "S-1", match_text: "freight", target: "account", account_list_id: "A-2", item_list_id: null, class_list_id: null, tax_code: null });
+        const rules = await repo.listLineRules("S-1");
+        await repo.deleteLineRule(rules[0].id);
+        expect(ids(await repo.listLineRules("S-1"))).toEqual([rules[1].id]);
+        await repo.deleteLineRule(rules[0].id);
+        await repo.deleteLineRule(MISSING);
+        await repo.deleteLineRule("not-an-id");
+        expect(await repo.listLineRules("S-1")).toHaveLength(1);
+      });
+
+      it("refuses a rule that cannot be stored", async () => {
+        const good = { supplier_list_id: "S-1", match_text: "cartons", target: "account" as const, account_list_id: "A-1", item_list_id: null, class_list_id: null, tax_code: null };
+        await expect(repo.upsertLineRule({ ...good, target: "stock" as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.upsertLineRule({ ...good, match_text: "" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.upsertLineRule({ ...good, match_text: null as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.upsertLineRule({ ...good, supplier_list_id: "" })).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.listLineRules("S-1")).toEqual([]);
+      });
+
+      it("learns aliases: one per printed name and ABN, where no ABN is a value of its own", async () => {
+        expect(await repo.listAliases()).toEqual([]);
+        await repo.upsertAlias({ alias: "acme packaging", abn: "12345678901", supplier_list_id: "S-1" });
+        const [first] = await repo.listAliases();
+        expect(sortedKeys(first)).toEqual(["abn", "alias", "created_at", "id", "supplier_list_id"]);
+        expect(first.id).toMatch(UUID);
+        expect(first).toMatchObject({ alias: "acme packaging", abn: "12345678901", supplier_list_id: "S-1" });
+        expectRecent(first.created_at);
+
+        // the same name and ABN again: repointed, still one row with the same id
+        await repo.upsertAlias({ alias: "acme packaging", abn: "12345678901", supplier_list_id: "S-9" });
+        expect(await repo.listAliases()).toEqual([{ ...first, supplier_list_id: "S-9" }]);
+
+        // the same name with no ABN is a second alias, and only one however often it is learnt
+        await repo.upsertAlias({ alias: "acme packaging", abn: null, supplier_list_id: "S-1" });
+        await repo.upsertAlias({ alias: "acme packaging", abn: null, supplier_list_id: "S-2" });
+        await repo.upsertAlias({ alias: "acme packaging", abn: "", supplier_list_id: "S-3" }); // an empty ABN counts as no ABN
+        await repo.upsertAlias({ alias: "bobs bins", abn: null, supplier_list_id: "S-4" });
+        await repo.upsertAlias({ alias: "acme packaging", abn: "99999999999", supplier_list_id: "S-5" });
+
+        const aliases = await repo.listAliases();
+        expect(aliases.map((a) => [a.alias, a.abn, a.supplier_list_id])).toEqual([
+          ["acme packaging", null, "S-3"],
+          ["acme packaging", "12345678901", "S-9"],
+          ["acme packaging", "99999999999", "S-5"],
+          ["bobs bins", null, "S-4"],
+        ]);
+      });
+
+      it("refuses an alias that cannot be stored", async () => {
+        await expect(repo.upsertAlias({ alias: "", abn: null, supplier_list_id: "S-1" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.upsertAlias({ alias: null as never, abn: null, supplier_list_id: "S-1" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.upsertAlias({ alias: "x", abn: null, supplier_list_id: null as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.upsertAlias({ alias: "x", abn: 12345678901 as never, supplier_list_id: "S-1" })).rejects.toBeInstanceOf(RepoInputError);
+        expect(await repo.listAliases()).toEqual([]);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("settings and the Reckon connection", () => {
+      it("starts with the default settings", async () => {
+        expect(await repo.getSettings()).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 65 });
+      });
+
+      it("saves only the settings that are given", async () => {
+        const saved = await repo.saveSettings({ amounts_mode: "gross", unknown_grace_minutes: 90, ap_account_list_id: "A-20" });
+        expect(saved).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "gross", ap_account_list_id: "A-20", unknown_grace_minutes: 90 });
+        expect(await repo.getSettings()).toEqual(saved);
+        const again = await repo.saveSettings({ gst_tax_code: "GST", ap_account_list_id: null, amounts_mode: undefined });
+        expect(again).toEqual({ gst_tax_code: "GST", gst_free_tax_code: "NCF", amounts_mode: "gross", ap_account_list_id: null, unknown_grace_minutes: 90 });
+        expect(await repo.saveSettings({})).toEqual(again);
+        expect(await repo.saveSettings({ unknown_grace_minutes: 0 })).toMatchObject({ unknown_grace_minutes: 0 });
+        // a stray key is not a setting
+        expect(await repo.saveSettings({ id: 2, secret: "x" } as never)).toEqual({ ...again, unknown_grace_minutes: 0 });
+      });
+
+      it("refuses settings that cannot be stored", async () => {
+        const bad: Record<string, unknown>[] = [
+          { amounts_mode: "both" },
+          { unknown_grace_minutes: -1 },
+          { unknown_grace_minutes: 1.5 },
+          { unknown_grace_minutes: null },
+          { gst_tax_code: "" },
+          { gst_free_tax_code: null },
+          { ap_account_list_id: 7 },
+        ];
+        for (const patch of bad) {
+          await expect(repo.saveSettings({ gst_tax_code: "XXX", ...patch } as never)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        expect(await repo.getSettings()).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 65 });
+      });
+
+      it("starts with an empty connection", async () => {
+        const connection = await repo.getConnection();
+        expect(sortedKeys(connection)).toEqual(CONNECTION_KEYS);
+        const { updated_at, ...rest } = connection;
+        expect(rest).toEqual({
+          id: 1,
+          access_token_enc: null,
+          access_token_expires_at: null,
+          refresh_token_enc: null,
+          refresh_token_obtained_at: null,
+          file_path: null,
+          file_username: null,
+          file_password_enc: null,
+          connected_by: null,
+          connected_at: null,
+          company_name: null,
+          last_sync_at: null,
+          last_sync_error: null,
+          pending_request_id: null,
+          pending_request_purpose: null,
+          pending_request_started_at: null,
+          consecutive_errors: 0,
+          paused_until: null,
+          last_error: null,
+        });
+        moment(updated_at);
+      });
+
+      it("saves only the connection fields that are given", async () => {
+        const before = await repo.getConnection();
+        const connected = await repo.saveConnection({
+          access_token_enc: ENCRYPTED,
+          access_token_expires_at: "2026-12-14T03:00:00.000Z",
+          refresh_token_enc: ENCRYPTED_2,
+          refresh_token_obtained_at: "2026-12-14T02:00:00Z",
+          file_path: "Q:\\G&T Chickens.QBW",
+          file_username: "api",
+          file_password_enc: ENCRYPTED,
+          connected_at: "2026-12-14T13:00:00+11:00",
+          company_name: "G&T Chickens Pty Ltd",
+        });
+        expect(sortedKeys(connected)).toEqual(CONNECTION_KEYS);
+        expect(connected).toMatchObject({ id: 1, access_token_enc: ENCRYPTED, refresh_token_enc: ENCRYPTED_2, file_path: "Q:\\G&T Chickens.QBW", file_username: "api", file_password_enc: ENCRYPTED, company_name: "G&T Chickens Pty Ltd", consecutive_errors: 0, pending_request_id: null, last_error: null });
+        expect(moment(connected.access_token_expires_at)).toBe(Date.parse("2026-12-14T03:00:00Z"));
+        expect(moment(connected.refresh_token_obtained_at)).toBe(Date.parse("2026-12-14T02:00:00Z"));
+        expect(moment(connected.connected_at)).toBe(Date.parse("2026-12-14T02:00:00Z"));
+        expect(moment(connected.updated_at)).toBeGreaterThanOrEqual(moment(before.updated_at));
+        expect(await repo.getConnection()).toEqual(connected);
+
+        const pending = await repo.saveConnection({ pending_request_id: "req-1", pending_request_purpose: "sync", pending_request_started_at: "2026-12-14T02:05:00Z", consecutive_errors: 3, paused_until: "2026-12-14T02:20:00Z", last_error: "Reckon is busy." });
+        expect(pending).toMatchObject({ pending_request_id: "req-1", pending_request_purpose: "sync", consecutive_errors: 3, last_error: "Reckon is busy.", access_token_enc: ENCRYPTED, file_path: "Q:\\G&T Chickens.QBW" });
+        expect(moment(pending.paused_until)).toBe(Date.parse("2026-12-14T02:20:00Z"));
+
+        const cleared = await repo.saveConnection({ pending_request_id: null, pending_request_purpose: null, pending_request_started_at: null, consecutive_errors: 0, paused_until: null, last_error: null, access_token_enc: null, access_token_expires_at: null, last_sync_at: "2026-12-14T02:30:00Z", last_sync_error: null });
+        expect(cleared).toMatchObject({ pending_request_id: null, pending_request_purpose: null, pending_request_started_at: null, consecutive_errors: 0, paused_until: null, last_error: null, access_token_enc: null, access_token_expires_at: null, refresh_token_enc: ENCRYPTED_2, file_password_enc: ENCRYPTED });
+        expect(moment(cleared.last_sync_at)).toBe(Date.parse("2026-12-14T02:30:00Z"));
+
+        expect(await repo.saveConnection({})).toEqual(cleared);
+        expect(await repo.saveConnection({ file_username: undefined })).toEqual(cleared);
+        // the row's id and the timestamp the database keeps are not the caller's to set
+        const stray = await repo.saveConnection({ id: 2, updated_at: "2001-01-01T00:00:00Z", company_name: "Renamed Pty Ltd" } as never);
+        expect(stray).toMatchObject({ id: 1, company_name: "Renamed Pty Ltd" });
+        expectRecent(stray.updated_at);
+      });
+
+      it("refuses a secret that is not encrypted, without repeating it", async () => {
+        const secrets: [string, string][] = [
+          ["file_password_enc", "Hunter2!-in-the-clear"],
+          ["access_token_enc", "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"],
+          ["refresh_token_enc", "v1.only-two.parts"],
+          ["refresh_token_enc", ""],
+        ];
+        for (const [column, value] of secrets) {
+          const attempt = repo.saveConnection({ company_name: "should not stick", [column]: value });
+          await expect(attempt).rejects.toBeInstanceOf(RepoInputError);
+          if (value !== "") await expect(attempt).rejects.not.toThrow(value);
+        }
+        expect(await repo.getConnection()).toMatchObject({ company_name: null, file_password_enc: null, access_token_enc: null, refresh_token_enc: null });
+      });
+
+      it("refuses other connection fields that cannot be stored", async () => {
+        const bad: Record<string, unknown>[] = [
+          { consecutive_errors: -1 },
+          { consecutive_errors: 1.5 },
+          { consecutive_errors: null },
+          { pending_request_purpose: "post" }, // a bill send is never the pending request
+          { pending_request_purpose: "gossip" },
+          { paused_until: "in ten minutes" },
+          { connected_at: "2026-12-14 13:00" },
+          { connected_by: "not-an-id" },
+          { file_path: 7 },
+        ];
+        for (const patch of bad) {
+          await expect(repo.saveConnection({ company_name: "should not stick", ...patch } as never)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        expect((await repo.getConnection()).company_name).toBeNull();
+      });
+
+      withStaff("records who connected Reckon", async () => {
+        const staffId = await addStaff("Ada Admin");
+        expect(await repo.saveConnection({ connected_by: staffId })).toMatchObject({ connected_by: staffId });
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("locks", () => {
+      it("gives a free lock to the first owner and refuses everyone else until it is released", async () => {
+        expect(await repo.acquireLock("reckon", "server-a", 60)).toBe(true);
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(false);
+        expect(await repo.acquireLock("reckon", "server-c", 1)).toBe(false);
+        // a lock with another name is separate
+        expect(await repo.acquireLock("token", "server-b", 60)).toBe(true);
+
+        // only the holder can let go
+        await repo.releaseLock("reckon", "server-b");
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(false);
+        await repo.releaseLock("reckon", "server-a");
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(true);
+        expect(await repo.acquireLock("reckon", "server-a", 60)).toBe(false);
+
+        // releasing twice, or releasing a lock nobody took, is not an error
+        await repo.releaseLock("reckon", "server-b");
+        await repo.releaseLock("reckon", "server-b");
+        await repo.releaseLock("never-taken", "server-a");
+        expect(await repo.acquireLock("reckon", "server-a", 60)).toBe(true);
+      });
+
+      it("lets the holder take its own lock again", async () => {
+        expect(await repo.acquireLock("reckon", "server-a", 60)).toBe(true);
+        expect(await repo.acquireLock("reckon", "server-a", 60)).toBe(true);
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(false);
+        await repo.releaseLock("reckon", "server-a");
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(true);
+      });
+
+      it("frees a lock when its time is up, and taking it again moves the time out", async () => {
+        expect(await repo.acquireLock("short", "server-a", 1)).toBe(true);
+        expect(await repo.acquireLock("renewed", "server-a", 1)).toBe(true);
+        expect(await repo.acquireLock("renewed", "server-a", 60)).toBe(true);
+        expect(await repo.acquireLock("short", "server-b", 60)).toBe(false);
+        await sleep(1200);
+        // a holder that died does not block for ever
+        expect(await repo.acquireLock("short", "server-b", 60)).toBe(true);
+        expect(await repo.acquireLock("renewed", "server-b", 60)).toBe(false);
+        // the previous holder cannot walk back in, and its late release does not free the new holder's lock
+        expect(await repo.acquireLock("short", "server-a", 60)).toBe(false);
+        await repo.releaseLock("short", "server-a");
+        expect(await repo.acquireLock("short", "server-c", 60)).toBe(false);
+      });
+
+      it("gives the lock to exactly one of two callers asking at the same moment", async () => {
+        const results = await Promise.all([repo.acquireLock("reckon", "server-a", 60), repo.acquireLock("reckon", "server-b", 60)]);
+        expect(results.filter(Boolean)).toHaveLength(1);
+        const winner = results[0] ? "server-a" : "server-b";
+        const loser = results[0] ? "server-b" : "server-a";
+        expect(await repo.acquireLock("reckon", loser, 60)).toBe(false);
+        expect(await repo.acquireLock("reckon", winner, 60)).toBe(true);
+      });
+
+      it("gives the lock to exactly one of many callers asking at the same moment", async () => {
+        const results = await Promise.all(Array.from({ length: 12 }, (_, i) => repo.acquireLock("token", `server-${i}`, 60)));
+        expect(results.filter(Boolean)).toHaveLength(1);
+      });
+
+      it("refuses a lock with no name, no owner or no sensible time to live", async () => {
+        await expect(repo.acquireLock("", "server-a", 60)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.acquireLock("reckon", "", 60)).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.acquireLock("reckon", null as never, 60)).rejects.toBeInstanceOf(RepoInputError);
+        for (const ttl of [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, undefined, null, "60"]) {
+          await expect(repo.acquireLock("reckon", "server-a", ttl as number)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        await expect(repo.releaseLock("", "server-a")).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.releaseLock("reckon", "")).rejects.toBeInstanceOf(RepoInputError);
+        // none of that took the lock
+        expect(await repo.acquireLock("reckon", "server-b", 60)).toBe(true);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
+    describe("the audit trail", () => {
+      it("keeps a bill's events, oldest first", async () => {
+        const doc = await repo.createDocument(newDoc());
+        const bill = await repo.createBill(newBill({ document_id: doc.id }), []);
+        const other = await repo.createBill(newBill(), []);
+        expect(await repo.listEvents(bill.id)).toEqual([]);
+
+        await repo.addEvent({ bill_id: bill.id, document_id: doc.id, actor_id: null, type: "read", detail: "Read from invoice.pdf" });
+        await repo.addEvent({ bill_id: other.id, document_id: null, actor_id: null, type: "read", detail: "another bill" });
+        await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: "edited", detail: null });
+        await repo.addEvent({ bill_id: null, document_id: doc.id, actor_id: null, type: "uploaded", detail: "about the document only" });
+        await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: "reconciled", detail: "Found in Reckon: é & 🐔" });
+
+        const events = await repo.listEvents(bill.id);
+        expect(events.map((e) => e.type)).toEqual(["read", "edited", "reconciled"]);
+        expect(sortedKeys(events[0])).toEqual(["actor_id", "actor_name", "bill_id", "created_at", "detail", "document_id", "id", "type"]);
+        expect(events[0].id).toMatch(UUID);
+        expect(events[0]).toMatchObject({ bill_id: bill.id, document_id: doc.id, actor_id: null, actor_name: null, type: "read", detail: "Read from invoice.pdf" });
+        expect(events[1]).toMatchObject({ document_id: null, detail: null });
+        expect(events[2].detail).toBe("Found in Reckon: é & 🐔");
+        expectRecent(events[2].created_at);
+        expect(moment(events[0].created_at)).toBeLessThanOrEqual(moment(events[2].created_at));
+
+        expect((await repo.listEvents(other.id)).map((e) => e.detail)).toEqual(["another bill"]);
+        expect(await repo.listEvents(MISSING)).toEqual([]);
+        expect(await repo.listEvents("not-an-id")).toEqual([]);
+        expect(await repo.listEvents("")).toEqual([]);
+      });
+
+      it("refuses an event that cannot be stored, or about something that does not exist", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        await expect(repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: "", detail: null })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: null as never, detail: null })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.addEvent({ bill_id: "not-an-id", document_id: null, actor_id: null, type: "edited", detail: null })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: "not-an-id", type: "edited", detail: null })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.addEvent({ bill_id: MISSING, document_id: null, actor_id: null, type: "edited", detail: null })).rejects.toMatchObject({ code: "23503" });
+        await expect(repo.addEvent({ bill_id: bill.id, document_id: MISSING, actor_id: null, type: "edited", detail: null })).rejects.toMatchObject({ code: "23503" });
+        expect(await repo.listEvents(bill.id)).toEqual([]);
+      });
+
+      withStaff("takes the actor's name from the staff list, never from the caller", async () => {
+        const staffId = await addStaff("Una User");
+        const bill = await repo.createBill(newBill({ created_by: staffId }), []);
+        expect(bill.created_by).toBe(staffId);
+        const event = { bill_id: bill.id, document_id: null, actor_id: staffId, type: "approved", detail: null, actor_name: "Somebody Else", id: MISSING };
+        await repo.addEvent(event);
+        await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: null, type: "posted", detail: null });
+        const events = await repo.listEvents(bill.id);
+        expect(events.map((e) => [e.type, e.actor_id, e.actor_name])).toEqual([
+          ["approved", staffId, "Una User"],
+          ["posted", null, null],
+        ]);
+        expect(events[0].id).not.toBe(MISSING);
+      });
+
+      withStaff("records the staff member on documents, bills and attempts", async () => {
+        const staffId = await addStaff("Pat Packer");
+        const doc = await repo.createDocument(newDoc({ uploaded_by: staffId }));
+        expect(doc.uploaded_by).toBe(staffId);
+        const bill = await repo.createBill(newBill({ document_id: doc.id, created_by: staffId }), []);
+        const approved = await repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_by: staffId, approved_at: "2026-12-14T02:00:00Z" });
+        expect(approved).toMatchObject({ approved_by: staffId, created_by: staffId, posted_by: null });
+        const attempt = await repo.createAttempt(newAttempt(bill.id, { started_by: staffId.toUpperCase() }));
+        expect(attempt.started_by).toBe(staffId);
+      });
+    });
+  });
+}

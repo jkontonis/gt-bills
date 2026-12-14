@@ -1,0 +1,210 @@
+/**
+ * The contract between the browser and the route handlers under /api. Every mutation goes through one of these
+ * routes (the browser never writes to the database directly); the server checks the signed-in staff member first.
+ *
+ * Errors: any non-2xx answer has the body `ApiError`. `error` is a complete plain-language sentence that can be shown
+ * to staff as it is.
+ */
+
+import type {
+  AppSettings,
+  Bill,
+  BillEvent,
+  BillListItem,
+  BillStatus,
+  BillWithLines,
+  DocumentRow,
+  Issue,
+  LineMode,
+  NewBillLine,
+  PostAttempt,
+  ReckonConnectionStatus,
+  ReckonLogEntry,
+  ReckonSupplier,
+  SupplierLineRule,
+  SupplierSettings,
+} from "@/lib/types";
+import type { BillPatch } from "@/lib/repo/types";
+import type { CompanyFile } from "@/lib/reckon/types";
+
+export interface ApiError {
+  error: string;
+  code?: string; // machine code where the UI reacts differently: "stale", "duplicate_file", "not_approvable", "busy" ...
+}
+
+// --- documents -------------------------------------------------------------------------------------------------------
+
+/** POST /api/documents — called after the browser has uploaded the file to the `bill-documents` bucket. */
+export interface RegisterDocumentBody {
+  storage_path: string;
+  file_name: string;
+  content_type: string;
+  size_bytes: number;
+  allow_duplicate?: boolean; // set after staff confirm "upload it again anyway"
+}
+export interface RegisterDocumentResponse {
+  document: DocumentRow;
+}
+/** 409 from POST /api/documents when the same file is already here. */
+export interface DuplicateFileError extends ApiError {
+  code: "duplicate_file";
+  duplicate_of: DocumentRow;
+  bill_ids: string[];
+}
+
+/** POST /api/documents/[id]/read — has the AI read the document and creates the draft bill(s). Can take a minute. */
+export interface ReadDocumentResponse {
+  document: DocumentRow;
+  bill_ids: string[];
+}
+
+/** GET /api/documents?status=uploaded,reading,failed,no_bill — documents that have not (yet) become bills. */
+export interface DocumentsResponse {
+  documents: DocumentRow[];
+}
+// DELETE /api/documents/[id] — removes a document that has no bills (a failed read, a statement). 204.
+
+// --- bills -----------------------------------------------------------------------------------------------------------
+
+/** GET /api/bills?status=needs_review,approved&search=&supplier=&limit= */
+export interface BillsResponse {
+  bills: BillListItem[];
+  counts: Record<BillStatus, number>;
+}
+
+/** GET /api/bills/[id] */
+export interface BillDetail {
+  bill: BillWithLines;
+  issues: Issue[];
+  document: DocumentRow | null;
+  document_url: string | null; // short-lived signed link to the original file
+  supplier: ReckonSupplier | null;
+  supplier_settings: SupplierSettings | null;
+  candidates: Array<{ list_id: string; name: string; score: number }>; // likely suppliers when none is matched
+  duplicates: Bill[]; // other bills here with the same supplier and Ref No.
+  attempts: PostAttempt[];
+  events: BillEvent[];
+  next_id: string | null; // the next bill waiting to be checked, for "approve and next"
+}
+
+/** PUT /api/bills/[id] — save edits. 409 with code "stale" when someone else saved first. */
+export interface SaveBillBody {
+  version: number;
+  patch: BillPatch;
+  lines?: NewBillLine[]; // when present, replaces all lines
+}
+export interface SaveBillResponse {
+  bill: BillWithLines;
+  issues: Issue[];
+}
+
+/**
+ * POST /api/bills/[id]/rederive — rebuild the lines from the AI's reading: after switching between summary and
+ * line-by-line, or after choosing a different supplier (so that supplier's usual coding applies).
+ */
+export interface RederiveBody {
+  version: number;
+  line_mode: LineMode;
+}
+
+/**
+ * POST /api/bills/[id]/approve — saves any last edits, re-checks everything, and marks the bill ready to send.
+ * 422 with code "not_approvable" and the issues when a check fails.
+ */
+export interface ApproveBody extends SaveBillBody {
+  acknowledged: string[]; // warning codes the reviewer ticked
+}
+export interface NotApprovableError extends ApiError {
+  code: "not_approvable";
+  issues: Issue[];
+}
+// POST /api/bills/[id]/unapprove — back to needs_review (from approved or post_failed). Answers SaveBillResponse.
+// POST /api/bills/[id]/discard  { reason: string } — answers SaveBillResponse.
+// POST /api/bills/[id]/restore — discarded back to needs_review. Answers SaveBillResponse.
+
+// --- sending to Reckon -------------------------------------------------------------------------------------------------
+
+/** POST /api/reckon/post — send approved bills to Reckon in one request. Can take a few minutes. */
+export interface PostBillsBody {
+  bill_ids: string[];
+}
+export interface PostResult {
+  bill_id: string;
+  status: BillStatus; // where the bill ended up: posted, posting (Reckon still working), post_failed, post_unknown ...
+  message: string | null; // plain-language explanation when it is not simply "posted"
+}
+export interface PostBillsResponse {
+  results: PostResult[];
+}
+
+/**
+ * POST /api/reckon/tick — housekeeping the browser calls every few seconds while anything is in flight (and a
+ * scheduled job calls regardless): collects answers Reckon was still working on, checks unconfirmed sends against
+ * Reckon, finishes a pending sync, and releases documents stuck in "reading".
+ */
+export interface TickResponse {
+  changed: number; // how many bills/documents changed state; the UI refreshes when this is above zero
+  in_flight: number; // bills still posting or unconfirmed, plus documents being read right now
+}
+
+// --- Reckon connection (admin) -------------------------------------------------------------------------------------------
+
+/** GET /api/reckon/status */
+export interface ReckonStatusResponse extends ReckonConnectionStatus {
+  configured: boolean; // the hosting environment has the Reckon keys
+  missing_env: string[]; // names of the settings that are missing, for the setup screen
+}
+// GET /api/reckon/connect — browser navigation; redirects to Reckon's sign-in. Admin only.
+// GET /api/reckon/callback — Reckon redirects back here; ends at /settings?reckon=connected or ?reckon_error=...
+/** GET /api/reckon/files */
+export interface CompanyFilesResponse {
+  files: CompanyFile[];
+}
+/** PUT /api/reckon/connection */
+export interface SaveConnectionBody {
+  file_path: string;
+  file_username: string;
+  file_password?: string; // omitted = keep the stored one
+}
+/** POST /api/reckon/test — asks Reckon for the company name using the saved details. */
+export interface TestConnectionResponse {
+  ok: boolean;
+  company_name: string | null;
+  message: string;
+}
+/** POST /api/reckon/sync — copies suppliers, accounts, tax codes, items and classes from Reckon. */
+export interface SyncResponse {
+  ok: boolean;
+  pending: boolean; // Reckon is still working; the tick will finish it
+  counts: { suppliers: number; accounts: number; taxCodes: number; items: number; classes: number } | null;
+  message: string;
+}
+// POST /api/reckon/disconnect — forgets the tokens and company-file password. Admin only. 204.
+// POST /api/reckon/resume — clears a pause after repeated errors. Admin only. 204.
+/** GET /api/reckon/log */
+export interface ReckonLogResponse {
+  entries: ReckonLogEntry[];
+}
+/** POST /api/reckon/suppliers — creates a supplier in Reckon and in the local list. */
+export interface CreateSupplierBody {
+  name: string;
+  abn?: string;
+}
+export interface CreateSupplierResponse {
+  supplier: ReckonSupplier;
+}
+
+// --- suppliers and settings --------------------------------------------------------------------------------------------
+
+/** GET /api/suppliers/[listId] */
+export interface SupplierDetail {
+  supplier: ReckonSupplier;
+  settings: SupplierSettings | null;
+  rules: SupplierLineRule[];
+}
+/** PUT /api/suppliers/[listId] — body is the fields to change; answers the saved SupplierSettings. */
+export type SaveSupplierSettingsBody = Partial<Omit<SupplierSettings, "supplier_list_id" | "updated_at">>;
+// DELETE /api/suppliers/rules/[id] — forget one learnt line rule. 204.
+
+/** GET /api/settings (any staff) and PUT /api/settings (admin; body is the fields to change). */
+export type SettingsResponse = AppSettings;

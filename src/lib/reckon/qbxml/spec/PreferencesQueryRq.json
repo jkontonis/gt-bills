@@ -1,0 +1,1 @@
+{"message":"PreferencesQueryRq","edition":"AU","maxVersion":"6.1","source":"Intuit OSR (qbXML), cut to AU <= 6.1 by tools/gen-qbxml-spec.py","overlays":[],"root":{"name":"PreferencesQueryRq","type":"Aggregate","required":true,"min":1,"max":1,"children":[{"name":"IncludeRetElement","type":"STRTYPE","required":false,"min":0,"max":null,"maxLength":50}]}}

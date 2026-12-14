@@ -1,0 +1,628 @@
+/**
+ * What may be stored, checked in one place before either implementation of the Repo writes anything.
+ *
+ * Why this exists when the database has its own constraints (supabase/schema.sql):
+ *   * Some mistakes never reach a constraint. JSON turns NaN into null, so an amount that went wrong in arithmetic
+ *     would be stored as "no amount"; Postgres reads the date 01/02/2026 the American way. Those are refused here.
+ *   * The in-memory Repo has no database behind it, and must refuse the same things the real one does. Both call
+ *     the same functions, so they refuse the same input with the same words.
+ * The value lists below mirror the check constraints in schema.sql. Keep the two in step.
+ *
+ * Every function returns a clean copy holding only the columns it knows, so a stray key on the caller's object is
+ * never written. Messages name the field, never its contents (a field may hold a secret).
+ */
+import type {
+  AppSettings,
+  AttemptOutcome,
+  Bill,
+  BillDocType,
+  BillStatus,
+  DocumentRow,
+  LineMode,
+  LineTarget,
+  NewBill,
+  NewBillLine,
+  PostAttempt,
+  ReckonAccount,
+  ReckonClass,
+  ReckonConnection,
+  ReckonItem,
+  ReckonLogEntry,
+  ReckonSupplier,
+  ReckonTaxCode,
+  SupplierAlias,
+  SupplierLineRule,
+  SupplierSettings,
+} from "@/lib/types";
+import { RepoInputError } from "./errors";
+import type { BillPatch, BillSystemPatch, NewDocument } from "./types";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The value lists (the check constraints in schema.sql)
+// ---------------------------------------------------------------------------------------------------------------------
+export const BILL_STATUSES: readonly BillStatus[] = ["needs_review", "approved", "posting", "posted", "post_failed", "post_unknown", "discarded"];
+/** The statuses in which save_bill accepts a reviewer's edits. */
+export const SAVEABLE_STATUSES: readonly BillStatus[] = ["needs_review", "approved", "post_failed"];
+export const DOC_TYPES: readonly BillDocType[] = ["bill", "credit"];
+export const LINE_MODES: readonly LineMode[] = ["summary", "lines"];
+export const CONFIDENCES: readonly NonNullable<Bill["confidence"]>[] = ["high", "medium", "low"];
+export const LINE_TARGETS: readonly LineTarget[] = ["account", "item"];
+export const DOCUMENT_STATUSES: readonly DocumentRow["status"][] = ["uploaded", "reading", "read", "no_bill", "failed"];
+export const DOCUMENT_SOURCES: readonly DocumentRow["source"][] = ["upload", "email"];
+export const ATTEMPT_OUTCOMES: readonly AttemptOutcome[] = ["sending", "pending", "succeeded", "failed", "unknown"];
+export const LOG_PURPOSES: readonly ReckonLogEntry["purpose"][] = ["post", "duplicate_check", "reconcile", "sync", "test", "poll"];
+export const AMOUNTS_MODES: readonly AppSettings["amounts_mode"][] = ["net", "gross"];
+export const PENDING_PURPOSES: readonly NonNullable<ReckonConnection["pending_request_purpose"]>[] = ["sync", "duplicate_check", "test", "reconcile"];
+
+/** What an encrypted secret looks like (lib/crypto writes "v1.<iv>.<tag>.<ciphertext>"); the database insists on it too. */
+const ENCRYPTED = /^v[0-9]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INT4_MAX = 2147483647;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Small pieces
+// ---------------------------------------------------------------------------------------------------------------------
+function bad(message: string): never {
+  throw new RepoInputError(message);
+}
+
+/** True for an id as the database writes one. Anything else cannot be the id of a row. */
+export function isUuid(v: unknown): v is string {
+  return typeof v === "string" && UUID.test(v);
+}
+
+function record(v: unknown, name: string): Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) bad(`${name} must be an object.`);
+  return v as Record<string, unknown>;
+}
+
+function text(v: unknown, name: string): string {
+  if (typeof v !== "string") bad(`${name} must be text.`);
+  return v;
+}
+
+function filledText(v: unknown, name: string): string {
+  if (typeof v !== "string" || v === "") bad(`${name} must be text and cannot be empty.`);
+  return v;
+}
+
+function optText(v: unknown, name: string): string | null {
+  return v === null || v === undefined ? null : text(v, name);
+}
+
+/** An id that points at another row. Stored in lower case, as the database writes it. */
+function id(v: unknown, name: string): string {
+  if (!isUuid(v)) bad(`${name} must be an id (a UUID).`);
+  return v.toLowerCase();
+}
+
+function optId(v: unknown, name: string): string | null {
+  return v === null || v === undefined ? null : id(v, name);
+}
+
+function oneOf<T extends string>(v: unknown, allowed: readonly T[], name: string): T {
+  if (typeof v !== "string" || !(allowed as readonly string[]).includes(v)) {
+    bad(`${name} must be one of: ${allowed.join(", ")}.`);
+  }
+  return v as T;
+}
+
+function optOneOf<T extends string>(v: unknown, allowed: readonly T[], name: string): T | null {
+  return v === null || v === undefined ? null : oneOf(v, allowed, name);
+}
+
+function flag(v: unknown, name: string): boolean {
+  if (typeof v !== "boolean") bad(`${name} must be true or false.`);
+  return v;
+}
+
+/** A whole number that fits a Postgres integer column. */
+function int(v: unknown, name: string, min = -INT4_MAX - 1): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > INT4_MAX) {
+    bad(`${name} must be a whole number${min === 0 ? " of zero or more" : min === 1 ? " of one or more" : ""}.`);
+  }
+  return v;
+}
+
+function optInt(v: unknown, name: string, min?: number): number | null {
+  return v === null || v === undefined ? null : int(v, name, min);
+}
+
+/** Money: whole cents. Never a fraction, never NaN (which JSON would quietly turn into "no amount"). */
+function cents(v: unknown, name: string): number {
+  if (typeof v !== "number" || !Number.isSafeInteger(v)) bad(`${name} must be a whole number of cents.`);
+  return v;
+}
+
+function optCents(v: unknown, name: string): number | null {
+  return v === null || v === undefined ? null : cents(v, name);
+}
+
+function optNumber(v: unknown, name: string): number | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== "number" || !Number.isFinite(v)) bad(`${name} must be a number.`);
+  return v;
+}
+
+/** yyyy-mm-dd and a day that exists. Anything else is refused, so Postgres never gets to guess at 01/02/2026. */
+function optIsoDate(v: unknown, name: string): string | null {
+  if (v === null || v === undefined) return null;
+  const m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) : null;
+  if (!m) bad(`${name} must be a date written yyyy-mm-dd.`);
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const d = new Date(Date.UTC(2000, month - 1, day));
+  d.setUTCFullYear(year);
+  if (year < 1 || d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    bad(`${name} is not a day that exists.`);
+  }
+  return v as string;
+}
+
+/**
+ * An ISO timestamp that says which time zone it is in (ends in Z or an offset). One without a zone would mean
+ * different moments to the database and to JavaScript, so it is refused.
+ */
+function optTimestamp(v: unknown, name: string): string | null {
+  if (v === null || v === undefined) return null;
+  if (
+    typeof v !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}(:?\d{2})?)$/.test(v) ||
+    Number.isNaN(Date.parse(v))
+  ) {
+    bad(`${name} must be an ISO timestamp with a time zone, like 2026-12-14T02:00:00Z.`);
+  }
+  return v;
+}
+
+function textList(v: unknown, name: string): string[] {
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) bad(`${name} must be a list of text.`);
+  return [...(v as string[])];
+}
+
+/** A value on its way into a jsonb column: what JSON makes of it, or null. Refuses what JSON cannot hold. */
+function jsonValue(v: unknown, name: string): unknown {
+  if (v === null || v === undefined) return null;
+  let written: string | undefined;
+  try {
+    written = JSON.stringify(v);
+  } catch {
+    bad(`${name} cannot be stored as JSON.`);
+  }
+  return written === undefined ? null : JSON.parse(written);
+}
+
+/** A secret column: empty, or something lib/crypto's encryptSecret wrote. The value itself is never quoted. */
+function optSecret(v: unknown, name: string): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== "string" || !ENCRYPTED.test(v)) {
+    bad(`${name} must be encrypted with encryptSecret before it is stored (or null to clear it).`);
+  }
+  return v;
+}
+
+/** Copies the checked value for each key of `spec` that is present (and not undefined) in the patch. */
+function patchOf<T>(patch: unknown, name: string, spec: { [K in keyof T]-?: (v: unknown, name: string) => T[K] }): Partial<T> {
+  const given = record(patch ?? {}, name);
+  const out: Partial<T> = {};
+  for (const key of Object.keys(spec) as (keyof T & string)[]) {
+    if (given[key] !== undefined) out[key] = spec[key](given[key], `${name}.${key}`);
+  }
+  return out;
+}
+
+const required =
+  <T extends string>(allowed: readonly T[]) =>
+  (v: unknown, name: string) =>
+    oneOf(v, allowed, name);
+const optional =
+  <T extends string>(allowed: readonly T[]) =>
+  (v: unknown, name: string) =>
+    optOneOf(v, allowed, name);
+const wholeFrom = (min: number) => (v: unknown, name: string) => int(v, name, min);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------------------------------
+export function checkedNewDocument(doc: NewDocument): NewDocument {
+  const d = record(doc, "document");
+  if (typeof d.size_bytes !== "number" || !Number.isSafeInteger(d.size_bytes) || d.size_bytes < 0) {
+    bad("document.size_bytes must be a whole number of zero or more.");
+  }
+  return {
+    storage_path: filledText(d.storage_path, "document.storage_path"),
+    file_name: text(d.file_name, "document.file_name"),
+    content_type: text(d.content_type, "document.content_type"),
+    size_bytes: d.size_bytes,
+    sha256: text(d.sha256, "document.sha256"),
+    source: oneOf(d.source, DOCUMENT_SOURCES, "document.source"),
+    source_ref: optText(d.source_ref, "document.source_ref"),
+    source_from: optText(d.source_from, "document.source_from"),
+    uploaded_by: optId(d.uploaded_by, "document.uploaded_by"),
+  };
+}
+
+export type DocumentPatch = Partial<Pick<DocumentRow, "status" | "error" | "kind_note" | "read_at">>;
+
+export function checkedDocumentPatch(patch: DocumentPatch): DocumentPatch {
+  return patchOf<Required<DocumentPatch>>(patch, "document", {
+    status: required(DOCUMENT_STATUSES),
+    error: optText,
+    kind_note: optText,
+    read_at: optTimestamp,
+  });
+}
+
+export function checkedDocumentStatus(v: unknown, name: string): DocumentRow["status"] {
+  return oneOf(v, DOCUMENT_STATUSES, name);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Bills
+// ---------------------------------------------------------------------------------------------------------------------
+/** "Posted" means it is in Reckon, so it must carry the transaction id Reckon gave it (bills_posted_has_txn). */
+export function checkPostedHasTxn(status: BillStatus, reckonTxnId: string | null): void {
+  if (status === "posted" && !reckonTxnId) bad("A bill cannot be marked posted without the transaction id Reckon gave it.");
+}
+
+export function checkedNewBill(bill: NewBill): NewBill {
+  const b = record(bill, "bill");
+  const out: NewBill = {
+    document_id: optId(b.document_id, "bill.document_id"),
+    doc_type: oneOf(b.doc_type, DOC_TYPES, "bill.doc_type"),
+    status: oneOf(b.status, BILL_STATUSES, "bill.status"),
+    supplier_list_id: optText(b.supplier_list_id, "bill.supplier_list_id"),
+    supplier_name_printed: optText(b.supplier_name_printed, "bill.supplier_name_printed"),
+    supplier_abn_printed: optText(b.supplier_abn_printed, "bill.supplier_abn_printed"),
+    invoice_number: optText(b.invoice_number, "bill.invoice_number"),
+    ref_number: optText(b.ref_number, "bill.ref_number"),
+    invoice_date: optIsoDate(b.invoice_date, "bill.invoice_date"),
+    due_date: optIsoDate(b.due_date, "bill.due_date"),
+    po_number: optText(b.po_number, "bill.po_number"),
+    memo: optText(b.memo, "bill.memo"),
+    subtotal_cents: optCents(b.subtotal_cents, "bill.subtotal_cents"),
+    gst_cents: optCents(b.gst_cents, "bill.gst_cents"),
+    total_cents: optCents(b.total_cents, "bill.total_cents"),
+    line_mode: oneOf(b.line_mode, LINE_MODES, "bill.line_mode"),
+    page_from: optInt(b.page_from, "bill.page_from"),
+    page_to: optInt(b.page_to, "bill.page_to"),
+    extraction: jsonValue(b.extraction, "bill.extraction"),
+    reader_note: optText(b.reader_note, "bill.reader_note"),
+    confidence: optOneOf(b.confidence, CONFIDENCES, "bill.confidence"),
+    bank_bsb_printed: optText(b.bank_bsb_printed, "bill.bank_bsb_printed"),
+    bank_account_printed: optText(b.bank_account_printed, "bill.bank_account_printed"),
+    acknowledged_warnings: textList(b.acknowledged_warnings, "bill.acknowledged_warnings"),
+    approved_by: optId(b.approved_by, "bill.approved_by"),
+    approved_at: optTimestamp(b.approved_at, "bill.approved_at"),
+    posted_by: optId(b.posted_by, "bill.posted_by"),
+    posted_at: optTimestamp(b.posted_at, "bill.posted_at"),
+    reckon_txn_id: optText(b.reckon_txn_id, "bill.reckon_txn_id"),
+    reckon_total_cents: optCents(b.reckon_total_cents, "bill.reckon_total_cents"),
+    post_error: optText(b.post_error, "bill.post_error"),
+    discard_reason: optText(b.discard_reason, "bill.discard_reason"),
+    created_by: optId(b.created_by, "bill.created_by"),
+  };
+  checkPostedHasTxn(out.status, out.reckon_txn_id);
+  return out;
+}
+
+export function checkedLines(lines: NewBillLine[]): NewBillLine[] {
+  if (!Array.isArray(lines)) bad("The lines must be a list.");
+  const taken = new Set<number>();
+  return lines.map((line, i) => {
+    const l = record(line, `line ${i}`);
+    const position = int(l.position, `line ${i}.position`, 0);
+    if (taken.has(position)) bad(`Two lines share position ${position}.`);
+    taken.add(position);
+    return {
+      position,
+      description: text(l.description, `line ${i}.description`),
+      quantity: optNumber(l.quantity, `line ${i}.quantity`),
+      unit_price: optNumber(l.unit_price, `line ${i}.unit_price`),
+      amount_ex_cents: cents(l.amount_ex_cents, `line ${i}.amount_ex_cents`),
+      gst_cents: cents(l.gst_cents, `line ${i}.gst_cents`),
+      tax_code: optText(l.tax_code, `line ${i}.tax_code`),
+      target: oneOf(l.target, LINE_TARGETS, `line ${i}.target`),
+      account_list_id: optText(l.account_list_id, `line ${i}.account_list_id`),
+      item_list_id: optText(l.item_list_id, `line ${i}.item_list_id`),
+      class_list_id: optText(l.class_list_id, `line ${i}.class_list_id`),
+    };
+  });
+}
+
+/**
+ * A reviewer's edits: only the columns save_bill accepts (its `patchable` list), each checked. A key that is
+ * present is applied (null clears the column); a key that is absent or undefined leaves the column alone.
+ */
+export function checkedBillPatch(patch: BillPatch): BillPatch {
+  return patchOf<Required<BillPatch>>(patch, "bill", {
+    doc_type: required(DOC_TYPES),
+    supplier_list_id: optText,
+    invoice_number: optText,
+    ref_number: optText,
+    invoice_date: optIsoDate,
+    due_date: optIsoDate,
+    po_number: optText,
+    memo: optText,
+    subtotal_cents: optCents,
+    gst_cents: optCents,
+    total_cents: optCents,
+    line_mode: required(LINE_MODES),
+    acknowledged_warnings: textList,
+  });
+}
+
+/** The columns the system sets alongside a status change, each checked. Nothing else can ride along. */
+export function checkedBillSystemPatch(patch: BillSystemPatch | undefined): BillSystemPatch {
+  return patchOf<Required<BillSystemPatch>>(patch, "bill", {
+    approved_by: optId,
+    approved_at: optTimestamp,
+    posted_by: optId,
+    posted_at: optTimestamp,
+    reckon_txn_id: optText,
+    reckon_total_cents: optCents,
+    post_error: optText,
+    discard_reason: optText,
+  });
+}
+
+export function checkedBillStatus(v: unknown, name: string): BillStatus {
+  return oneOf(v, BILL_STATUSES, name);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sending to Reckon
+// ---------------------------------------------------------------------------------------------------------------------
+export type NewAttempt = Omit<PostAttempt, "id" | "started_at" | "resolved_at">;
+export type AttemptPatch = Partial<
+  Pick<PostAttempt, "outcome" | "request_id" | "http_status" | "status_code" | "status_message" | "txn_id" | "resolved_at">
+>;
+
+export function checkedNewAttempt(attempt: NewAttempt): NewAttempt {
+  const a = record(attempt, "attempt");
+  return {
+    bill_id: id(a.bill_id, "attempt.bill_id"),
+    batch_id: filledText(a.batch_id, "attempt.batch_id"),
+    marker: filledText(a.marker, "attempt.marker"),
+    outcome: oneOf(a.outcome, ATTEMPT_OUTCOMES, "attempt.outcome"),
+    request_id: optText(a.request_id, "attempt.request_id"),
+    http_status: optInt(a.http_status, "attempt.http_status"),
+    status_code: optInt(a.status_code, "attempt.status_code"),
+    status_message: optText(a.status_message, "attempt.status_message"),
+    txn_id: optText(a.txn_id, "attempt.txn_id"),
+    started_by: optId(a.started_by, "attempt.started_by"),
+  };
+}
+
+export function checkedAttemptPatch(patch: AttemptPatch): AttemptPatch {
+  return patchOf<Required<AttemptPatch>>(patch, "attempt", {
+    outcome: required(ATTEMPT_OUTCOMES),
+    request_id: optText,
+    http_status: optInt,
+    status_code: optInt,
+    status_message: optText,
+    txn_id: optText,
+    resolved_at: optTimestamp,
+  });
+}
+
+export function checkedOutcomes(outcomes: AttemptOutcome[]): AttemptOutcome[] {
+  if (!Array.isArray(outcomes)) bad("The outcomes must be a list.");
+  return outcomes.map((o) => oneOf(o, ATTEMPT_OUTCOMES, "outcome"));
+}
+
+export type NewLogEntry = Omit<ReckonLogEntry, "id" | "created_at">;
+
+export function checkedLogEntry(entry: NewLogEntry): NewLogEntry {
+  const e = record(entry, "log entry");
+  return {
+    purpose: oneOf(e.purpose, LOG_PURPOSES, "log entry.purpose"),
+    batch_id: optText(e.batch_id, "log entry.batch_id"),
+    request_xml: optText(e.request_xml, "log entry.request_xml"),
+    http_status: optInt(e.http_status, "log entry.http_status"),
+    request_id: optText(e.request_id, "log entry.request_id"),
+    response_xml: optText(e.response_xml, "log entry.response_xml"),
+    error: optText(e.error, "log entry.error"),
+    duration_ms: optInt(e.duration_ms, "log entry.duration_ms"),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reference data copied from Reckon
+// ---------------------------------------------------------------------------------------------------------------------
+function refRows<T extends { list_id: string }>(rows: unknown, what: string, shape: (r: Record<string, unknown>, name: string) => T): T[] {
+  if (!Array.isArray(rows)) bad(`The ${what} to sync must be a list.`);
+  const seen = new Set<string>();
+  return rows.map((row, i) => {
+    const out = shape(record(row, `${what} ${i}`), `${what} ${i}`);
+    // One statement cannot write the same entry twice, and which copy should win would be a guess.
+    if (seen.has(out.list_id)) bad(`The ${what} to sync list the same list_id twice.`);
+    seen.add(out.list_id);
+    return out;
+  });
+}
+
+export function checkedSuppliers(rows: Omit<ReckonSupplier, "synced_at">[]): Omit<ReckonSupplier, "synced_at">[] {
+  return refRows(rows, "suppliers", (r, n) => ({
+    list_id: filledText(r.list_id, `${n}.list_id`),
+    name: text(r.name, `${n}.name`),
+    company_name: optText(r.company_name, `${n}.company_name`),
+    abn: optText(r.abn, `${n}.abn`),
+    terms_name: optText(r.terms_name, `${n}.terms_name`),
+    is_active: flag(r.is_active, `${n}.is_active`),
+    time_modified: optText(r.time_modified, `${n}.time_modified`),
+  }));
+}
+
+export function checkedAccounts(rows: Omit<ReckonAccount, "synced_at">[]): Omit<ReckonAccount, "synced_at">[] {
+  return refRows(rows, "accounts", (r, n) => ({
+    list_id: filledText(r.list_id, `${n}.list_id`),
+    full_name: text(r.full_name, `${n}.full_name`),
+    account_type: text(r.account_type, `${n}.account_type`),
+    account_number: optText(r.account_number, `${n}.account_number`),
+    tax_code: optText(r.tax_code, `${n}.tax_code`),
+    description: optText(r.description, `${n}.description`),
+    is_active: flag(r.is_active, `${n}.is_active`),
+  }));
+}
+
+export function checkedTaxCodes(rows: Omit<ReckonTaxCode, "synced_at">[]): Omit<ReckonTaxCode, "synced_at">[] {
+  return refRows(rows, "tax codes", (r, n) => ({
+    list_id: filledText(r.list_id, `${n}.list_id`),
+    name: text(r.name, `${n}.name`),
+    description: optText(r.description, `${n}.description`),
+    is_taxable: flag(r.is_taxable, `${n}.is_taxable`),
+    purchase_rate_percent: optNumber(r.purchase_rate_percent, `${n}.purchase_rate_percent`),
+    is_active: flag(r.is_active, `${n}.is_active`),
+  }));
+}
+
+export function checkedItems(rows: Omit<ReckonItem, "synced_at">[]): Omit<ReckonItem, "synced_at">[] {
+  return refRows(rows, "items", (r, n) => ({
+    list_id: filledText(r.list_id, `${n}.list_id`),
+    full_name: text(r.full_name, `${n}.full_name`),
+    item_type: text(r.item_type, `${n}.item_type`),
+    description: optText(r.description, `${n}.description`),
+    purchase_tax_code: optText(r.purchase_tax_code, `${n}.purchase_tax_code`),
+    is_active: flag(r.is_active, `${n}.is_active`),
+  }));
+}
+
+export function checkedClasses(rows: Omit<ReckonClass, "synced_at">[]): Omit<ReckonClass, "synced_at">[] {
+  return refRows(rows, "classes", (r, n) => ({
+    list_id: filledText(r.list_id, `${n}.list_id`),
+    full_name: text(r.full_name, `${n}.full_name`),
+    is_active: flag(r.is_active, `${n}.is_active`),
+  }));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the app has learnt about suppliers
+// ---------------------------------------------------------------------------------------------------------------------
+export type SupplierSettingsPatch = Partial<Omit<SupplierSettings, "supplier_list_id" | "updated_at">>;
+
+export function checkedSupplierListId(v: unknown): string {
+  return filledText(v, "supplier_list_id");
+}
+
+export function checkedSupplierSettingsPatch(patch: SupplierSettingsPatch): SupplierSettingsPatch {
+  return patchOf<Required<SupplierSettingsPatch>>(patch, "supplier settings", {
+    line_mode: required(LINE_MODES),
+    default_account_list_id: optText,
+    default_class_list_id: optText,
+    default_tax_code: optText,
+    notes: optText,
+    bank_bsb: optText,
+    bank_account: optText,
+  });
+}
+
+export type NewLineRule = Omit<SupplierLineRule, "id" | "uses" | "updated_at">;
+
+export function checkedLineRule(rule: NewLineRule): NewLineRule {
+  const r = record(rule, "rule");
+  return {
+    supplier_list_id: filledText(r.supplier_list_id, "rule.supplier_list_id"),
+    match_text: filledText(r.match_text, "rule.match_text"),
+    target: oneOf(r.target, LINE_TARGETS, "rule.target"),
+    account_list_id: optText(r.account_list_id, "rule.account_list_id"),
+    item_list_id: optText(r.item_list_id, "rule.item_list_id"),
+    class_list_id: optText(r.class_list_id, "rule.class_list_id"),
+    tax_code: optText(r.tax_code, "rule.tax_code"),
+  };
+}
+
+export type NewAlias = Omit<SupplierAlias, "id" | "created_at">;
+
+export function checkedAlias(alias: NewAlias): NewAlias {
+  const a = record(alias, "alias");
+  return {
+    alias: filledText(a.alias, "alias.alias"),
+    abn: optText(a.abn, "alias.abn"),
+    supplier_list_id: filledText(a.supplier_list_id, "alias.supplier_list_id"),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Settings and the Reckon connection
+// ---------------------------------------------------------------------------------------------------------------------
+export function checkedSettingsPatch(patch: Partial<AppSettings>): Partial<AppSettings> {
+  return patchOf<AppSettings>(patch, "settings", {
+    gst_tax_code: filledText,
+    gst_free_tax_code: filledText,
+    amounts_mode: required(AMOUNTS_MODES),
+    ap_account_list_id: optText,
+    unknown_grace_minutes: wholeFrom(0),
+  });
+}
+
+export type ConnectionPatch = Partial<Omit<ReckonConnection, "id" | "updated_at">>;
+
+export function checkedConnectionPatch(patch: ConnectionPatch): ConnectionPatch {
+  return patchOf<Required<ConnectionPatch>>(patch, "connection", {
+    access_token_enc: optSecret,
+    access_token_expires_at: optTimestamp,
+    refresh_token_enc: optSecret,
+    refresh_token_obtained_at: optTimestamp,
+    file_path: optText,
+    file_username: optText,
+    file_password_enc: optSecret,
+    connected_by: optId,
+    connected_at: optTimestamp,
+    company_name: optText,
+    last_sync_at: optTimestamp,
+    last_sync_error: optText,
+    pending_request_id: optText,
+    pending_request_purpose: optional(PENDING_PURPOSES),
+    pending_request_started_at: optTimestamp,
+    consecutive_errors: wholeFrom(0),
+    paused_until: optTimestamp,
+    last_error: optText,
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Locks, the audit trail, list options
+// ---------------------------------------------------------------------------------------------------------------------
+export function checkedLock(name: string, owner: string): void {
+  filledText(name, "The lock's name");
+  filledText(owner, "The lock's owner");
+}
+
+/** How long a lock is held for when nobody releases it: a whole number of seconds, one or more. */
+export function checkedLockSeconds(ttlSeconds: number): number {
+  return int(ttlSeconds, "The lock's time to live in seconds", 1);
+}
+
+export interface NewEvent {
+  bill_id: string | null;
+  document_id: string | null;
+  actor_id: string | null;
+  type: string;
+  detail: string | null;
+}
+
+export function checkedEvent(event: NewEvent): NewEvent {
+  const e = record(event, "event");
+  return {
+    bill_id: optId(e.bill_id, "event.bill_id"),
+    document_id: optId(e.document_id, "event.document_id"),
+    actor_id: optId(e.actor_id, "event.actor_id"),
+    type: filledText(e.type, "event.type"),
+    detail: optText(e.detail, "event.detail"),
+  };
+}
+
+/** A page size or an offset: missing means the default, and anything below zero counts as zero. */
+export function pageNumber(v: number | undefined, fallback: number, name: string): number {
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== "number" || !Number.isFinite(v)) bad(`${name} must be a number.`);
+  return Math.min(Math.max(0, Math.trunc(v)), INT4_MAX);
+}
+
+/**
+ * A Ref No. as the duplicate check compares it: without the spaces, tabs and line ends around it, in lower case.
+ * find_bills_by_supplier_ref() in schema.sql does the same with btrim(..., E' \t\r\n') and lower().
+ */
+export function refKey(refNumber: string | null | undefined): string {
+  return (refNumber ?? "").replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").toLowerCase();
+}

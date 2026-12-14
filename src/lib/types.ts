@@ -1,0 +1,368 @@
+/**
+ * Shared domain types. These mirror the database tables (supabase/migrations) one to one:
+ * a field here is a column there, with the same name.
+ *
+ * Money is always whole cents in a `number` (columns end in `_cents`). Dates are ISO `yyyy-mm-dd` strings,
+ * timestamps are ISO strings. Reckon list entries (suppliers, accounts, items, classes) are referred to by their
+ * Reckon ListID; tax codes are referred to by their Reckon name (for example `NCG`).
+ */
+
+export type Cents = number;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Staff (the sign-in allow-list)
+// ---------------------------------------------------------------------------------------------------------------------
+export interface Staff {
+  id: string;
+  email: string;
+  full_name: string;
+  role: "admin" | "user";
+  active: boolean;
+  user_id: string | null;
+  created_at: string;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Documents: the original file a person dropped in (or that arrived by email)
+// ---------------------------------------------------------------------------------------------------------------------
+export type DocumentStatus =
+  | "uploaded" // stored, not read yet
+  | "reading" // the AI is reading it now
+  | "read" // one or more bills were made from it
+  | "no_bill" // read, but it is not an invoice or credit note (statement, remittance, delivery docket ...)
+  | "failed"; // could not be read; `error` says why
+
+export interface DocumentRow {
+  id: string;
+  storage_path: string; // object path inside the private `bill-documents` bucket
+  file_name: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string; // of the file bytes; the same file dropped twice is caught by this
+  source: "upload" | "email";
+  source_ref: string | null; // for email: the message id
+  source_from: string | null; // for email: who sent it
+  status: DocumentStatus;
+  error: string | null;
+  kind_note: string | null; // when status is no_bill: what it looks like ("supplier statement")
+  uploaded_by: string | null; // staff.id
+  created_at: string;
+  read_at: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Bills: one supplier invoice or credit note on its way into Reckon
+// ---------------------------------------------------------------------------------------------------------------------
+export type BillStatus =
+  | "needs_review" // read by the AI, waiting for a person to check it
+  | "approved" // checked by a person, waiting to be sent to Reckon
+  | "posting" // being sent to Reckon right now (locked against a second send)
+  | "posted" // in Reckon; `reckon_txn_id` is set
+  | "post_failed" // Reckon definitely did not create it; it can be fixed and sent again
+  | "post_unknown" // sent, but the outcome is not confirmed yet; it is checked against Reckon before any resend
+  | "discarded"; // thrown out by a person (not a bill, a duplicate, sent to us by mistake)
+
+export type BillDocType = "bill" | "credit";
+
+/** How the bill is coded: one line per tax treatment using the supplier's usual account, or every invoice line. */
+export type LineMode = "summary" | "lines";
+
+export interface Bill {
+  id: string;
+  document_id: string | null;
+  doc_type: BillDocType;
+  status: BillStatus;
+  version: number; // goes up by one on every save; a save with a stale version is refused
+
+  supplier_list_id: string | null; // Reckon supplier, once matched or chosen
+  supplier_name_printed: string | null; // as printed on the document
+  supplier_abn_printed: string | null; // 11 digits, no spaces
+
+  invoice_number: string | null; // as printed
+  ref_number: string | null; // what goes to Reckon as the bill's Ref No. (20 characters at most)
+  invoice_date: string | null; // yyyy-mm-dd
+  due_date: string | null; // yyyy-mm-dd
+  po_number: string | null;
+  memo: string | null;
+
+  // the totals printed on the document (credit notes are stored as positive amounts)
+  subtotal_cents: Cents | null; // before GST
+  gst_cents: Cents | null;
+  total_cents: Cents | null; // including GST
+
+  line_mode: LineMode;
+  page_from: number | null; // where it sits inside the document, when one file holds several invoices
+  page_to: number | null;
+
+  extraction: unknown | null; // the AI's reading, kept as it was (an ExtractedInvoice), for re-deriving lines
+  reader_note: string | null; // anything odd the AI noticed, shown to the reviewer
+  confidence: "high" | "medium" | "low" | null;
+  bank_bsb_printed: string | null; // payment details printed on the document, digits only
+  bank_account_printed: string | null;
+  acknowledged_warnings: string[]; // warning codes the reviewer has ticked off
+
+  approved_by: string | null; // staff.id
+  approved_at: string | null;
+  posted_by: string | null;
+  posted_at: string | null;
+  reckon_txn_id: string | null;
+  reckon_total_cents: Cents | null; // the total Reckon reported back for the created bill
+  post_error: string | null; // plain-language reason for post_failed / post_unknown
+  discard_reason: string | null;
+
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type LineTarget = "account" | "item";
+
+/** A line exactly as it will be sent to Reckon. Summary mode simply has fewer, synthesised lines. */
+export interface BillLine {
+  id: string;
+  bill_id: string;
+  position: number; // 0-based order on the bill
+  description: string;
+  quantity: number | null; // informational for account lines; sent to Reckon for item lines
+  unit_price: number | null; // dollars, informational (can have more than two decimals)
+  amount_ex_cents: Cents; // excluding GST; negative for a discount line
+  gst_cents: Cents; // GST on this line
+  tax_code: string | null; // Reckon tax code name, e.g. NCG
+  target: LineTarget;
+  account_list_id: string | null; // when target = account
+  item_list_id: string | null; // when target = item
+  class_list_id: string | null;
+}
+
+export type NewBill = Omit<Bill, "id" | "version" | "created_at" | "updated_at">;
+export type NewBillLine = Omit<BillLine, "id" | "bill_id">;
+export interface BillWithLines extends Bill {
+  lines: BillLine[];
+}
+
+/** One row of the inbox / history lists. */
+export interface BillListItem extends Bill {
+  supplier_name: string | null; // Reckon supplier name when matched, else the printed name
+  document_file_name: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sending to Reckon
+// ---------------------------------------------------------------------------------------------------------------------
+export type AttemptOutcome =
+  | "sending" // written before the request leaves, so a crash mid-send is visible
+  | "pending" // Reckon accepted it and is still working (HTTP 202); `request_id` is the handle to poll
+  | "succeeded" // Reckon created the bill
+  | "failed" // Reckon definitely did not create it
+  | "unknown"; // no usable answer came back; must be reconciled against Reckon
+
+export interface PostAttempt {
+  id: string;
+  bill_id: string;
+  batch_id: string; // bills sent together in one request share this
+  marker: string; // short unique tag written into the Reckon memo, e.g. "GTB-7K2M9QXA"; used to find the bill again
+  outcome: AttemptOutcome;
+  request_id: string | null; // Reckon's RequestId for a 202
+  http_status: number | null;
+  status_code: number | null; // qbXML statusCode of this bill's response
+  status_message: string | null;
+  txn_id: string | null;
+  started_by: string | null; // staff.id
+  started_at: string;
+  resolved_at: string | null;
+}
+
+/** Raw request/response log, admin only. Never contains the company-file password or tokens. */
+export interface ReckonLogEntry {
+  id: string;
+  purpose: "post" | "duplicate_check" | "reconcile" | "sync" | "test" | "poll";
+  batch_id: string | null;
+  request_xml: string | null;
+  http_status: number | null;
+  request_id: string | null;
+  response_xml: string | null;
+  error: string | null;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reference data copied from Reckon
+// ---------------------------------------------------------------------------------------------------------------------
+export interface ReckonSupplier {
+  list_id: string;
+  name: string;
+  company_name: string | null;
+  abn: string | null; // 11 digits when Reckon has one
+  terms_name: string | null;
+  is_active: boolean;
+  time_modified: string | null;
+  synced_at: string;
+}
+
+export interface ReckonAccount {
+  list_id: string;
+  full_name: string; // "Parent:Child"
+  account_type: string; // Reckon AccountType, e.g. Expense, CostOfGoodsSold, FixedAsset
+  account_number: string | null;
+  tax_code: string | null; // the account's default tax code, if any
+  description: string | null;
+  is_active: boolean;
+  synced_at: string;
+}
+
+export interface ReckonTaxCode {
+  list_id: string;
+  name: string; // e.g. NCG
+  description: string | null;
+  is_taxable: boolean;
+  purchase_rate_percent: number | null; // e.g. 10 for NCG, 0 for NCF; null when Reckon gives no rate
+  is_active: boolean;
+  synced_at: string;
+}
+
+export interface ReckonItem {
+  list_id: string;
+  full_name: string;
+  item_type: string; // Service, Inventory, NonInventory, OtherCharge ...
+  description: string | null; // purchase description when there is one
+  purchase_tax_code: string | null;
+  is_active: boolean;
+  synced_at: string;
+}
+
+export interface ReckonClass {
+  list_id: string;
+  full_name: string;
+  is_active: boolean;
+  synced_at: string;
+}
+
+export interface RefData {
+  suppliers: ReckonSupplier[];
+  accounts: ReckonAccount[];
+  taxCodes: ReckonTaxCode[];
+  items: ReckonItem[];
+  classes: ReckonClass[];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the app has learnt about each supplier
+// ---------------------------------------------------------------------------------------------------------------------
+export interface SupplierSettings {
+  supplier_list_id: string;
+  line_mode: LineMode;
+  default_account_list_id: string | null;
+  default_class_list_id: string | null;
+  default_tax_code: string | null; // null = follow what the invoice shows
+  notes: string | null; // plain-English reading notes handed to the AI for this supplier's documents
+  bank_bsb: string | null; // payment details last confirmed by a person, digits only
+  bank_account: string | null;
+  updated_at: string;
+}
+
+/** "For this supplier, a line reading X is coded to account Y with tax code Z." Learnt when a person approves a bill. */
+export interface SupplierLineRule {
+  id: string;
+  supplier_list_id: string;
+  match_text: string; // normalised description (see normaliseDescription)
+  target: LineTarget;
+  account_list_id: string | null;
+  item_list_id: string | null;
+  class_list_id: string | null;
+  tax_code: string | null;
+  uses: number;
+  updated_at: string;
+}
+
+/** "A document printed with this name / ABN belongs to this Reckon supplier." Learnt when a person picks the supplier. */
+export interface SupplierAlias {
+  id: string;
+  alias: string; // normalised printed name
+  abn: string | null;
+  supplier_list_id: string;
+  created_at: string;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Settings and the Reckon connection
+// ---------------------------------------------------------------------------------------------------------------------
+export interface AppSettings {
+  gst_tax_code: string; // tax code for purchases with GST, normally NCG
+  gst_free_tax_code: string; // tax code for GST-free purchases, normally NCF
+  amounts_mode: "net" | "gross"; // how amounts are sent to Reckon; net (excluding GST) is the safe default
+  ap_account_list_id: string | null; // Accounts Payable account to use; null lets Reckon pick its default
+  unknown_grace_minutes: number; // how long a send may stay unconfirmed before "not found in Reckon" means it failed
+}
+
+/**
+ * The single Reckon connection. Only the server (service role) can read this table.
+ * Fields ending in `_enc` are encrypted with SECRETS_KEY (see lib/crypto).
+ */
+export interface ReckonConnection {
+  id: 1;
+  access_token_enc: string | null;
+  access_token_expires_at: string | null;
+  refresh_token_enc: string | null;
+  refresh_token_obtained_at: string | null;
+  file_path: string | null; // e.g. Q:\G&T Chickens.QBW
+  file_username: string | null;
+  file_password_enc: string | null;
+  connected_by: string | null; // staff.id
+  connected_at: string | null;
+  company_name: string | null; // the company name Reckon reported when the connection was last tested
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  /**
+   * A request other than a bill send that Reckon is still working on (HTTP 202). Nothing else may be sent to Reckon
+   * until it has been collected; `pending_request_purpose` says what to do with the answer.
+   */
+  pending_request_id: string | null;
+  pending_request_purpose: "sync" | "duplicate_check" | "test" | "reconcile" | null;
+  pending_request_started_at: string | null;
+  consecutive_errors: number; // processing errors in a row; sending pauses when this gets high
+  paused_until: string | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+/** What the browser is allowed to know about the connection. */
+export interface ReckonConnectionStatus {
+  connected: boolean; // has a refresh token
+  file_path: string | null;
+  file_username: string | null;
+  has_file_password: boolean;
+  connected_at: string | null;
+  company_name: string | null;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  sync_in_progress: boolean;
+  paused_until: string | null;
+  last_error: string | null;
+  refresh_token_obtained_at: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Audit trail
+// ---------------------------------------------------------------------------------------------------------------------
+export interface BillEvent {
+  id: string;
+  bill_id: string | null;
+  document_id: string | null;
+  actor_id: string | null; // staff.id; null for the system
+  actor_name: string | null;
+  type: string; // uploaded, read, edited, approved, unapproved, sent, posted, post_failed, reconciled, discarded, restored ...
+  detail: string | null;
+  created_at: string;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Checks shown to the reviewer
+// ---------------------------------------------------------------------------------------------------------------------
+export interface Issue {
+  code: string; // stable machine code, e.g. "total_mismatch"
+  level: "error" | "warning"; // errors block approval; warnings must be ticked off
+  message: string; // plain language, complete sentence
+  line?: number; // BillLine.position when it is about one line
+  field?: string; // Bill field name when it is about one field
+}
