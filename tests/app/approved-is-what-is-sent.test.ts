@@ -12,7 +12,7 @@
  * The real code, the in-memory Repo, and the mock of Reckon with the fake company file behind it.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reckonCheckNote } from "@/lib/bills/inReckon";
+import { needsAdmin, notSentQuestion, reckonCheckNote } from "@/lib/bills/inReckon";
 import { postBills, sentFingerprint, UNCONFIRMED_MESSAGE } from "@/lib/bills/posting";
 import { LOOKUP_ERROR_NEEDS_ADMIN_MS, needsAdminMessage, reconcileBill } from "@/lib/bills/reconcile";
 import { approveBill, billAnswer, discardBill, NotApprovable, saveBillEdits } from "@/lib/bills/service";
@@ -706,6 +706,9 @@ describe("X-3: Reckon keeps answering the lookup with an error", () => {
     expect(changed).toBe(0);
     expect(after.status).toBe("post_unknown");
     expect(after.post_error).toBe(needsAdminMessage(bill));
+    // (repair of X-3) the admin's question for it is the one that looks by Ref No. alone and settles it
+    expect(needsAdmin(after)).toBe(true);
+    expect(notSentQuestion(after)).toMatchObject({ tick: "I have looked in Reckon", confirmLabel: "Look by Ref No. and settle it" });
     expect(after.post_error).toMatch(/An admin needs to look at it/);
     expect(after.post_error).toMatch(new RegExp(`Ref No\\. ${bill.ref_number}`));
     expect(after.post_error).toMatch(/will not be sent again/);
