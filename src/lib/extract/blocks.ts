@@ -29,6 +29,12 @@ export const MAX_IMAGE_SIDE_PX = 8000;
 export const MAX_PDF_PAGES = 600;
 /** Above 20 images or PDFs in one request the API applies a stricter per-image size limit, so an email stops here. */
 export const MAX_EMAIL_ATTACHMENTS = 20;
+/**
+ * The API refuses a request over 32 MB, and a file goes in as base64, a third bigger than the file itself, so a PDF
+ * of about 23 MB already fills it. 30,000,000 bytes of blocks and text leaves room for the rest of the request (the
+ * answer's form, the JSON around everything). Checked by requestTooBig before the request is made.
+ */
+export const MAX_REQUEST_BYTES = 30_000_000;
 /** Images smaller than this inside an email are logos and signature art, never a legible invoice. */
 export const MIN_EMAIL_IMAGE_BYTES = 8 * 1024;
 const MAX_TEXT_FILE_CHARS = 400_000;
@@ -515,6 +521,41 @@ async function emailBlocks(file: FileIn, kind: "eml" | "msg", depth: number, tal
     listing.length ? `Attachments:\n${listing.join("\n")}` : "Attachments: none",
   ].join("\n");
   return [{ type: "text", text: `${header}\n\n${body || "(the email has no text of its own)"}` }, ...attached];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The size of the whole request
+// ---------------------------------------------------------------------------------------------------------------------
+/** Any block the request carries: the file's own, the markers around them and the system prompt's. */
+type AnyBlock = ReaderBlock | Anthropic.Beta.BetaTextBlockParam;
+
+/** About how many bytes the blocks take up in the request: base64 data as it is, text as UTF-8. */
+export function requestBytes(blocks: readonly AnyBlock[]): number {
+  let total = 0;
+  for (const block of blocks) {
+    if (block.type === "text") total += Buffer.byteLength(block.text, "utf8");
+    else if (block.source.type === "base64") total += block.source.data.length;
+    else if (block.source.type === "text") total += Buffer.byteLength(block.source.data, "utf8");
+    if (block.type === "document" && block.title) total += Buffer.byteLength(block.title, "utf8");
+  }
+  return total;
+}
+
+/**
+ * A ReaderError when the request would be over the API's size limit, else null. A file between about 21 MB and the
+ * 25 MB upload limit gets here: it is under the upload limit, but too big once it is packed into the request, and
+ * the API would turn it away every time. `fileBytes` is the size of the uploaded file, for the message.
+ */
+export function requestTooBig(blocks: readonly AnyBlock[], fileBytes: number, opts: { email?: boolean; extraBytes?: number } = {}): ReaderError | null {
+  const size = requestBytes(blocks) + (opts.extraBytes ?? 0);
+  if (size <= MAX_REQUEST_BYTES) return null;
+  // the largest file that fits, said the way the upload screen says sizes
+  const fits = ((MAX_REQUEST_BYTES * 3) / 4 / MB).toFixed(0);
+  const what = opts.email ? `This email and its attachments come to ${megabytes(fileBytes)} MB` : `This file is ${megabytes(fileBytes)} MB`;
+  const advice = opts.email
+    ? "Save the attachments from the email and upload them one at a time. A large scan can also be scanned again at a lower resolution (200 dpi is plenty), which makes it much smaller."
+    : "Split the PDF into smaller files (a few pages each) and upload those, or scan it again at a lower resolution (200 dpi is plenty), which makes it much smaller.";
+  return new ReaderError(`${what}, which is too big for the reader to take in one go (it can take files up to about ${fits} MB). ${advice}`, { requestBytes: size, limit: MAX_REQUEST_BYTES });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -63,6 +63,10 @@ export async function readDocument(input: ReaderInput, ctx: ReaderContext, deps:
   const blocks = await fileToBlocks(input);
   const system = buildSystem(ctx);
   const content = buildUserContent(blocks, input);
+  // The API's 32 MB applies to the whole request, so it is checked on everything that goes in: the file (as base64),
+  // the instructions and supplier list, and the answer's form. Only a saved email turns into more than one block.
+  const tooBig = requestTooBig([...system, ...content], input.bytes.length, { email: blocks.length > 1, extraBytes: SCHEMA_BYTES });
+  if (tooBig) throw tooBig;
 
   let message: Anthropic.Beta.BetaMessage;
   try {

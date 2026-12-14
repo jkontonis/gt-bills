@@ -143,3 +143,21 @@ describe("how the API routes are run", () => {
     }
   });
 });
+
+// D-8. Vercel runs functions in Washington (iad1) unless told otherwise. The database and Reckon are both in Sydney,
+// and a request makes many calls to each one after the other, so every function is pinned to Sydney (syd1).
+describe("where the functions run", () => {
+  const ROOT = join(__dirname, "..", "..");
+
+  it("vercel.json puts every function in Sydney, and only there", () => {
+    const config = JSON.parse(readFileSync(join(ROOT, "vercel.json"), "utf8")) as { regions?: unknown; functions?: Record<string, { regions?: unknown }> };
+    expect(config.regions).toEqual(["syd1"]);
+    // a per-function region would quietly move that one function somewhere else
+    for (const [name, fn] of Object.entries(config.functions ?? {})) expect(fn.regions, name).toBeUndefined();
+  });
+
+  it("no page or route asks for a region of its own", () => {
+    const pinned = sourceFiles().filter((file) => /^export const preferredRegion\b/m.test(readFileSync(file, "utf8")));
+    expect(pinned).toEqual([]);
+  });
+});
