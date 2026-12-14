@@ -6,6 +6,7 @@ import {
   billQueryRq,
   classQueryRq,
   companyQueryRq,
+  formatQuantity,
   itemQueryRq,
   itemSalesTaxQueryRq,
   parseXmlDocument,
@@ -104,9 +105,44 @@ describe("billAddRq", () => {
   });
 
   it("sends TaxAmount only for the lines that have one, including a zero", () => {
-    const xml = serializeNode(billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: "Insurance" }, amount: 100, taxAmount: 0 }, { account: { fullName: "Insurance" }, amount: 200 }] }));
+    const xml = serializeNode(
+      billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: "Insurance" }, amount: 100, taxAmount: 0, taxCode: "NCF" }, { account: { fullName: "Insurance" }, amount: 200 }] }),
+    );
     expect(xml.match(/<TaxAmount>/g)).toHaveLength(1);
     expect(xml).toContain("<Amount>1.00</Amount><TaxAmount>0.00</TaxAmount>");
+  });
+
+  // Reckon's known issues: a GST amount on a bill line is ignored when the supplier or the account has a default tax
+  // code. A line with a GST amount and no code of its own is the request that leans on those defaults, so it is not built.
+  it("refuses a GST amount on a line that names no tax code, a zero included", () => {
+    const expense = (taxAmount: number, taxCode?: string) => () => billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: "Insurance" }, amount: 10000, taxAmount, taxCode }] });
+    const item = (taxAmount: number, taxCode?: string) => () => billAddRq({ ...bill, expenseLines: [], itemLines: [{ item: { fullName: "Live Birds" }, amount: 10000, taxAmount, taxCode }] });
+    expect(expense(1000)).toThrow(QbxmlBuildError);
+    expect(expense(1000)).toThrow("The GST amount on expense line 1 (10.00) has no tax code to go with it. Give the line a tax code, or leave the GST amount out.");
+    expect(expense(0)).toThrow(/GST amount on expense line 1 \(0\.00\) has no tax code/);
+    expect(expense(-55)).toThrow(/has no tax code/);
+    expect(expense(1000, "")).toThrow(/has no tax code/);
+    expect(item(1000)).toThrow(/GST amount on item line 1 \(10\.00\) has no tax code/);
+    expect(item(0)).toThrow(/has no tax code/);
+    expect(() => vendorCreditAddRq({ ...credit, itemLines: [], expenseLines: [{ account: { fullName: "Insurance" }, amount: 10000, taxAmount: 1000 }] })).toThrow(/has no tax code/);
+    // with the code named, the same lines go out
+    expect(serializeNode(expense(1000, "NCG")())).toContain("<TaxAmount>10.00</TaxAmount>");
+    expect(serializeNode(item(0, "NCF")())).toContain("<TaxAmount>0.00</TaxAmount>");
+    // and a line with a code and no GST amount still leaves the working out to Reckon
+    expect(serializeNode(billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: "Insurance" }, amount: 10000, taxCode: "NCG" }] }))).not.toContain("TaxAmount");
+  });
+
+  // By truthiness the text "false" went out as <IsTaxIncluded>true</IsTaxIncluded>, the opposite of what was asked.
+  it("refuses anything but a real true or false for isTaxIncluded", () => {
+    for (const wrong of ["false", "true", "", 0, 1, {}] as unknown[]) {
+      const input = { ...bill, isTaxIncluded: wrong as boolean };
+      expect(() => billAddRq(input), String(wrong)).toThrow(QbxmlBuildError);
+      expect(() => billAddRq(input), String(wrong)).toThrow(/Whether the amounts include GST \(isTaxIncluded\) must be true or false/);
+      expect(() => vendorCreditAddRq({ ...credit, isTaxIncluded: wrong as boolean }), String(wrong)).toThrow(/must be true or false/);
+    }
+    expect(() => billAddRq({ ...bill, isTaxIncluded: "false" as unknown as boolean })).toThrow(/got the text "false"/);
+    // not set at all is still fine, and is still left out
+    expect(serializeNode(billAddRq({ ...bill, isTaxIncluded: null as unknown as undefined }))).not.toContain("IsTaxIncluded");
   });
 
   it("leaves out the optional parts that were not given", () => {
@@ -151,6 +187,82 @@ describe("billAddRq", () => {
     expect(quantity(1e7)).toBe("10000000");
   });
 
+  // The allowance for float noise used to grow with the quantity, to half a unit of the fifth decimal at 500,000.
+  it("never rounds a real sixth decimal away, however large the quantity", () => {
+    const refused = [1000000.123456, 1234567.123456, 500000.000004, 999999.999996, 1234567890.123451, 999999999.999999, 12345.678901, 0.000001, 0.123456, 1 / 3, 2 / 3, 1e-7];
+    for (const q of refused) {
+      expect(formatQuantity(q), String(q)).toBeNull();
+      expect(formatQuantity(-q), String(-q)).toBeNull();
+      expect(() => billAddRq({ ...bill, expenseLines: [], itemLines: [{ item: { fullName: "Live Birds" }, quantity: q, amount: 100 }] }), String(q)).toThrow(/five decimal places/);
+    }
+  });
+
+  it("still forgives float noise, and writes exactly what was given otherwise", () => {
+    const written: Array<[number, string]> = [
+      [0.1 + 0.2, "0.3"],
+      [0.3 - 0.1, "0.2"],
+      [1.1 * 1.1, "1.21"],
+      [4.35 * 100, "435"],
+      [1.005 * 1000, "1005"],
+      [100.1 - 100, "0.1"],
+      [0.1 + 0.2 - 0.3, "0"],
+      [33.33 * 3, "99.99"],
+      [1234567.1 + 0.2, "1234567.3"],
+      [1000000.12345, "1000000.12345"],
+      [1234567.12345, "1234567.12345"],
+      [99999999.99999, "99999999.99999"],
+      [9999999999.99999, "9999999999.99999"],
+      [9999999999999, "9999999999999"],
+      [-0, "0"],
+      [0.00001, "0.00001"],
+      [-0.00001, "-0.00001"],
+    ];
+    for (const [q, text] of written) expect(formatQuantity(q), String(q)).toBe(text);
+  });
+
+  it("refuses a quantity that is not a number it can write in full", () => {
+    // 14 digits before the point is more than qbXML takes; past 15 significant digits a number cannot hold the figure
+    for (const q of [10000000000000, 1e21, 2 ** 53, 12345678901.12345, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "2" as unknown as number]) {
+      expect(formatQuantity(q), String(q)).toBeNull();
+    }
+    // noise that is too big to be noise for a quantity of this size
+    expect(formatQuantity(12345678.1 + 0.2)).toBeNull();
+  });
+
+  it("writes or refuses, and never rounds, 20,000 random quantities", () => {
+    // mulberry32, so a failure can be reproduced from the seed
+    let state = 20260714;
+    const next = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const int = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+    const digits = (n: number): string => Array.from({ length: n }, () => String(int(0, 9))).join("");
+    const counts = { exact: 0, refused: 0 };
+    for (let i = 0; i < 20000; i++) {
+      // a figure as somebody would type it: up to 15 significant digits, up to 10 decimal places
+      const decimals = int(0, 10);
+      const whole = next() < 0.15 ? "0" : String(int(1, 9)) + digits(int(0, Math.min(12, 14 - decimals)));
+      const fraction = decimals === 0 ? "" : (digits(decimals - 1) + String(int(1, 9)));
+      const unsigned = `${whole}${fraction ? `.${fraction}` : ""}`;
+      // nobody types minus zero, and it is written "0"
+      const typed = next() < 0.2 && unsigned !== "0" ? `-${unsigned}` : unsigned;
+      const got = formatQuantity(Number(typed));
+      if (decimals <= 5) {
+        expect(got, typed).toBe(typed);
+        counts.exact += 1;
+      } else {
+        expect(got, typed).toBeNull();
+        counts.refused += 1;
+      }
+    }
+    expect(counts.exact).toBeGreaterThan(5000);
+    expect(counts.refused).toBeGreaterThan(5000);
+  });
+
   const refusals: Array<[string, Partial<BillAddInput>, RegExp]> = [
     ["a reference number over 20 characters", { refNumber: "INV-00000000000000001" }, /21 characters long; Reckon allows 20/],
     ["a missing reference number", { refNumber: "" }, /reference number is missing/],
@@ -177,6 +289,76 @@ describe("billAddRq", () => {
   it.each(refusals)("refuses %s rather than sending something else", (_what, change, message) => {
     expect(() => billAddRq({ ...bill, ...change })).toThrow(QbxmlBuildError);
     expect(() => billAddRq({ ...bill, ...change })).toThrow(message);
+  });
+
+  // Characters XML 1.0 cannot carry (U+FFFE, U+FFFF, half of a surrogate pair). The serialiser drops them as a last
+  // resort, which used to turn INV-1<U+FFFE>23 into INV-123: a different reference number from the one checked.
+  const UNSENDABLE: Array<[string, string, string]> = [
+    ["U+FFFE", "\uFFFE", "U+FFFE"],
+    ["U+FFFF", "\uFFFF", "U+FFFF"],
+    ["a high surrogate on its own", "\uD83D", "U+D83D"],
+    ["a low surrogate on its own", "\uDE00", "U+DE00"],
+  ];
+  describe.each(UNSENDABLE)("a field that identifies something and holds %s", (_what, bad, name) => {
+    const cases: Array<[string, () => unknown]> = [
+      ["a bill's reference number", () => billAddRq({ ...bill, refNumber: `INV-1${bad}23` })],
+      ["a credit's reference number", () => vendorCreditAddRq({ ...credit, refNumber: `CN${bad}77` })],
+      ["a supplier's name", () => billAddRq({ ...bill, vendor: { fullName: `Mallee${bad} Transport` } })],
+      ["the accounts payable account", () => billAddRq({ ...bill, apAccount: { fullName: `Accounts${bad} Payable` } })],
+      ["an expense account", () => billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: `Freight${bad}` }, amount: 100 }] })],
+      ["an item", () => billAddRq({ ...bill, expenseLines: [], itemLines: [{ item: { fullName: `Live${bad}Birds` }, amount: 100 }] })],
+      ["a class", () => billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: "Freight" }, amount: 100, class: { fullName: `Dist${bad}` } }] })],
+      ["a tax code", () => billAddRq({ ...bill, itemLines: [], expenseLines: [{ account: { fullName: "Freight" }, amount: 100, taxCode: `NC${bad}G` }] })],
+      ["a reference number in a query", () => billQueryRq({ requestId: "q", refNumber: `INV-1${bad}23` })],
+      ["a reference number next to other filters", () => vendorCreditQueryRq({ requestId: "q", refNumber: `INV${bad}`, txnDateFrom: "2026-01-01" })],
+      ["a supplier filter", () => billQueryRq({ requestId: "q", vendor: { fullName: `Mallee${bad}` } })],
+      ["a new supplier's name", () => vendorAddRq({ requestId: "v", name: `Smith${bad}` })],
+      ["a new supplier's company name", () => vendorAddRq({ requestId: "v", name: "Smith", companyName: `Smith${bad} Pty Ltd` })],
+      ["a new supplier's phone", () => vendorAddRq({ requestId: "v", name: "Smith", phone: `03${bad}5550` })],
+      ["a new supplier's email", () => vendorAddRq({ requestId: "v", name: "Smith", email: `ap${bad}@smith.example` })],
+    ];
+    it.each(cases)("refuses %s rather than sending it without the character", (_field, build) => {
+      expect(build).toThrow(QbxmlBuildError);
+      expect(build).toThrow(`contains a character that cannot be sent to Reckon (${name}, most likely a damaged symbol or emoji). Type it again without that character.`);
+      // the message is stored and shown to staff: it must not carry the bad character itself
+      let message = "";
+      try {
+        build();
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).not.toContain(bad);
+      expect(message).toContain("\uFFFD");
+    });
+  });
+
+  it("still takes a whole emoji and other characters beyond the basic plane in a name", () => {
+    const xml = serializeQbxml([billAddRq({ ...bill, vendor: { fullName: "Chook \u{1F414} Farm" }, refNumber: "INV-\u{1F414}" })]);
+    expect(xml).toContain("<FullName>Chook &#128020; Farm</FullName>");
+    expect(xml).toContain("<RefNumber>INV-&#128020;</RefNumber>");
+    expect(validateQbxmlDocument(xml)).toEqual([]);
+  });
+
+  it("takes characters XML cannot carry out of free text, and sends exactly what is left", () => {
+    const xml = serializeQbxml([
+      billAddRq({
+        ...bill,
+        memo: "a\uFFFEb\u0001",
+        expenseLines: [{ account: { fullName: "Freight" }, amount: 100, memo: "x\uD83Dy" }, { account: { fullName: "Freight" }, amount: 100, memo: "\uFFFF\uDE00" }],
+        itemLines: [{ item: { fullName: "Live Birds" }, amount: 100, desc: "Live\u000B birds\nsecond line" }],
+      }),
+    ]);
+    expect(xml).toContain("<RefNumber>INV-1001</RefNumber><Memo>ab</Memo>");
+    expect(xml).toContain("<Amount>1.00</Amount><Memo>xy</Memo>");
+    // a memo with nothing sendable in it is left out, not sent empty
+    expect(xml.match(/<Memo>/g)).toHaveLength(2);
+    expect(xml).toContain("<Desc>Live birds&#10;second line</Desc>");
+    expect(validateQbxmlDocument(xml)).toEqual([]);
+  });
+
+  it("measures free text after the unsendable characters are out", () => {
+    expect(() => billAddRq({ ...bill, memo: `${"x".repeat(4095)}\uFFFE` })).not.toThrow();
+    expect(() => billAddRq({ ...bill, memo: `${"x".repeat(4096)}\uFFFE` })).toThrow(/4096 characters long; Reckon allows 4095/);
   });
 });
 
@@ -251,6 +433,13 @@ describe("bill and supplier credit queries", () => {
     expect(() => billQueryRq({ requestId: "q", maxReturned: 0 })).toThrow(/whole number of 1 or more/);
     expect(() => billQueryRq({ requestId: "q", maxReturned: 2.5 })).toThrow(QbxmlBuildError);
     expect(() => billQueryRq({ requestId: "q", refNumber: "X".repeat(21) })).toThrow(/20 at most/);
+  });
+
+  it("refuses anything but a real true or false for includeLineItems", () => {
+    expect(() => billQueryRq({ requestId: "q", refNumber: "INV-1", includeLineItems: "false" as unknown as boolean })).toThrow(QbxmlBuildError);
+    expect(() => billQueryRq({ requestId: "q", refNumber: "INV-1", includeLineItems: "false" as unknown as boolean })).toThrow(/includeLineItems\) must be true or false; got the text "false"/);
+    expect(() => vendorCreditQueryRq({ requestId: "q", includeLineItems: 1 as unknown as boolean })).toThrow(/must be true or false/);
+    expect(serializeNode(billQueryRq({ requestId: "q", refNumber: "INV-1", includeLineItems: false }))).not.toContain("IncludeLineItems");
   });
 });
 

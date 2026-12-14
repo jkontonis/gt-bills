@@ -34,32 +34,57 @@ export function amountToCents(text: string): Cents | null {
   return m[1] === "-" && cents !== 0 ? -cents : cents;
 }
 
+/** What qbXML takes for a quantity: up to 13 digits, then up to five decimal places. */
+const PLAIN_QUANTITY = /^-?\d{1,13}(\.\d{1,5})?$/;
+
+/**
+ * A number carries fifteen significant decimal digits faithfully and no more. Past that, two different figures can be
+ * one and the same number (76,180,508,647.76 and 76,180,508,647.75999 are), so there is no telling which was meant.
+ */
+function withinFifteenDigits(text: string): boolean {
+  return text.replace(/^-?0*\.?0*/, "").replace(".", "").length <= 15;
+}
+
 /**
  * A quantity as a plain decimal with at most five decimal places and no exponent ("12", "0.25", "-3.5"), or null when
  * the number cannot be written that way. Float noise is forgiven (0.1 + 0.2 is written "0.3"); a real sixth decimal
  * (one third, say) is not, because writing it would mean rounding somebody's figure without telling them.
  *
- * The test is made on the text itself: read back as a number it must be the quantity, exactly, or differ from it by
- * no more than float arithmetic leaves behind. That allowance is two parts in 2^52 of the quantity (a unit or two in
- * its last binary place; 1e-11 for small quantities, where a subtraction can leave more), and it is always below
- * 1e-9, a ten-thousandth of the last decimal place written. So a figure typed with up to eight decimal places, or
- * with up to fifteen significant digits, is either written exactly as typed or refused, whatever its size. From about
- * eight million upwards nothing but an exact match is accepted.
+ * Two steps, neither of which measures "close enough" in proportion to the size of the quantity:
+ *   1. The number as JavaScript itself prints it is the shortest decimal that means this number and no other. If that
+ *      has five decimal places or fewer, it is the answer, digit for digit what was typed.
+ *   2. Otherwise the number is rounded to five places and the result read back. It is accepted only if it differs
+ *      from the quantity by no more than float arithmetic leaves behind: two parts in 2^52 of the quantity (a unit
+ *      or two in its last binary place; 1e-11 for small quantities, where a subtraction can leave more), and always
+ *      less than 1e-9, a ten-thousandth of the last decimal place written.
+ * Either way the answer must fit in fifteen significant digits (see above); a whole number is exempt, being exact.
+ *
+ * What that guarantees: a figure with up to ten decimal places and up to fifteen significant digits is either written
+ * exactly as it was given or refused, whatever its size, and anything written is within a billionth of the number that
+ * came in. (An earlier version allowed a difference in proportion to the quantity, which grew to half a unit of the
+ * fifth decimal at 500,000 and so rounded 1,234,567.123456 without a word.)
  */
 export function formatQuantity(quantity: number): string | null {
   if (typeof quantity !== "number" || !Number.isFinite(quantity)) return null;
+  if (quantity === 0) return "0"; // also minus zero
+  if (Number.isInteger(quantity)) {
+    const text = String(quantity);
+    return Number.isSafeInteger(quantity) && PLAIN_QUANTITY.test(text) ? text : null;
+  }
+  const exact = String(quantity);
+  if (PLAIN_QUANTITY.test(exact)) return withinFifteenDigits(exact) ? exact : null;
+
   const whole = Math.round(quantity * 100000);
   if (!Number.isSafeInteger(whole)) return null;
   const abs = Math.abs(whole);
   const units = Math.floor(abs / 100000);
   const fraction = String(abs % 100000).padStart(5, "0").replace(/0+$/, "");
   const text = `${whole < 0 ? "-" : ""}${units}${fraction ? `.${fraction}` : ""}`;
+  if (!PLAIN_QUANTITY.test(text) || !withinFifteenDigits(text)) return null;
 
   const off = Math.abs(Number(text) - quantity);
-  if (off !== 0) {
-    const noise = Math.max(1e-11, Math.abs(quantity) * Number.EPSILON * 2);
-    if (off > noise || off >= 1e-9) return null;
-  }
+  const noise = Math.max(1e-11, Math.abs(quantity) * Number.EPSILON * 2);
+  if (off > noise || off >= 1e-9) return null;
   return text;
 }
 

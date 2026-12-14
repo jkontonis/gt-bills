@@ -178,6 +178,61 @@ describe("validateRequest: what it catches", () => {
     expect(problems[0].valueType).toBeDefined();
   });
 
+  // "At most none" is never what a caller means. The fake company file used to answer it with "nothing matched", which a
+  // duplicate check reads as "this bill is not in Reckon yet".
+  const tooLow: Array<[string, string]> = [
+    ["VendorQueryRq", "0"],
+    ["VendorQueryRq", "-5"],
+    ["VendorQueryRq", "00"],
+    ["BillQueryRq", "0"],
+    ["BillQueryRq", "-1"],
+    ["VendorCreditQueryRq", "0"],
+    ["AccountQueryRq", "0"],
+    ["ItemQueryRq", "-0"],
+    ["SalesTaxCodeQueryRq", "0"],
+    ["ItemSalesTaxQueryRq", "0"],
+    ["ClassQueryRq", "000"],
+  ];
+  it.each(tooLow)("a limit of less than one: %s with MaxReturned %s", (request, value) => {
+    const problems = inspectRequest(el(request, [el("MaxReturned", value)], { requestID: "1" }));
+    expect(problems.map((p) => p.kind)).toEqual(["format"]);
+    expect(problems[0]).toMatchObject({ element: "MaxReturned", valueType: "INTTYPE", value });
+    expect(problems[0].message).toBe(`${request}/MaxReturned: "${value}" is too low; <MaxReturned> needs a whole number of 1 or more.`);
+  });
+
+  it("a limit of one or more is fine, and other whole numbers are not held to it", () => {
+    for (const value of ["1", "01", "25", "999999999"]) expect(validateRequest(el("BillQueryRq", [el("MaxReturned", value)])), value).toEqual([]);
+    expect(valueFormatProblem("INTTYPE", "0")).toBeNull();
+    expect(valueFormatProblem("INTTYPE", "-3")).toBeNull();
+  });
+
+  // The serialiser leaves these out of the document, so the value Reckon received would not be the value checked here.
+  const unsendable: Array<[string, string, string]> = [
+    ["U+FFFE", "\uFFFE", "U+FFFE"],
+    ["U+FFFF", "\uFFFF", "U+FFFF"],
+    ["half a surrogate pair", "\uD83D", "U+D83D"],
+    ["a control character", "\u0001", "U+0001"],
+  ];
+  it.each(unsendable)("a character XML cannot carry: %s", (_what, bad, name) => {
+    const problems = inspectRequest(billAdd([vendor, el("RefNumber", `INV-1${bad}23`), expense()]));
+    expect(problems.map((p) => p.kind)).toEqual(["character"]);
+    expect(problems[0]).toMatchObject({ element: "RefNumber", path: "BillAddRq/BillAdd/RefNumber", value: `INV-1${bad}23` });
+    expect(problems[0].message).toBe(
+      `BillAddRq/BillAdd/RefNumber: "INV-1\uFFFD23" holds a character XML cannot carry (${name}); it would be dropped on the way to Reckon, so <RefNumber> would not arrive as written.`,
+    );
+    // in a name, a memo, a tax code and an attribute alike
+    expect(kinds(billAdd([ref("VendorRef", `Quoll${bad}`), expense()]))).toEqual(["character"]);
+    expect(kinds(billAdd([vendor, el("Memo", `memo${bad}`), expense()]))).toEqual(["character"]);
+    expect(kinds(billAdd([vendor, expense([ref("SalesTaxCodeRef", `NC${bad}`)])]))).toEqual(["character"]);
+    expect(kinds(el("BillAddRq", [el("BillAdd", [vendor, expense()])], { requestID: `1${bad}` }))).toEqual(["character"]);
+    // one problem per value: a bad character in a date is not also reported as a bad date
+    expect(kinds(billAdd([vendor, el("TxnDate", `2026-07-01${bad}`), expense()]))).toEqual(["character"]);
+  });
+
+  it("characters XML can carry are no problem, whole emoji included", () => {
+    expect(validateRequest(billAdd([ref("VendorRef", "Chook \u{1F414} Farm"), el("RefNumber", "INV-\u{1F414}"), el("Memo", "tab\there\nnew line – café"), expense()]))).toEqual([]);
+  });
+
   it("names the value, the element and what was expected", () => {
     const problems = inspectRequest(billAdd([vendor, el("TxnDate", "01/07/2026"), expense()]));
     expect(problems[0].message).toBe('BillAddRq/BillAdd/TxnDate: "01/07/2026" is not a valid date; <TxnDate> needs a real date written yyyy-mm-dd.');

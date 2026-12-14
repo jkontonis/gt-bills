@@ -258,6 +258,12 @@ export interface EditorOptions {
   revalidate?: boolean;
 }
 
+/** Why the bill cannot be approved right now: a sentence for the person, and the box (element id) to send them to. */
+export interface Blocker {
+  text: string;
+  target: string;
+}
+
 /** A rebuild of the lines that is waiting for the person to say yes, because hand edits would be replaced. */
 export type RebuildQuestion = { kind: "mode"; mode: LineMode } | { kind: "supplier"; id: string; name: string };
 
@@ -285,8 +291,8 @@ export interface BillEditor {
   /** Something that replaces the whole form is running: every box is switched off until it finishes. */
   locked: boolean;
   balance: Balance;
-  /** Why the bill cannot be approved right now, as a sentence for the person; null when it can. */
-  approveBlocker: string | null;
+  /** Why the bill cannot be approved right now; null when it can. */
+  approveBlocker: Blocker | null;
   hasEarlierLines: boolean;
   /** The supplier shown in the box: the one being applied, else the draft's. */
   supplierId: string | null;
@@ -455,30 +461,31 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
     return known.is_active ? known.name : `${known.name} (inactive in Reckon)`;
   }, [supplierById, added, detail.supplier]);
 
-  const approveBlocker = useMemo<string | null>(() => {
-    if (!canEdit) return "This bill is not waiting to be checked.";
-    if (state.stale) return "Reload this bill first: someone else has changed it.";
-    if (draft.lines.length === 0) return "Add at least one line first.";
+  const approveBlocker = useMemo<Blocker | null>(() => {
+    const stop = (text: string, target: string): Blocker => ({ text, target });
+    if (!canEdit) return stop("This bill is not waiting to be checked.", FIELD_ID.checks);
+    if (state.stale) return stop("Reload this bill first: someone else has changed it.", FIELD_ID.checks);
+    if (draft.lines.length === 0) return stop("Add at least one line first.", FIELD_ID.addLine);
     const empty = firstLineWithoutAmount(draft.lines);
-    if (empty !== null) return `Line ${empty + 1} has no amount. Enter it, or remove the line.`;
-    if (!draft.supplier_list_id) return "Choose the supplier first.";
+    if (empty !== null) return stop(`Line ${empty + 1} has no amount. Enter it, or remove the line.`, lineFieldId(draft.lines[empty].key, "amount"));
+    if (!draft.supplier_list_id) return stop("Choose the supplier first.", FIELD_ID.supplier);
     const ref = cleanText(draft.ref_number);
-    if (!ref) return "Enter the Ref No. first.";
-    if (ref.length > MAX_REF_LENGTH) return `Shorten the Ref No. to ${MAX_REF_LENGTH} characters or fewer first.`;
-    if (!draft.invoice_date) return "Enter the invoice date first.";
-    if (draft.total_cents === null) return "Enter the total of the document first.";
+    if (!ref) return stop("Enter the Ref No. first.", FIELD_ID.ref);
+    if (ref.length > MAX_REF_LENGTH) return stop(`Shorten the Ref No. to ${MAX_REF_LENGTH} characters or fewer first.`, FIELD_ID.ref);
+    if (!draft.invoice_date) return stop("Enter the invoice date first.", FIELD_ID.invoiceDate);
+    if (draft.total_cents === null) return stop("Enter the total of the document first.", FIELD_ID.total);
     if (balance.total.state === "off") {
-      return `The lines add up to ${formatMoney(balance.linesTotal)}, but the document total is ${formatMoney(draft.total_cents)}. Make them agree first.`;
+      return stop(`The lines add up to ${formatMoney(balance.linesTotal)}, but the document total is ${formatMoney(draft.total_cents)}. Make them agree first.`, FIELD_ID.balance);
     }
     if (balance.gst.state === "off") {
-      return `The GST on the lines is ${formatMoney(balance.linesGst)}, but the document shows ${formatMoney(draft.gst_cents)}. Make them agree first.`;
+      return stop(`The GST on the lines is ${formatMoney(balance.linesGst)}, but the document shows ${formatMoney(draft.gst_cents)}. Make them agree first.`, FIELD_ID.balance);
     }
     // once something has been changed the old "must fix" list may be out of date: let the server decide
     if (!checksOutOfDate && errors.length > 0) {
-      return errors.length === 1 ? "Fix the item under Must fix first." : `Fix the ${errors.length} items under Must fix first.`;
+      return stop(errors.length === 1 ? "Fix the item under Must fix first." : `Fix the ${errors.length} items under Must fix first.`, FIELD_ID.checks);
     }
     const unticked = new Set(warnings.filter((w) => !ticked.has(w.code)).map((w) => w.code)).size;
-    if (unticked > 0) return unticked === 1 ? "Tick the item under Please confirm first." : `Tick the ${unticked} items under Please confirm first.`;
+    if (unticked > 0) return stop(unticked === 1 ? "Tick the item under Please confirm first." : `Tick the ${unticked} items under Please confirm first.`, FIELD_ID.checks);
     return null;
   }, [canEdit, state.stale, draft, balance, checksOutOfDate, errors, warnings, ticked]);
 
@@ -553,8 +560,8 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
     if (!isReviewable(s.detail.bill.status) || lock.current) return;
     if (blocker.current) {
       // the buttons are switched off while this is set; the keyboard shortcut still lands here, so say why
-      toast({ kind: "info", text: blocker.current });
-      if (lineTrouble(s) === null) focusById(FIELD_ID.checks);
+      toast({ kind: "info", text: blocker.current.text });
+      focusById(blocker.current.target);
       return;
     }
     await run(thenNext ? "approve-next" : "approve", async () => {
@@ -605,7 +612,7 @@ export function useBillEditor({ first, fromServer, stamp, revalidate }: EditorOp
         }, 60);
       }
     });
-  }, [id, run, fail, toast, router, fetchDetail, lineTrouble, quietReload]);
+  }, [id, run, fail, toast, router, fetchDetail, quietReload]);
 
   // ----- rebuilding the lines (a different supplier, or the other way of coding) ---------------------------------------
   /**

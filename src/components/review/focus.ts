@@ -16,6 +16,7 @@ export const FIELD_ID = {
   gst: "bill-gst",
   total: "bill-total",
   addLine: "bill-add-line",
+  balance: "bill-balance",
   checks: "bill-checks",
 } as const;
 

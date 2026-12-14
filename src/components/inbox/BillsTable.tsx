@@ -19,6 +19,12 @@ export interface BillSelection {
 }
 
 /**
+ * The tick box's cell in the table: the label fills the whole cell (it cancels the cell's padding and puts it back
+ * inside), so a press a little off the box still ticks it and does not open the bill.
+ */
+const TICK_CELL = "block -my-3 py-3 -mx-[.8rem] px-[.8rem] cursor-pointer has-[:disabled]:cursor-not-allowed";
+
+/**
  * One tab's bills. From 640 px wide it is a table that scrolls sideways rather than squashing; on a phone each bill
  * is a card. The whole row (or card) opens the bill; the supplier's name is the real link, so the keyboard, a middle
  * click and "open in new tab" all work.
@@ -61,15 +67,17 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
             <tr>
               {selection && (
                 <th scope="col" className="w-11">
-                  <input
-                    type="checkbox"
-                    className="block cursor-pointer disabled:cursor-not-allowed"
-                    checked={allTicked}
-                    ref={(el) => { if (el) el.indeterminate = someTicked && !allTicked; }}
-                    disabled={selection.disabled || bills.length === 0}
-                    onChange={selection.toggleAll}
-                    aria-label={allTicked ? "Untick every bill" : "Tick every bill"}
-                  />
+                  <label className={TICK_CELL}>
+                    <input
+                      type="checkbox"
+                      className="block cursor-pointer disabled:cursor-not-allowed"
+                      checked={allTicked}
+                      ref={(el) => { if (el) el.indeterminate = someTicked && !allTicked; }}
+                      disabled={selection.disabled || bills.length === 0}
+                      onChange={selection.toggleAll}
+                      aria-label={allTicked ? "Untick every bill" : "Tick every bill"}
+                    />
+                  </label>
                 </th>
               )}
               <th scope="col">Supplier</th>
@@ -90,14 +98,16 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
                 <tr key={bill.id} className="cursor-pointer" onClick={(e) => openRow(e, href)}>
                   {selection && (
                     <td className="w-11">
-                      <input
-                        type="checkbox"
-                        className="block cursor-pointer disabled:cursor-not-allowed"
-                        checked={selection.selected.has(bill.id)}
-                        disabled={selection.disabled}
-                        onChange={() => selection.toggle(bill.id)}
-                        aria-label={`Send ${supplier}${ref ? `, Ref No. ${ref}` : ""}`}
-                      />
+                      <label className={TICK_CELL}>
+                        <input
+                          type="checkbox"
+                          className="block cursor-pointer disabled:cursor-not-allowed"
+                          checked={selection.selected.has(bill.id)}
+                          disabled={selection.disabled}
+                          onChange={() => selection.toggle(bill.id)}
+                          aria-label={`Send ${supplier}${ref ? `, Ref No. ${ref}` : ""}`}
+                        />
+                      </label>
                     </td>
                   )}
                   <td className="max-w-[22rem]">
@@ -125,7 +135,7 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
       <ul className="sm:hidden space-y-2" aria-label={caption}>
         {selection && bills.length > 1 && (
           <li>
-            <label className="flex items-center gap-2.5 px-1 py-1 text-sm text-ink-2">
+            <label className="flex items-center gap-2.5 px-1 py-2.5 text-sm text-ink-2">
               <input
                 type="checkbox"
                 checked={allTicked}
@@ -146,14 +156,17 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
             <li key={bill.id} className="card p-3">
               <div className="flex items-start gap-3">
                 {selection && (
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 shrink-0"
-                    checked={selection.selected.has(bill.id)}
-                    disabled={selection.disabled}
-                    onChange={() => selection.toggle(bill.id)}
-                    aria-label={`Send ${supplier}${ref ? `, Ref No. ${ref}` : ""}`}
-                  />
+                  // the label reaches the card's edges, so there is a thumb-sized area to press, not an 18 px box
+                  <label className="-m-3 p-3 shrink-0">
+                    <input
+                      type="checkbox"
+                      className="block mt-0.5"
+                      checked={selection.selected.has(bill.id)}
+                      disabled={selection.disabled}
+                      onChange={() => selection.toggle(bill.id)}
+                      aria-label={`Send ${supplier}${ref ? `, Ref No. ${ref}` : ""}`}
+                    />
+                  </label>
                 )}
                 <Link href={href} prefetch={false} className="block min-w-0 flex-1">
                   <span className="flex items-start justify-between gap-3">

@@ -183,8 +183,9 @@ export default function DocumentViewer({ document: doc, url, pageFrom, pageTo, o
 
   const fileName = doc?.file_name?.trim() || "the original document";
   const openHref = held?.href ?? url ?? null;
-  const showing = drawable && !!held && !undrawable;
-  const canDraw = showing && onScreen;
+  /** The file is here, but pdf.js could not open it (damaged, or locked with a password). */
+  const pdfBroken = kind === "pdf" && !!held && failed;
+  const showing = drawable && !!held && !undrawable && !pdfBroken;
 
   let body: React.ReactNode;
   if (!doc) {
@@ -201,15 +202,13 @@ export default function DocumentViewer({ document: doc, url, pageFrom, pageTo, o
         href={openHref}
       />
     );
+  } else if (pdfBroken) {
+    body = <Panel icon={FileWarning} title="This PDF could not be drawn" text="It may be damaged or protected with a password. Open the original to see it." fileName={fileName} href={openHref} />;
   } else if (held) {
-    body = !canDraw ? null : kind === "pdf"
-      ? <PdfPages key={held.id} blob={held.blob} room={room} zoom={zoom} turn={turn} scroller={scroller} pageFrom={pageFrom ?? null} pageTo={pageTo ?? null} onPage={setPageNote} onBroken={() => setFailed(true)} broken={failed} />
+    // folded away (no room): nothing is drawn until it is on screen again
+    body = !onScreen ? null : kind === "pdf"
+      ? <PdfPages key={held.id} blob={held.blob} room={room} zoom={zoom} turn={turn} scroller={scroller} pageFrom={pageFrom ?? null} pageTo={pageTo ?? null} onPage={setPageNote} onBroken={() => setFailed(true)} />
       : <Picture key={held.id} href={held.href} name={fileName} room={room} zoom={zoom} turn={turn} onBroken={() => setUndrawable(true)} />;
-    if (kind === "pdf" && failed) {
-      body = (
-        <Panel icon={FileWarning} title="This PDF could not be drawn" text="It may be damaged or protected with a password. Open the original to see it." fileName={fileName} href={openHref} />
-      );
-    }
   } else if (failed || !url) {
     body = (
       <Panel
@@ -229,7 +228,7 @@ export default function DocumentViewer({ document: doc, url, pageFrom, pageTo, o
       />
     );
   } else {
-    body = <Spinner block label="Loading the document…" className="!min-h-0 h-full" />;
+    body = <Spinner block label="Loading the document…" className="min-h-0! h-full" />;
   }
 
   const zoomPercent = `${Math.round(zoom * 100)}%`;
@@ -253,8 +252,8 @@ export default function DocumentViewer({ document: doc, url, pageFrom, pageTo, o
           </div>
         )}
         {openHref && (
-          <a className="btn btn-ghost btn-sm shrink-0" href={openHref} target="_blank" rel="noreferrer" title="Open the original in a new tab">
-            <ExternalLink size={14} aria-hidden="true" /> <span className="hidden sm:inline">Open original</span><span className="sm:hidden sr-only">Open original</span>
+          <a className="btn btn-ghost btn-sm shrink-0" href={openHref} target="_blank" rel="noreferrer" title="Open the original in a new tab" aria-label="Open original">
+            <ExternalLink size={14} aria-hidden="true" /> <span className="hidden min-[480px]:inline">Open original</span>
           </a>
         )}
       </div>
@@ -262,6 +261,7 @@ export default function DocumentViewer({ document: doc, url, pageFrom, pageTo, o
         ref={scroller}
         className="relative flex-1 min-h-0 overflow-auto bg-bg-2 outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent)] [scrollbar-gutter:stable]"
         tabIndex={showing ? 0 : -1}
+        role={showing ? "region" : undefined}
         onKeyDown={showing ? onKeyDown : undefined}
         aria-label={showing ? "The original document. Arrow keys scroll; plus and minus zoom." : undefined}
       >
@@ -316,7 +316,7 @@ function Picture({ href, name, room, zoom, turn, onBroken }: {
   return (
     <div className="min-w-max min-h-full flex items-start justify-center" style={{ padding: GUTTER }}>
       <div className="relative shrink-0" style={natural ? { width: boxW, height: boxH } : { width: room, minHeight: "12rem" }}>
-        {!natural && <Spinner block label="Loading the document…" className="!min-h-0 absolute inset-0" />}
+        {!natural && <Spinner block label="Loading the document…" className="min-h-0! absolute inset-0" />}
         {/* a file held in memory: there is nothing for the image optimiser to fetch */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
@@ -356,7 +356,7 @@ const MAX_CANVAS_PIXELS = 12_000_000;
 /** Pages this far above or below what is in view are drawn ahead of time. */
 const DRAW_AHEAD = "700px 0px";
 
-function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, onBroken, broken }: {
+function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, onBroken }: {
   blob: Blob;
   room: number;
   zoom: number;
@@ -366,7 +366,6 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
   pageTo: number | null;
   onPage: (note: { page: number; of: number } | null) => void;
   onBroken: () => void;
-  broken: boolean;
 }) {
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
   const [sizes, setSizes] = useState<PageSize[] | null>(null);
@@ -421,6 +420,8 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
   }, [sizes, room, zoom, sideways]);
 
   const count = sizes?.length ?? 0;
+  /** The pages are on the page, each with its final size. */
+  const laidOut = !!pdf && count > 0 && scale > 0;
   const first = pageFrom && pageFrom >= 1 && pageFrom <= count ? pageFrom : null;
   const last = first ? Math.max(first, Math.min(count, pageTo ?? first)) : null;
   /** Worth pointing out only when the file holds more than this bill. */
@@ -430,7 +431,7 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
   useEffect(() => {
     const root = scroller.current;
     const el = host.current;
-    if (!root || !el || count === 0) return;
+    if (!root || !el || !laidOut) return;
     const observer = new IntersectionObserver((entries) => {
       setNear((before) => {
         const next = new Set(before);
@@ -444,12 +445,12 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
     }, { root, rootMargin: DRAW_AHEAD });
     el.querySelectorAll<HTMLElement>("[data-page]").forEach((page) => observer.observe(page));
     return () => observer.disconnect();
-  }, [scroller, count]);
+  }, [scroller, laidOut, count]);
 
   // open at this bill's first page (once per file, as soon as the pages have their sizes)
   const placed = useRef(false);
   useLayoutEffect(() => {
-    if (placed.current || scale <= 0 || count === 0) return;
+    if (placed.current || !laidOut) return;
     placed.current = true;
     const root = scroller.current;
     if (!root) return;
@@ -459,13 +460,22 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
     } else {
       root.scrollTop = 0;
     }
-  }, [scale, count, first, scroller]);
+  }, [laidOut, first, scroller]);
+
+  // zooming or turning keeps the same part of the document in the middle of the view
+  const middle = useRef<{ x: number; y: number } | null>(null);
+  useLayoutEffect(() => {
+    const root = scroller.current;
+    if (!root || !laidOut || !middle.current) return;
+    root.scrollTop = middle.current.y * root.scrollHeight - root.clientHeight / 2;
+    root.scrollLeft = middle.current.x * root.scrollWidth - root.clientWidth / 2;
+  }, [scale, sideways, laidOut, scroller]);
 
   // "Page 2 of 5": the page that holds the middle of what is in view
   useEffect(() => {
     const root = scroller.current;
     const el = host.current;
-    if (!root || !el || count === 0 || scale <= 0) return;
+    if (!root || !el || !laidOut) return;
     let frame = 0;
     const work = () => {
       frame = 0;
@@ -475,6 +485,9 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
         if (node.offsetTop <= middle) page = Number(node.dataset.page);
       });
       onPageRef.current({ page, of: count });
+      middle.current = root.scrollHeight > 0 && root.scrollWidth > 0
+        ? { x: (root.scrollLeft + root.clientWidth / 2) / root.scrollWidth, y: (root.scrollTop + root.clientHeight / 2) / root.scrollHeight }
+        : null;
     };
     const onScroll = () => { if (!frame) frame = requestAnimationFrame(work); };
     work();
@@ -483,11 +496,10 @@ function PdfPages({ blob, room, zoom, turn, scroller, pageFrom, pageTo, onPage, 
       root.removeEventListener("scroll", onScroll);
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [scroller, count, scale]);
+  }, [scroller, laidOut, count, scale]);
   useEffect(() => () => onPageRef.current(null), []);
 
-  if (broken) return null;
-  if (!pdf || !sizes || scale <= 0) return <Spinner block label="Loading the document…" className="!min-h-0 h-full" />;
+  if (!pdf || !sizes || !laidOut) return <Spinner block label="Loading the document…" className="min-h-0! h-full" />;
 
   return (
     <div ref={host} className="min-w-max flex flex-col items-center" style={{ padding: GUTTER, gap: GUTTER }}>

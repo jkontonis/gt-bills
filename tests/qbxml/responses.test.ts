@@ -197,6 +197,38 @@ describe("parseQbxml", () => {
     expect(parseQbxml(tidy.replace(/\n\s*/g, ""))[0].rets).toEqual(expected);
   });
 
+  // A blank line or a byte order mark ahead of the declaration, or padding after the document, is packaging and not
+  // content. Throwing here used to turn a bill Reckon HAD saved into "Reckon's answer could not be read".
+  const packaging: Array<[string, (xml: string) => string]> = [
+    ["a leading space", (xml) => ` ${xml}`],
+    ["a leading blank line", (xml) => `\n${xml}`],
+    ["leading Windows line endings and a tab", (xml) => `\r\n\t${xml}`],
+    ["a byte order mark", (xml) => `\uFEFF${xml}`],
+    ["a byte order mark and then a blank line", (xml) => `\uFEFF\n${xml}`],
+    ["a blank line and then a byte order mark", (xml) => `\r\n\uFEFF${xml}`],
+    ["a trailing NUL", (xml) => `${xml}\u0000`],
+    ["trailing NULs and blank lines", (xml) => `${xml}\u0000\u0000\r\n\u0000 \n`],
+    ["all of it at once", (xml) => `\uFEFF \r\n${xml}\r\n\u0000`],
+  ];
+  it.each(packaging)("reads a document wrapped in %s", (_what, wrap) => {
+    const plain = document(`<BillAddRs requestID="bill-1" ${OK}>`, BILL_RET, "</BillAddRs>").trimEnd();
+    const wrapped = parseQbxml(wrap(plain));
+    expect(wrapped).toEqual(parseQbxml(plain));
+    expect(wrapped).toHaveLength(1);
+    expect(toPayableTxns(wrapped[0])[0]).toMatchObject({ txnId: "1A2B-1700000000", total: 123456, refNumber: "000123" });
+  });
+
+  it("is lenient about the packaging only: the same characters inside the document are still errors or content", () => {
+    const plain = document(`<VendorQueryRs requestID="1" ${OK}><VendorRet><ListID>1-1</ListID><Name>A</Name></VendorRet></VendorQueryRs>`).trimEnd();
+    // a NUL in the middle of the document is damage, not padding
+    expect(() => parseQbxml(plain.replace("<Name>A</Name>", "<Name>A\u0000</Name>"))).toThrow(QbxmlParseError);
+    // text ahead of the document is not packaging
+    expect(() => parseQbxml(`OK\n${plain}`)).toThrow(QbxmlParseError);
+    expect(() => parseQbxml(`${plain}\nOK`)).toThrow(QbxmlParseError);
+    // only packaging, nothing inside it
+    expect(() => parseQbxml("\uFEFF\r\n\u0000")).toThrow(/empty/);
+  });
+
   it("reads an empty element as an empty string and a missing requestID as null", () => {
     const [rs] = parseQbxml(document(`<VendorQueryRs ${OK}><VendorRet><ListID>1-1</ListID><CompanyName></CompanyName><Phone/></VendorRet></VendorQueryRs>`));
     expect(rs.requestId).toBeNull();
@@ -361,6 +393,70 @@ describe("toPayableTxns", () => {
   it("refuses a response of the wrong kind", () => {
     const [vendors] = parseQbxml(document(`<VendorQueryRs ${OK}><VendorRet><ListID>1-1</ListID><Name>A</Name></VendorRet></VendorQueryRs>`));
     expect(() => toPayableTxns(vendors)).toThrow(/toPayableTxns was given a VendorQueryRs/);
+  });
+
+  // A field Reckon sends once, sent twice, used to be read as "not there": two RefNumbers gave refNumber null, and two
+  // AmountDues the misleading "has no AmountDue". Either way the app would have gone on with half a record.
+  describe("a field that appears twice where Reckon sends it once", () => {
+    const head = "<TxnID>1-1</TxnID><TimeCreated>t</TimeCreated><TimeModified>t</TimeModified><EditSequence>1</EditSequence>";
+    const vendorRef = "<VendorRef><ListID>2-1</ListID><FullName>Smith</FullName></VendorRef>";
+    const bill = (inner: string) => () => toPayableTxns(parseQbxml(document(`<BillQueryRs ${OK}><BillRet>${inner}</BillRet></BillQueryRs>`))[0]);
+    const good = `${head}${vendorRef}<TxnDate>2026-07-01</TxnDate><AmountDue>1.00</AmountDue><RefNumber>INV-1</RefNumber>`;
+    const line = "<ExpenseLineRet><TxnLineID>3-1</TxnLineID><AccountRef><ListID>4-1</ListID><FullName>Freight</FullName></AccountRef><Amount>1.00</Amount></ExpenseLineRet>";
+
+    it("reads the record when nothing is doubled", () => {
+      expect(bill(`${good}${line}`)()).toMatchObject([{ txnId: "1-1", refNumber: "INV-1", total: 100, vendor: { listId: "2-1", fullName: "Smith" }, lines: [{ txnLineId: "3-1", amount: 100 }] }]);
+    });
+
+    const doubled: Array<[string, string, string]> = [
+      ["RefNumber", `${good}<RefNumber>INV-2</RefNumber>`, "BillRet 1-1: RefNumber appears 2 times where Reckon sends it once, so this answer cannot be relied on."],
+      ["RefNumber, the same value both times", `${good}<RefNumber>INV-1</RefNumber>`, "BillRet 1-1: RefNumber appears 2 times"],
+      ["AmountDue", `${good}<AmountDue>2.00</AmountDue>`, "BillRet 1-1: AmountDue appears 2 times"],
+      ["VendorRef", `${good}${vendorRef}`, "BillRet 1-1: VendorRef appears 2 times"],
+      ["TxnID", `${good}<TxnID>1-2</TxnID>`, "BillRet 1-1: TxnID appears 2 times"],
+      ["TxnDate", `${good}<TxnDate>2026-07-02</TxnDate>`, "BillRet 1-1: TxnDate appears 2 times"],
+      ["Memo, three times", `${good}<Memo>a</Memo><Memo>b</Memo><Memo>c</Memo>`, "BillRet 1-1: Memo appears 3 times"],
+      ["IsPaid", `${good}<IsPaid>true</IsPaid><IsPaid>false</IsPaid>`, "BillRet 1-1: IsPaid appears 2 times"],
+      ["the ListID inside a Ref", `${head}<VendorRef><ListID>2-1</ListID><ListID>2-2</ListID></VendorRef><TxnDate>2026-07-01</TxnDate><AmountDue>1.00</AmountDue>`, "ListID appears 2 times"],
+      ["the Amount of a line", `${good}${line.replace("<Amount>1.00</Amount>", "<Amount>1.00</Amount><Amount>2.00</Amount>")}`, "Amount appears 2 times"],
+      ["the AccountRef of a line", `${good}${line.replace("</ExpenseLineRet>", "<AccountRef><ListID>4-2</ListID></AccountRef></ExpenseLineRet>")}`, "AccountRef appears 2 times"],
+    ];
+    it.each(doubled)("refuses a bill with two of %s", (_what, inner, message) => {
+      expect(bill(inner)).toThrow(QbxmlParseError);
+      expect(bill(inner)).toThrow(message);
+    });
+
+    it("refuses the same in the lists, the preferences and the company record", () => {
+      const stamp = "<TimeCreated>t</TimeCreated><TimeModified>t</TimeModified><EditSequence>1</EditSequence>";
+      const vendors = parseQbxml(document(`<VendorQueryRs ${OK}><VendorRet><ListID>1-1</ListID>${stamp}<Name>A</Name><Name>B</Name><IsActive>true</IsActive></VendorRet></VendorQueryRs>`))[0];
+      expect(() => toVendors(vendors)).toThrow("VendorRet 1-1: Name appears 2 times");
+      const accounts = parseQbxml(document(`<AccountQueryRs ${OK}><AccountRet><ListID>1-1</ListID><ListID>1-2</ListID>${stamp}<Name>A</Name><FullName>A</FullName><IsActive>true</IsActive><AccountType>Expense</AccountType></AccountRet></AccountQueryRs>`))[0];
+      expect(() => toAccounts(accounts)).toThrow("AccountRet: ListID appears 2 times");
+      const prefs = parseQbxml(document(`<PreferencesQueryRs ${OK}><PreferencesRet><SalesTaxPreferences><IsUsingTaxInclusivePrices>true</IsUsingTaxInclusivePrices><IsUsingTaxInclusivePrices>false</IsUsingTaxInclusivePrices></SalesTaxPreferences></PreferencesRet></PreferencesQueryRs>`))[0];
+      expect(() => toTaxPreferences(prefs)).toThrow(/appears 2 times/);
+      const company = parseQbxml(document(`<CompanyQueryRs ${OK}><CompanyRet><CompanyName>A Pty Ltd</CompanyName><CompanyName>B Pty Ltd</CompanyName></CompanyRet></CompanyQueryRs>`))[0];
+      expect(() => toCompany(company)).toThrow("CompanyRet: CompanyName appears 2 times");
+    });
+
+    it("still reads the elements that do repeat", () => {
+      const [txn] = bill(`${good}${line}${line.replace("3-1", "3-2")}`)();
+      expect(txn.lines.map((l) => l.txnLineId)).toEqual(["3-1", "3-2"]);
+    });
+
+    it("notices a line that came back empty instead of skipping it", () => {
+      expect(bill(`${good}<ExpenseLineRet/>`)).toThrow(/no TxnLineID/);
+      expect(bill(`${good}${line}<ExpenseLineRet></ExpenseLineRet>`)).toThrow(/no TxnLineID/);
+    });
+  });
+
+  it("reads true and false however they are capitalised, and still refuses anything else", () => {
+    const paid = (text: string): boolean | null => {
+      const xml = document(`<BillQueryRs ${OK}><BillRet><TxnID>1-1</TxnID><TimeCreated>t</TimeCreated><TimeModified>t</TimeModified><EditSequence>1</EditSequence><VendorRef><ListID>2-1</ListID></VendorRef><TxnDate>2026-07-01</TxnDate><AmountDue>1.00</AmountDue><IsPaid>${text}</IsPaid></BillRet></BillQueryRs>`);
+      return toPayableTxns(parseQbxml(xml)[0])[0].isPaid;
+    };
+    for (const yes of ["true", "True", "TRUE", "1", " true "]) expect(paid(yes), yes).toBe(true);
+    for (const no of ["false", "False", "FALSE", "0"]) expect(paid(no), no).toBe(false);
+    for (const neither of ["yes", "no", "Y", "2", "truee", "-1"]) expect(() => paid(neither), neither).toThrow(/neither true nor false/);
   });
 });
 
