@@ -111,7 +111,9 @@ export function matchSupplier(inv: ExtractedInvoice, suppliers: ReckonSupplier[]
   const offered = readerChoice && !isOwnRecord(readerChoice) ? readerChoice : null;
 
   const result = (picked: ReckonSupplier | null, how: SupplierMatch["how"]): SupplierMatch => {
+    // (the business's own record is left out of the suggestions as well: offering it invites the very mistake it is kept from)
     const ranked = active
+      .filter((s) => !isOwnRecord(s))
       .map((s) => ({ listId: s.list_id, name: s.name, score: score(s) }))
       .filter((c) => (c.score >= MIN_CANDIDATE_SCORE || c.listId === offered?.list_id) && c.listId !== picked?.list_id)
       .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));

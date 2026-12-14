@@ -198,6 +198,43 @@ async function main() {
   report(result?.status === "posted", "the bill is sent to the pretend Reckon", result ? `status ${result.status}${result.message ? `: ${result.message}` : ""}` : `HTTP ${posted.status} ${short(posted.json ?? posted.text, 400)}`);
   const after = (await app(`/api/bills/${billId}`)).json?.bill;
   report(Boolean(after?.reckon_txn_id), "the bill carries Reckon's transaction id", after ? `TxnID ${after.reckon_txn_id}, Reckon total ${after.reckon_total_cents} cents, ours ${after.total_cents} cents` : "");
+
+  // --- what that approval taught: the next invoice from the same supplier arrives already coded ---------------------------
+  // The same sample again with a few bytes added, so it is a different file (the app refuses the very same file twice)
+  // that the fake reader still answers with the simple-gst reading. Its awkward name goes through the same rule the
+  // browser uses for the stored name: letters, digits, dot, dash and underscore, everything else an underscore.
+  const awkwardName = "Ironbark – next invoice #2 (copy) 50%.PDF";
+  const nextBytes = Buffer.concat([readFileSync(join(STACK_DIR, "fixtures", "simple-gst.pdf")), Buffer.from(`\n% another copy ${randomUUID()}\n`)]);
+  const nextPath = `${folder}/${randomUUID()}-Ironbark_next_invoice_2_copy_50.pdf`;
+  const nextUp = await supabase.storage.from("bill-documents").upload(nextPath, new File([nextBytes], awkwardName, { type: "application/pdf" }), { contentType: "application/pdf", upsert: false });
+  const nextRegistered = nextUp.error ? null : await app("/api/documents", { method: "POST", body: { storage_path: nextPath, file_name: awkwardName, content_type: "application/pdf", size_bytes: nextBytes.length } });
+  const nextDocument = nextRegistered?.json?.document;
+  if (report(Boolean(nextDocument?.id) && nextDocument.file_name === awkwardName, "a file with an awkward name is stored and registered under the name the person gave it", nextUp.error?.message ?? `HTTP ${nextRegistered?.status} ${short(nextDocument ? nextDocument.file_name : nextRegistered?.json ?? nextRegistered?.text)}`)) {
+    const nextRead = await app(`/api/documents/${nextDocument.id}/read`, { method: "POST", body: {} });
+    const nextId = nextRead.json?.bill_ids?.[0];
+    const next = nextId ? (await app(`/api/bills/${nextId}`)).json : null;
+    const uncoded = (next?.bill?.lines ?? []).filter((l) => (l.target === "account" ? !l.account_list_id : !l.item_list_id) || !l.tax_code);
+    const errors = (next?.issues ?? []).filter((i) => i.level === "error").map((i) => i.code);
+    report(
+      Boolean(next?.bill) && next.bill.lines.length > 0 && uncoded.length === 0 && errors.length === 0,
+      "the next invoice from the same supplier arrives already coded, with nothing left to choose",
+      next?.bill ? `${next.bill.lines.length} line(s), ${uncoded.length} without an account or tax code, errors: ${errors.join(", ") || "none"}, warnings: ${(next.issues ?? []).filter((i) => i.level === "warning").map((i) => i.code).join(", ") || "none"}` : `HTTP ${nextRead.status} ${short(nextRead.json ?? nextRead.text)}`,
+    );
+    // it is the same invoice number as the one just sent, so the app must say so before anyone approves it
+    report((next?.issues ?? []).some((i) => i.code === "duplicate_in_app"), "and it is flagged as the same invoice number as the bill already sent", (next?.issues ?? []).map((i) => i.code).join(", ") || "no issues");
+    if (nextId) {
+      const gone = await app(`/api/bills/${nextId}/discard`, { method: "POST", body: { reason: "Made by the app check to see what an approval teaches." } });
+      report(gone.json?.bill?.status === "discarded", "that second copy is discarded again", `HTTP ${gone.status} ${short(gone.json?.bill?.status ?? gone.json ?? gone.text)}`);
+    }
+  }
+
+  // --- pages that are not there, and the way back ------------------------------------------------------------------------
+  const nowhere = await app("/no-such-page");
+  report(nowhere.status === 404 && /That page could not be found/.test(nowhere.text) && /Back to the inbox/.test(nowhere.text), "an address with no page says so in plain words, with a way back to the inbox", `HTTP ${nowhere.status}, ${nowhere.text.length} characters`);
+  const nowhereSignedOut = await app("/no-such-page", { signedIn: false });
+  report(nowhereSignedOut.status >= 300 && nowhereSignedOut.status < 400 && (nowhereSignedOut.location ?? "").includes("/login"), "signed out, the same address goes to the sign-in screen", `HTTP ${nowhereSignedOut.status} to ${nowhereSignedOut.location}`);
+  const notStaff = await app("/not-staff");
+  report(notStaff.status >= 300 && notStaff.status < 400 && new URL(notStaff.location ?? "/x", APP).pathname === "/", "a staff member who lands on the not-staff page is sent back to the inbox", `HTTP ${notStaff.status} to ${notStaff.location}`);
 }
 
 main()

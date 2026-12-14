@@ -29,11 +29,11 @@ import { api, apiErrorMessage, hasApiCode, isAbortError } from "@/lib/api/client
 import type { ApproveBody, BillDetail, NotApprovableError, RecheckBody, RecheckResponse, RederiveBody, SaveBillBody, SaveBillResponse } from "@/lib/api/types";
 import { formatMoney } from "@/lib/money";
 import { afterRecheck, isInFlight } from "@/lib/status";
-import type { BillStatus, BillWithLines, Issue, LineMode, ReckonSupplier, ReckonTaxCode } from "@/lib/types";
+import type { BillStatus, BillWithLines, Issue, LineMode, ReckonSupplier, ReckonTaxCode, SupplierSettings } from "@/lib/types";
 import {
   balanceOf, blankLine, cleanText, draftFromBill, firstLineWithoutAmount, headerPatch, linesChanged, MAX_REF_LENGTH, sameAsSent, sameContent,
-  sameLine, sameLines, tickedCodes, ticksThatStand, toNewLines, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
-  type Balance, type BillDraft, type DraftField, type LineChange, type LineDraft,
+  sameLine, sameLines, summaryLinesFollowing, tickedCodes, ticksThatStand, toNewLines, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
+  type Balance, type BillDraft, type DraftField, type LineChange, type LineDraft, type SummaryAnchor,
 } from "./editorModel";
 import { FIELD_ID, focusById, lineFieldId, targetIdFor } from "./focus";
 
@@ -64,10 +64,19 @@ interface State {
   earlier: EarlierLines | null;
   /** The supplier being applied right now, shown in the box while the server works. */
   choosing: string | null;
+  /**
+   * Set while the total or GST of a summary bill is being changed: the lines as they were, and the figures they were
+   * built for. The lines on screen are worked out from this on every keystroke. Cleared whenever the lines are
+   * changed any other way (by hand, by a save, by a reload).
+   */
+  anchor: SummaryAnchor | null;
 }
 
+/** Works out a summary bill's lines for the figures now in the draft (see summaryLinesFollowing). Null: leave them. */
+type FollowFigures = (anchor: SummaryAnchor, draft: BillDraft, supplierSettings: SupplierSettings | null) => LineDraft[] | null;
+
 type Action =
-  | { type: "field"; field: DraftField; value: BillDraft[DraftField] }
+  | { type: "field"; field: DraftField; value: BillDraft[DraftField]; follow?: FollowFigures }
   | { type: "line"; key: string; change: LineChange; taxCodes: readonly ReckonTaxCode[] }
   | { type: "lineGst"; key: string; cents: number | null }
   | { type: "lineGstLeft"; key: string; taxCodes: readonly ReckonTaxCode[] }
@@ -106,6 +115,7 @@ function start(detail: BillDetail): State {
     linesTouched: false,
     earlier: null,
     choosing: null,
+    anchor: null,
   };
 }
 
@@ -115,7 +125,7 @@ function isDirty(s: State): boolean {
 }
 
 function withLines(state: State, lines: LineDraft[]): State {
-  return { ...state, draft: { ...state.draft, lines }, linesTouched: true };
+  return { ...state, draft: { ...state.draft, lines }, linesTouched: true, anchor: null };
 }
 
 function changeLine(state: State, key: string, change: (line: LineDraft) => LineDraft): State {
@@ -136,8 +146,17 @@ const time = (iso: string) => {
 
 function reducer(state: State, action: Action): State {
   switch (action.type) {
-    case "field":
-      return state.draft[action.field] === action.value ? state : { ...state, draft: { ...state.draft, [action.field]: action.value } };
+    case "field": {
+      if (state.draft[action.field] === action.value) return state;
+      const draft: BillDraft = { ...state.draft, [action.field]: action.value };
+      const figure = action.field === "total_cents" || action.field === "gst_cents";
+      if (!figure || !action.follow || draft.line_mode !== "summary") return { ...state, draft };
+      // A summary bill's lines are made from its total and GST, so they follow when either is corrected.
+      const anchor = state.anchor ?? { total_cents: state.draft.total_cents, gst_cents: state.draft.gst_cents, lines: state.draft.lines };
+      const usual = state.detail.supplier_settings && state.detail.supplier_settings.supplier_list_id === draft.supplier_list_id ? state.detail.supplier_settings : null;
+      const lines = action.follow(anchor, draft, usual) ?? (anchor.lines as LineDraft[]);
+      return { ...state, draft: { ...draft, lines: sameLines(lines, state.draft.lines) ? state.draft.lines : lines }, anchor };
+    }
 
     case "line":
       return changeLine(state, action.key, (l) => {
@@ -153,7 +172,7 @@ function reducer(state: State, action: Action): State {
 
     case "gstSettled":
       // worked out just before sending (see `settle` in the hook): only for the very draft it was worked out from
-      return state.draft === action.from ? { ...state, draft: action.draft, linesTouched: true } : state;
+      return state.draft === action.from ? { ...state, draft: action.draft, linesTouched: true, anchor: null } : state;
 
     case "addLine":
       return withLines(state, [...state.draft.lines, action.line]);
@@ -163,7 +182,7 @@ function reducer(state: State, action: Action): State {
 
     case "putLinesBack":
       if (!state.earlier) return state;
-      return { ...state, draft: { ...state.draft, lines: state.earlier.lines, line_mode: state.earlier.line_mode }, linesTouched: true, earlier: null };
+      return { ...state, draft: { ...state.draft, lines: state.earlier.lines, line_mode: state.earlier.line_mode }, linesTouched: true, earlier: null, anchor: null };
 
     case "forgetEarlierLines":
       return state.earlier ? { ...state, earlier: null } : state;
@@ -209,6 +228,7 @@ function reducer(state: State, action: Action): State {
         acknowledged: ticksThatStand(state.acknowledged, state.issues, action.issues),
         stale: false,
         earlier: action.keepLines ? state.earlier : null,
+        anchor: null,
       };
     }
 
@@ -227,7 +247,7 @@ function reducer(state: State, action: Action): State {
       // the bill moved on, and not to what was sent: someone else got in between
       if (!sameAsSent(fresh, action.sent)) return { ...state, stale: true };
       // the server kept the edits before refusing (it always saves them first): they are saved now
-      return { ...state, detail: { ...around, bill, issues: state.issues }, base: fresh, checked: fresh, draft: state.draft === action.sent ? fresh : state.draft };
+      return { ...state, detail: { ...around, bill, issues: state.issues }, base: fresh, checked: fresh, draft: state.draft === action.sent ? fresh : state.draft, anchor: null };
     }
 
     case "absorb": {
@@ -340,7 +360,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
   const [question, setQuestion] = useState<RebuildQuestion | null>(null);
   /** Suppliers added from this screen, until the lists from Reckon have been fetched again. */
   const [added, setAdded] = useState<Record<string, ReckonSupplier>>({});
-  const { refData, supplierById, accountById, classById, taxCodeByName } = useRefData();
+  const { refData, settings, supplierById, accountById, classById, taxCodeByName } = useRefData();
   const { toast } = useToast();
   const router = useRouter();
   const id = first.bill.id;
@@ -498,7 +518,11 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
   }, [canEdit, state.stale, draft, balance, checksOutOfDate, errors, warnings, ticked]);
 
   // ----- editing -----------------------------------------------------------------------------------------------------
-  const setField = useCallback(<K extends DraftField>(field: K, value: BillDraft[K]) => dispatch({ type: "field", field, value }), []);
+  const follow = useCallback<FollowFigures>(
+    (anchor, draft, supplierSettings) => summaryLinesFollowing(anchor, draft, { supplierListId: draft.supplier_list_id, refData, settings, supplierSettings, rules: [] }),
+    [refData, settings],
+  );
+  const setField = useCallback(<K extends DraftField>(field: K, value: BillDraft[K]) => dispatch({ type: "field", field, value, follow }), [follow]);
   const changeLine = useCallback((key: string, change: LineChange) => dispatch({ type: "line", key, change, taxCodes }), [taxCodes]);
   const typeLineGst = useCallback((key: string, cents: number | null) => dispatch({ type: "lineGst", key, cents }), []);
   const leaveLineGst = useCallback((key: string) => dispatch({ type: "lineGstLeft", key, taxCodes }), [taxCodes]);

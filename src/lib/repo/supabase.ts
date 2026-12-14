@@ -350,12 +350,13 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
       return toDocument(rows[0]);
     },
 
-    async transitionDocument(id, from, to) {
+    async transitionDocument(id, from, to, patch) {
       const what = "Could not change the document's status";
       const target = checkedDocumentStatus(to, "The status to move the document to");
       const allowed = from.map((s) => checkedDocumentStatus(s, "The status to move the document from"));
+      const p = checkedDocumentPatch(patch ?? {});
       if (!isUuid(id) || allowed.length === 0) return null;
-      const { data, error } = await db.from("documents").update({ status: target }).eq("id", id).in("status", allowed).select();
+      const { data, error } = await db.from("documents").update({ ...p, status: target }).eq("id", id).in("status", allowed).select();
       if (error) fail(what, error);
       const rows = asRows(data ?? [], what);
       return rows.length ? toDocument(rows[0]) : null;

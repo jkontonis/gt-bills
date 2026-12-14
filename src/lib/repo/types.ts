@@ -11,7 +11,6 @@ import type {
   AttemptOutcome,
   Bill,
   BillEvent,
-  BillLine,
   BillListItem,
   BillStatus,
   BillWithLines,
@@ -96,8 +95,16 @@ export interface Repo {
   /**
    * Atomically moves a document from one of `from` to `to` and returns it, or returns null when it was not in `from`
    * (someone else got there first). Used so one document is never read twice at once.
+   * `patch` changes those fields in the same step, so a document is never seen in its new status with what the old
+   * one left behind (a failed read still carrying the note kept while it was being read, for one). Nothing in it is
+   * written when the move does not happen.
    */
-  transitionDocument(id: string, from: DocumentRow["status"][], to: DocumentRow["status"]): Promise<DocumentRow | null>;
+  transitionDocument(
+    id: string,
+    from: DocumentRow["status"][],
+    to: DocumentRow["status"],
+    patch?: Partial<Pick<DocumentRow, "error" | "kind_note" | "read_at">>,
+  ): Promise<DocumentRow | null>;
   listDocuments(filter?: { status?: DocumentRow["status"][]; limit?: number }): Promise<DocumentRow[]>;
 
   // --- bills --------------------------------------------------------------------------------------------------------

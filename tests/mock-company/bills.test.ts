@@ -403,7 +403,6 @@ describe("a TaxAmount where no GST can be posted", () => {
   const rawBill = (line: string, vendor = "Quoll Stationery"): string =>
     `<BillAddRq requestID="t"><BillAdd><VendorRef><FullName>${vendor}</FullName></VendorRef><TxnDate>2026-07-01</TxnDate><RefNumber>RAW-1</RefNumber>${line}</BillAdd></BillAddRq>`;
   const expense = (account: string, rest: string): string => `<ExpenseLineAdd><AccountRef><FullName>${account}</FullName></AccountRef><Amount>100.00</Amount>${rest}</ExpenseLineAdd>`;
-  const code = (name: string): string => `<SalesTaxCodeRef><FullName>${name}</FullName></SalesTaxCodeRef>`;
 
   // It used to answer status 0 with a total of 100.00: the $10.00 of GST was dropped without a word.
   it("does not pretend to know what Reckon does with a GST amount on a line with no tax code anywhere", () => {

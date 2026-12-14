@@ -11,7 +11,7 @@
  *   const reason = describeRejection(file);            // 1. a plain sentence to show, or null when the file is fine
  *   if (reason) { ...show it and skip this file... }
  *   const ready = await prepareImage(file);            // 2. shrinks a big photo; every other file comes back untouched
- *   const path = makeStoragePath(ready, new Date());   // 3. "2026/12/<uuid>-Invoice-123.pdf" (Melbourne's year and month)
+ *   const path = makeStoragePath(ready, new Date());   // 3. "2026/12/<uuid>-Invoice_123.pdf" (Melbourne's year and month)
  *   const contentType = contentTypeFor(ready);         // 4. never empty, even when the browser gives no type
  *   await supabaseBrowser().storage.from(STORAGE_BUCKET).upload(path, ready, { contentType, upsert: false });
  *   await api<RegisterDocumentResponse>("/api/documents", { body: { storage_path: path, file_name: ready.name, content_type: contentType, size_bytes: ready.size } });
@@ -32,8 +32,10 @@
  * stylesheet then covers the page with "Drop invoices here".
  */
 
+import { BUCKET, storedFileName } from "@/lib/storage";
+
 /** The private storage bucket the originals go in. */
-export const STORAGE_BUCKET = "bill-documents";
+export const STORAGE_BUCKET = BUCKET;
 
 /** Largest file accepted: 25 MB. */
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -189,29 +191,13 @@ export function describeRejection(file: File): string | null {
 
 /**
  * A file name that is safe as a storage path: letters, digits, dot, dash and underscore only, at most 80 characters,
- * with the extension kept (lower case). Anything else becomes a dash. A name with no extension gets the one for
- * `contentType` when that is an accepted type.
+ * with the extension kept (lower case). Anything else becomes an underscore. A name with no extension gets the one
+ * for `contentType` when that is an accepted type. The rule itself is storedFileName in lib/storage, which the server
+ * uses too, so the path made here is always one the server accepts.
  */
 export function safeFileName(fileName: string, contentType?: string): string {
-  const MAX = 80;
-  const plain = fileName
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "") // accents: "é" is kept as "e"
-    .trim();
-  let ext = extensionOf(plain);
-  let base = ext ? plain.slice(0, plain.length - ext.length) : plain;
-  if (!ext && contentType) {
-    const found = ACCEPTED_EXTENSIONS.find((e) => ACCEPTED_TYPES[e] === cleanMime(contentType));
-    if (found) ext = found;
-  }
-  base = base
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/\.{2,}/g, ".")
-    .replace(/^[-._]+|[-._]+$/g, "");
-  if (!base) base = "file";
-  base = base.slice(0, Math.max(1, MAX - ext.length)).replace(/[-._]+$/g, "") || "file";
-  return `${base}${ext}`;
+  const forType = contentType ? ACCEPTED_EXTENSIONS.find((e) => ACCEPTED_TYPES[e] === cleanMime(contentType)) : undefined;
+  return storedFileName(fileName, forType ?? "");
 }
 
 /**

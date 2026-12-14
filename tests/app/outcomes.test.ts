@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { postBills, UNCONFIRMED_MESSAGE } from "@/lib/bills/posting";
+import { approveBill, NotApprovable } from "@/lib/bills/service";
 import { reconcileBill, reconcileOutstanding } from "@/lib/bills/reconcile";
 import * as client from "@/lib/reckon/client";
 import { companyQueryRq } from "@/lib/reckon/qbxml";
@@ -306,6 +307,156 @@ describe("no answer from Reckon (unknown)", () => {
     const after = await fresh(w, bill.id);
     expect(after.status).toBe("post_failed");
     expect(after.reckon_txn_id).toBeNull();
+  });
+});
+
+describe("sending again after a send was written off", () => {
+  const NO_MATCH = 'statusCode="1" statusSeverity="Info" statusMessage="A query request did not find a matching object in QuickBooks"';
+  /** Reckon holds the bill but is still writing it: for now a query for it finds nothing. */
+  const notShownYet = (w: World) => {
+    w.rewriteAnswer = (_rq, answer) => answer.replace(/<BillQueryRs\b([^>]*?)statusCode="[^"]*" statusSeverity="[^"]*"(?: statusMessage="[^"]*")?([^>]*?)>[\s\S]*?<\/BillQueryRs>/g, `<BillQueryRs$1${NO_MATCH}$2/>`);
+  };
+  const shown = (w: World) => {
+    w.rewriteAnswer = null;
+  };
+  /**
+   * "Approve it again", as the review screen does it: every warning the bill carries is ticked except the ones named.
+   * Answers with the bill, and with the warnings that stopped it when it could not be approved.
+   */
+  async function approveAgain(w: World, billId: string, leaveUnticked: string[] = []): Promise<{ bill: BillWithLines; stoppedBy: string[] }> {
+    const first = await approveBill(w.ctx, billId, { version: (await fresh(w, billId)).version, patch: {}, acknowledged: [] }, w.staff.id).catch((e: unknown) => e);
+    if (!(first instanceof NotApprovable)) {
+      if (first instanceof Error) throw first;
+      return { bill: (first as { bill: BillWithLines }).bill, stoppedBy: [] };
+    }
+    const warnings = first.issues.filter((i) => i.level === "warning").map((i) => i.code);
+    const ticks = warnings.filter((code) => !leaveUnticked.includes(code));
+    const second = await approveBill(w.ctx, billId, { version: (await fresh(w, billId)).version, patch: {}, acknowledged: ticks }, w.staff.id).catch((e: unknown) => e);
+    if (second instanceof NotApprovable) return { bill: await fresh(w, billId), stoppedBy: second.issues.map((i) => i.code).filter((code) => !ticks.includes(code)) };
+    if (second instanceof Error) throw second;
+    return { bill: (second as { bill: BillWithLines }).bill, stoppedBy: [] };
+  }
+
+  it("an admin marked it not sent while Reckon was still writing it: the resend finds it there and creates nothing", async () => {
+    const w = await world();
+    const bill = await sentWithoutAnswer(w);
+    expect(w.company.bills).toHaveLength(1);
+    back(w);
+
+    notShownYet(w);
+    const gaveUp = await reconcileBill(w.ctx, bill.id, { giveUp: true });
+    expect(gaveUp.status).toBe("post_failed");
+    expect((await attemptsOf(w, bill.id)).map((a) => a.outcome)).toEqual(["failed"]);
+    shown(w);
+
+    // the reviewer approves it again and it is sent again
+    const again = await approveAgain(w, bill.id);
+    expect(again.bill.status).toBe("approved");
+    const [resent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+
+    expect(resent.status).toBe("posted");
+    expect(resent.message).toMatch(/already in Reckon from an earlier send/);
+    expect(w.company.bills).toHaveLength(1);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+    const after = await fresh(w, bill.id);
+    expect(after.reckon_txn_id).toBe(inReckon(w, bill.ref_number!).txnId);
+    // the send that was written off is the one that went through; no second send was ever started
+    expect((await attemptsOf(w, bill.id)).map((a) => [a.outcome, a.txn_id])).toEqual([["succeeded", after.reckon_txn_id]]);
+  });
+
+  it("the waiting period ran out while Reckon was still writing it: sending it again creates nothing", async () => {
+    const w = await world();
+    const grace = (await w.repo.getSettings()).unknown_grace_minutes;
+    const bill = await sentWithoutAnswer(w);
+    back(w);
+
+    notShownYet(w);
+    w.advance((grace + 1) * MINUTE);
+    expect(await tick(w.ctx)).toEqual({ changed: 1, in_flight: 0 });
+    expect((await fresh(w, bill.id)).status).toBe("post_failed");
+    shown(w);
+
+    // "Send again" straight from the inbox, without opening the bill
+    const [resent] = await postBills(w.ctx, [bill.id], { id: w.admin.id });
+    expect(resent.status).toBe("posted");
+    expect(w.company.bills).toHaveLength(1);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+    // and a third press changes nothing either
+    const [third] = await postBills(w.ctx, [bill.id], { id: w.admin.id });
+    expect(third.status).toBe("posted");
+    expect(w.company.bills).toHaveLength(1);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+  });
+
+  it("the same, sent again in a batch with other bills: only the others are created", async () => {
+    const w = await world();
+    const bill = await sentWithoutAnswer(w);
+    back(w);
+    notShownYet(w);
+    expect((await reconcileBill(w.ctx, bill.id, { giveUp: true })).status).toBe("post_failed");
+    shown(w);
+    const other = await approvedBill(w);
+
+    const results = await postBills(w.ctx, [bill.id, other.id], { id: w.staff.id });
+    expect(results.map((r) => r.status)).toEqual(["posted", "posted"]);
+    expect(w.company.bills.map((b) => b.refNumber).sort()).toEqual([bill.ref_number, other.ref_number].sort());
+    expect(processedWith(w, "BillAddRq")).toBe(2);
+  });
+
+  for (const how of ["an admin marked it not sent", "the waiting period ran out"] as const) {
+    it(`${how}, and somebody had typed the same bill into Reckon by hand: it is held back, not created a second time`, async () => {
+      const w = await world();
+      const grace = (await w.repo.getSettings()).unknown_grace_minutes;
+      const bill = await sentIntoTheVoid(w);
+      back(w);
+      // typed into Reckon by hand meanwhile: same supplier, same Ref No., no marker of ours
+      enterInReckon(w, { refNumber: bill.ref_number!.toLowerCase(), txnDate: "2026-12-03" });
+      expect(w.company.bills).toHaveLength(1);
+
+      if (how === "an admin marked it not sent") {
+        expect((await reconcileBill(w.ctx, bill.id, { giveUp: true })).status).toBe("post_failed");
+      } else {
+        w.advance((grace + 1) * MINUTE);
+        expect(await tick(w.ctx)).toEqual({ changed: 1, in_flight: 0 });
+      }
+      const failed = await fresh(w, bill.id);
+      expect(failed.status).toBe("post_failed");
+      expect(failed.reckon_txn_id).toBeNull();
+
+      // sent again as it stands, and again after being approved again without ticking anything
+      const [resent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+      expect(resent.status).toBe("post_failed");
+      expect(resent.message).toMatch(/Reckon already has a bill from this supplier with Ref No\. .*tick the duplicate warning/);
+      expect(isStaffSentence(resent.message)).toBe(true);
+      const refused = await approveAgain(w, bill.id, ["duplicate_in_reckon"]);
+      expect(refused.bill.status).toBe("post_failed");
+      expect(refused.stoppedBy).toEqual(["duplicate_in_reckon"]);
+      expect(w.company.bills).toHaveLength(1);
+      expect(processedWith(w, "BillAddRq")).toBe(0); // the app has created nothing; the one bill there was typed by hand
+
+      // only a person saying it really is a separate bill lets it through
+      const ticked = await approveAgain(w, bill.id);
+      expect(ticked.bill.status).toBe("approved");
+      expect(ticked.bill.acknowledged_warnings).toContain("duplicate_in_reckon");
+      const [sent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+      expect(sent.status).toBe("posted");
+      expect(w.company.bills).toHaveLength(2);
+      expect(processedWith(w, "BillAddRq")).toBe(1);
+    });
+  }
+
+  it("does not mark a bill not sent, whoever asks, while Reckon shows it under the app's marker", async () => {
+    const w = await world();
+    const grace = (await w.repo.getSettings()).unknown_grace_minutes;
+    const bill = await sentWithoutAnswer(w);
+    back(w);
+    w.advance((grace + 30) * MINUTE);
+    const after = await reconcileBill(w.ctx, bill.id, { giveUp: true });
+    expect(after.status).toBe("posted");
+    const [resent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+    expect(resent.status).toBe("posted");
+    expect(w.company.bills).toHaveLength(1);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
   });
 });
 

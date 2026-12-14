@@ -18,7 +18,7 @@
 import { useSyncExternalStore } from "react";
 import { api, apiErrorMessage, hasApiCode } from "@/lib/api/client";
 import type { DuplicateFileError, ReadDocumentResponse, RegisterDocumentBody, RegisterDocumentResponse } from "@/lib/api/types";
-import { DOCUMENT_STATUS } from "@/lib/status";
+import { documentProblem } from "@/lib/status";
 import { supabaseBrowser } from "@/lib/supabase/client";
 import type { DocumentRow } from "@/lib/types";
 import { STORAGE_BUCKET, contentTypeFor, describeRejection, makeStoragePath, prepareImage } from "@/lib/upload";
@@ -260,7 +260,7 @@ async function read(key: string): Promise<void> {
       const billIds = Array.isArray(answer?.bill_ids) ? answer.bill_ids : [];
       const status = answer?.document?.status;
       if (status === "no_bill") patch(key, { stage: "no_bill", detail: answer.document.kind_note?.trim() || null });
-      else if (status === "failed") fail(key, "read", answer.document.error?.trim() || DOCUMENT_STATUS.failed.explanation);
+      else if (status === "failed") fail(key, "read", documentProblem(answer.document) ?? READ_MESSAGE);
       else if (billIds.length > 0) patch(key, { stage: "ready", billIds });
       else fail(key, "read", READ_MESSAGE);
     } catch (e) {

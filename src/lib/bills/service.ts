@@ -19,9 +19,9 @@ import { melbourneToday } from "@/lib/dates";
 import { isCents } from "@/lib/money";
 import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPatch } from "@/lib/repo";
 import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
-import { deriveLines } from "./derive";
+import { deriveLines, summaryLinesAfterCorrection } from "./derive";
 import { billsToCheckAgainst } from "./duplicates";
-import { aliasFromBill, rulesFromBill } from "./learn";
+import { aliasFromBill, defaultsFromBill, rulesFromBill, type SupplierDefaults } from "./learn";
 import { duplicateInReckonIssue } from "./posting";
 import { matchSupplier, ownBusinessFrom } from "./supplierMatch";
 import { canApprove, likelyDuplicates, validateBill } from "./validate";
@@ -342,10 +342,62 @@ async function write(ctx: Ctx, before: BillWithLines, version: number, patch: Bi
   return repo.saveBill(before.id, version, { ...patch, acknowledged_warnings: [] }, lines);
 }
 
+/** The lines as they are compared: everything that is stored about a line except which row it is. */
+const lineShape = (lines: ReadonlyArray<NewBillLine>) => JSON.stringify(lines.slice().sort((a, b) => a.position - b.position).map((l) => [l.description, l.quantity, l.unit_price, l.amount_ex_cents, l.gst_cents, l.tax_code, l.target, l.account_list_id, l.item_list_id, l.class_list_id]));
+
+/**
+ * The lines to store with a save, once a summary bill's lines have been made to follow its total and GST.
+ *
+ * A summary bill's lines are built from those two figures alone. When a save corrects one of them and brings no
+ * change to the lines, the lines are rebuilt for the corrected figures (lib/bills/derive's
+ * summaryLinesAfterCorrection: same coding, same wording, new amounts), so that the bill still adds up and can be
+ * approved without the reviewer redoing the sum by hand. Lines the reviewer changed in the same save are theirs and
+ * are stored as sent; so are lines a person has reshaped into something that is no longer a summary.
+ */
+async function linesFollowingFigures(ctx: Ctx, before: BillWithLines, patch: BillPatch, lines: NewBillLine[] | undefined): Promise<NewBillLine[] | undefined> {
+  if (before.line_mode !== "summary" || (patch.line_mode !== undefined && patch.line_mode !== "summary")) return lines;
+  const to = {
+    totalCents: patch.total_cents !== undefined ? patch.total_cents : before.total_cents,
+    gstCents: patch.gst_cents !== undefined ? patch.gst_cents : before.gst_cents,
+  };
+  if (to.totalCents === before.total_cents && to.gstCents === before.gst_cents) return lines;
+  const stored: NewBillLine[] = before.lines.map(({ id: _id, bill_id: _bill, ...rest }) => rest);
+  if (lines !== undefined && lineShape(lines) !== lineShape(stored)) return lines;
+
+  const { repo } = ctx;
+  const supplierListId = patch.supplier_list_id !== undefined ? patch.supplier_list_id : before.supplier_list_id;
+  const [refData, settings, supplierSettings] = await Promise.all([
+    repo.getRefData({ includeInactive: true }),
+    repo.getSettings(),
+    supplierListId ? repo.getSupplierSettings(supplierListId) : Promise.resolve(null),
+  ]);
+  const followed = summaryLinesAfterCorrection(
+    {
+      docType: patch.doc_type ?? before.doc_type,
+      refNumber: patch.ref_number !== undefined ? patch.ref_number : before.ref_number,
+      from: { totalCents: before.total_cents, gstCents: before.gst_cents },
+      to,
+      lines: stored,
+    },
+    { supplierListId, refData, settings, supplierSettings, rules: [] },
+  );
+  return followed ?? lines;
+}
+
+/** A reviewer's edits as they will be written: the fields tidied, the lines checked, and a summary bill's lines following its figures. */
+async function edits(ctx: Ctx, before: BillWithLines, body: Pick<SaveBillBody, "patch" | "lines">): Promise<{ patch: BillPatch; lines: NewBillLine[] | undefined }> {
+  const patch = cleanPatch(body.patch);
+  const lines = body.lines === undefined ? undefined : cleanLines(body.lines);
+  // (a bill that cannot be changed is refused by write(); there is nothing to work out for it)
+  if (!SAVEABLE_STATUSES.includes(before.status)) return { patch, lines };
+  return { patch, lines: await linesFollowingFigures(ctx, before, patch, lines) };
+}
+
 /** PUT /api/bills/[id]: saves a reviewer's edits and answers with the bill and its checks as they now stand. */
 export async function saveBillEdits(ctx: Ctx, id: string, body: SaveBillBody, staffId: string): Promise<SaveBillResponse> {
   const before = await mustGetBill(ctx, id);
-  const saved = await write(ctx, before, body.version, cleanPatch(body.patch), body.lines === undefined ? undefined : cleanLines(body.lines), staffId);
+  const change = await edits(ctx, before, body);
+  const saved = await write(ctx, before, body.version, change.patch, change.lines, staffId);
   const changed = whatChanged(before, saved);
   await ctx.repo.addEvent({
     bill_id: saved.id,
@@ -378,7 +430,10 @@ export async function rederiveBill(ctx: Ctx, id: string, body: RederiveBody, sta
     supplierListId ? repo.getSupplierSettings(supplierListId) : Promise.resolve(null),
     supplierListId ? repo.listLineRules(supplierListId) : Promise.resolve([]),
   ]);
-  const lines = deriveLines(reading, body.line_mode, { supplierListId, refData, settings, supplierSettings, rules });
+  // Held against the bill's own total and GST, which a reviewer may have corrected since the document was read: a
+  // rebuild from the figures as first read would bring a misread total straight back into the lines.
+  const figures = { totalCents: before.total_cents, gstCents: before.gst_cents, docType: before.doc_type, refNumber: before.ref_number };
+  const lines = deriveLines(reading, body.line_mode, { supplierListId, refData, settings, supplierSettings, rules }, figures);
   if (lines.length === 0) {
     throw new Refusal(
       body.line_mode === "lines"
@@ -430,9 +485,30 @@ export const WARNING_WORDS: Record<string, string> = {
 };
 const warningWords = (code: string) => WARNING_WORDS[code] ?? code.replace(/_/g, " ");
 
+/** What was just remembered about how a supplier's bills are coded, as a sentence for the bill's history. */
+async function rememberedWords(ctx: Ctx, taught: SupplierDefaults): Promise<string> {
+  if (taught.line_mode === "lines") {
+    return "This supplier's next bills will arrive with every invoice line shown, each coded the way the same kind of line was coded here. This can be changed on the supplier's page under Suppliers.";
+  }
+  const refData = await ctx.repo.getRefData({ includeInactive: true });
+  const parts: string[] = [];
+  if (taught.default_account_list_id) {
+    const account = refData.accounts.find((a) => a.list_id === taught.default_account_list_id);
+    parts.push(account ? `the account ${account.full_name}` : "the account chosen here");
+  }
+  if (taught.default_class_list_id) {
+    const cls = refData.classes.find((c) => c.list_id === taught.default_class_list_id);
+    parts.push(cls ? `the class ${cls.full_name}` : "the class chosen here");
+  }
+  if (taught.default_tax_code) parts.push(`the tax code ${taught.default_tax_code}`);
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
+  return `This supplier's next bills will arrive coded to ${list}. This can be changed on the supplier's page under Suppliers.`;
+}
+
 /**
- * What an approved bill teaches, kept for next time: how its lines were coded, which supplier its printed name
- * belongs to, and the supplier's bank details when they are new or the reviewer has just confirmed a change.
+ * What an approved bill teaches, kept for next time: how its lines were coded, how the supplier's bills are coded
+ * as a whole (the first time only), which supplier its printed name belongs to, and the supplier's bank details when
+ * they are new or the reviewer has just confirmed a change.
  * A failure here never undoes the approval; it is logged and the bill stays approved.
  */
 async function learn(ctx: Ctx, bill: BillWithLines, bankChangeConfirmed: boolean, staffId: string): Promise<void> {
@@ -441,6 +517,15 @@ async function learn(ctx: Ctx, bill: BillWithLines, bankChangeConfirmed: boolean
   if (!supplierListId) return;
   try {
     for (const rule of rulesFromBill(bill)) await repo.upsertLineRule(rule);
+
+    // The first bill approved for a supplier settles how the next ones arrive: line by line, or as a summary coded to
+    // the account chosen here. Without this the reviewer would choose the same account on every bill for ever.
+    const taught = defaultsFromBill(bill, await repo.getSupplierSettings(supplierListId), await repo.getSettings());
+    if (taught) {
+      await repo.saveSupplierSettings(supplierListId, taught);
+      await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: staffId, type: "coding_remembered", detail: await rememberedWords(ctx, taught) });
+    }
+
     // (never the business's own name or ABN: remembering either would send the next misread document to this supplier)
     const alias = aliasFromBill(bill, ownBusinessFrom(ctx.env));
     if (alias) await repo.upsertAlias(alias);
@@ -479,7 +564,8 @@ export async function approveBill(ctx: Ctx, id: string, body: ApproveBody, staff
     throw new Refusal(whyNot("approve", before.status), "conflict", "wrong_state");
   }
 
-  let bill = await write(ctx, before, body.version, cleanPatch(body.patch), body.lines === undefined ? undefined : cleanLines(body.lines), staffId);
+  const change = await edits(ctx, before, body);
+  let bill = await write(ctx, before, body.version, change.patch, change.lines, staffId);
   const changed = whatChanged(before, bill);
   if (changed.length) {
     await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: staffId, type: "edited", detail: `Changed: ${changed.join(", ")}.` });

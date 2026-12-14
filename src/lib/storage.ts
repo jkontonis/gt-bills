@@ -13,18 +13,24 @@ const MAX_NAME_LENGTH = 80;
 
 /**
  * The file name made safe to use inside an object path: no folders, only letters, digits, dot, dash and underscore,
- * the extension kept (in lower case), at most 80 characters. What the person called the file is kept separately in
- * `documents.file_name`; this is only the key it is stored under.
+ * the extension kept (in lower case), at most 80 characters. Anything else becomes an underscore. What the person
+ * called the file is kept separately in `documents.file_name`; this is only the key it is stored under.
+ *
+ * This is the one rule for stored names. The browser's uploader (lib/upload makeStoragePath) and the server
+ * (storagePathFor below) both use it, so a path one of them makes is always a path the other expects.
+ * `extensionIfNone` (".pdf") is added to a name that has no extension of its own.
  */
-function safeFileName(fileName: string): string {
+export function storedFileName(fileName: string, extensionIfNone = ""): string {
   // "C:\Users\me\Invoice.pdf" and "../../etc/passwd" both come down to their last part
-  const lastPart = (String(fileName ?? "").split(/[\\/]/).pop() ?? "").trim();
+  const lastPart = (String(fileName ?? "").split(/[\\/]/).pop() ?? "")
+    .normalize("NFKD") // before the extension is looked for, so a full-width ".ｐｄｆ" is seen as ".pdf"
+    .replace(/[\u0300-\u036f]/g, "") // accents: "Café" is stored as "Cafe"
+    .trim();
   // the extension is set aside first, so a name with nothing else usable in it still keeps it ("发票.pdf")
   const match = /^([\s\S]*)\.([A-Za-z0-9]{1,10})$/.exec(lastPart);
-  const extension = match ? `.${match[2].toLowerCase()}` : "";
+  const fallback = /^\.[A-Za-z0-9]{1,10}$/.test(extensionIfNone) ? extensionIfNone.toLowerCase() : "";
+  const extension = match ? `.${match[2].toLowerCase()}` : fallback;
   const stem = (match ? match[1] : lastPart)
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "") // accents: "Café" is stored as "Cafe"
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/_{2,}/g, "_")
     .replace(/\.{2,}/g, ".")
@@ -52,7 +58,7 @@ export function storagePathFor(fileName: string, now: Date, id: string): string 
   const year = parts.find((p) => p.type === "year")?.value ?? "";
   const month = parts.find((p) => p.type === "month")?.value ?? "";
   if (!/^\d{4}$/.test(year) || !/^\d{2}$/.test(month)) throw new Error("storagePathFor could not work out the year and month.");
-  return `${year}/${month}/${id}-${safeFileName(fileName)}`;
+  return `${year}/${month}/${id}-${storedFileName(fileName)}`;
 }
 
 /** Reads a stored document's bytes. Throws with a plain message when it cannot be read. */

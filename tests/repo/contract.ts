@@ -304,6 +304,32 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect((await repo.getDocument(doc.id))?.status).toBe("reading");
       });
 
+      it("changes other fields in the same step as the status, and none of them when the move does not happen", async () => {
+        const doc = await repo.createDocument(newDoc());
+        await repo.transitionDocument(doc.id, ["uploaded"], "reading");
+        await repo.updateDocument(doc.id, { error: "Reading in progress since 2026-12-14T02:00:00.000Z." });
+
+        // not where the caller thinks it is: nothing is written
+        expect(await repo.transitionDocument(doc.id, ["uploaded"], "failed", { error: "It could not be read." })).toBeNull();
+        expect(await repo.getDocument(doc.id)).toMatchObject({ status: "reading", error: "Reading in progress since 2026-12-14T02:00:00.000Z." });
+
+        const failed = await repo.transitionDocument(doc.id, ["reading"], "failed", { error: "It could not be read." });
+        expect(failed).toMatchObject({ id: doc.id, status: "failed", error: "It could not be read.", kind_note: null, read_at: null });
+        expect(await repo.getDocument(doc.id)).toEqual(failed);
+
+        await repo.transitionDocument(doc.id, ["failed"], "reading");
+        const done = await repo.transitionDocument(doc.id, ["reading"], "no_bill", { error: null, kind_note: "a statement", read_at: "2026-12-14T02:03:04Z" });
+        expect(done).toMatchObject({ status: "no_bill", error: null, kind_note: "a statement" });
+        expect(Date.parse(done!.read_at!)).toBe(Date.parse("2026-12-14T02:03:04Z"));
+        expect(await repo.getDocument(doc.id)).toEqual(done);
+
+        // an empty patch is a plain move; what is in the patch is checked like any other change to a document
+        expect(await repo.transitionDocument(doc.id, ["no_bill"], "failed", {})).toMatchObject({ status: "failed", kind_note: "a statement" });
+        await expect(repo.transitionDocument(doc.id, ["failed"], "reading", { read_at: "14/12/2026" })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.transitionDocument(doc.id, ["failed"], "reading", { error: "bad \u0000 text" })).rejects.toBeInstanceOf(RepoInputError);
+        expect((await repo.getDocument(doc.id))?.status).toBe("failed");
+      });
+
       it("lets exactly one of several readers take a document", async () => {
         const doc = await repo.createDocument(newDoc());
         const results = await Promise.all(Array.from({ length: 6 }, () => repo.transitionDocument(doc.id, ["uploaded"], "reading")));

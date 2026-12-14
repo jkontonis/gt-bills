@@ -33,6 +33,7 @@ import { isIsoDate } from "@/lib/dates";
 import { ReaderError } from "@/lib/extract/types";
 import { BillNotEditableError, NotFoundError, RepoInputError, StaleVersionError, isUuid } from "@/lib/repo";
 import { currentStaff } from "@/lib/supabase/server";
+import { isStaffCheckFailed } from "@/lib/supabase/who";
 import type { AppSettings, Staff } from "@/lib/types";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -92,9 +93,21 @@ function errorBody(sentence: string, code?: string, extra?: Record<string, unkno
 // ---------------------------------------------------------------------------------------------------------------------
 // Who is asking
 // ---------------------------------------------------------------------------------------------------------------------
-/** The signed-in staff member. Throws the 401 (signed out) or 403 (not on the staff list, or switched off) answer. */
+/**
+ * The signed-in staff member. Throws the 401 (signed out) or 403 (not on the staff list, or switched off) answer, and
+ * the 503 answer when the app could not find out who is signed in.
+ */
 export async function requireStaff(): Promise<Staff> {
-  const { staff, email } = await currentStaff();
+  let who: Awaited<ReturnType<typeof currentStaff>>;
+  try {
+    who = await currentStaff();
+  } catch (e) {
+    if (!isStaffCheckFailed(e)) throw e;
+    // "could not check" is not "not on the staff list": nothing was done, and the same request will work in a minute
+    console.error(`requireStaff: ${e.message}`);
+    throw new ApiFailure(503, e.userMessage, "unavailable");
+  }
+  const { staff, email } = who;
   if (!staff && !email) throw new ApiFailure(401, SIGNED_OUT, "signed_out");
   if (!staff || staff.active !== true) throw new ApiFailure(403, NOT_STAFF, "not_staff");
   return staff;

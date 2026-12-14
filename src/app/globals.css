@@ -1,4 +1,8 @@
-@import "tailwindcss";
+/*
+ * Class names are looked for in src/ only (the path is from this file's folder). Left to itself Tailwind watches the
+ * whole project, tests, tools and docs included, so anything written inside the project made "next dev" rebuild.
+ */
+@import "tailwindcss" source("..");
 
 /* Carbon: true black, a fine carbon weave, red accent, squared corners, and a red and blue glow behind everything. */
 :root {

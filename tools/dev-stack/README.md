@@ -20,6 +20,17 @@ Runs the app on your own machine with stand-ins for Supabase, Anthropic and Reck
 - `node tools/dev-stack/app-check.mjs --full` drives the running app end to end: sign in, connect Reckon, read every fixture, approve one bill and send it to the mock. Add `--app http://localhost:3001` if the app is on another port.
 - `node tools/dev-stack/mint-session.mjs [email]` prints a signed-in cookie for scripts and curl.
 
+The same things as npm scripts, for when the paths are hard to remember:
+
+| Script | What it runs |
+| --- | --- |
+| `npm run stack:start` / `stack:stop` / `stack:status` / `stack:reset` | `tools/dev-stack/start.sh`, `stop.sh`, `status.sh`, `reset.sh` |
+| `npm run mock:reckon` | the pretend Reckon on port 4010 |
+| `npm run check` | lint, type check and the unit tests, in that order |
+| `npm run test:repo` | `tools/dev-stack/test-repo.sh` (the Repo contract against a real Postgres) |
+| `npm run check:schema` | `tools/check-schema.sh` |
+| `npm run check:app` | `app-check.mjs --full`; for another port, `npm run check:app -- --app http://localhost:3001` |
+
 ## Good to know
 
 - Ports: gateway 54321 (the "Supabase URL"), Postgres 54322 (user `postgres`, password `postgres`, database `gtbills`), PostgREST 54330, fake Anthropic 54340.

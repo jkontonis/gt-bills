@@ -291,6 +291,35 @@ describe("checking a bill again before it is sent", () => {
     expect(posts(w)).toHaveLength(0);
     expect((await fresh(w, first.id)).status).toBe("approved");
   });
+
+  it("holds back the same invoice entered under a Ref No. written differently, which an exact match cannot see", async () => {
+    const w = await world();
+    // approved a moment apart by two people: each passed its checks before the other existed
+    const first = await approvedBill(w, { ref_number: "INV-00123", invoice_number: "INV-00123" });
+    const second = await approvedBill(w, { ref_number: "INV 00123", invoice_number: "INV 00123" });
+    expect(await w.repo.findBillsBySupplierRef(second.supplier_list_id!, "INV 00123", second.id)).toEqual([]);
+
+    const [result] = await postBills(w.ctx, [second.id], { id: w.staff.id });
+    expect(result.status).toBe("post_failed");
+    expect(result.message).toMatch(/looks like this same document with its number written differently: Ref No\. INV-00123/);
+    expect(result.message).toMatch(/was not sent/);
+    expect(isStaffSentence(result.message)).toBe(true);
+    expect(posts(w)).toHaveLength(0);
+    expect(w.company.bills).toHaveLength(0);
+    expect((await fresh(w, first.id)).status).toBe("approved");
+
+    // once a person has looked and ticked the warning, it goes
+    await w.repo.transitionBill(second.id, ["post_failed"], "approved", { post_error: null });
+    await w.repo.saveBill(second.id, (await fresh(w, second.id)).version, { acknowledged_warnings: ["duplicate_in_app"] });
+    expect((await postBills(w.ctx, [second.id], { id: w.staff.id }))[0]).toEqual({ bill_id: second.id, status: "posted", message: null });
+  });
+
+  it("does not hold a bill back over an unrelated bill of the same supplier", async () => {
+    const w = await world();
+    await approvedBill(w, { ref_number: "INV-00123" });
+    const second = await approvedBill(w, { ref_number: "INV-00124" });
+    expect((await postBills(w.ctx, [second.id], { id: w.staff.id }))[0]).toEqual({ bill_id: second.id, status: "posted", message: null });
+  });
 });
 
 describe("the duplicate check (R5)", () => {

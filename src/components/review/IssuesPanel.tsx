@@ -10,7 +10,8 @@
  * again in the browser. While the form has changes the server has not seen, the panel says so rather than pretending
  * the list is current. Several warnings of one kind share one tick, because the server records ticks by kind.
  *
- * Also here: how sure the reader was, and links to other documents from the same supplier with the same Ref No.
+ * Also here: how sure the reader was, and links to other documents from the same supplier with the same invoice number
+ * (the same Ref No., or the same number written differently: exactly the bills the duplicate warning is about).
  * `readOnly` is for a bill that is already approved: the same list, with the ticks as they were recorded.
  */
 import { AlertTriangle, CheckCircle2, ExternalLink, OctagonX } from "lucide-react";
@@ -123,12 +124,14 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
       {duplicates.length > 0 && (
         <div className="mt-3 pt-3 border-t border-line">
           <h3 className="text-sm font-semibold mb-1.5">
-            {countOf(duplicates.length, "other document", "other documents")} from this supplier with the same Ref No.
+            {countOf(duplicates.length, "other document", "other documents")} from this supplier with the same invoice number
           </h3>
+          {/* the list is the one behind the duplicate warning: the same Ref No., or the same number written differently */}
           <ul className="space-y-1">
             {duplicates.map((other) => (
               <li key={other.id} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm">
                 <StatusPill status={other.status} />
+                <span className="text-ink-2">Ref No. {other.ref_number?.trim() || other.invoice_number?.trim() || "not entered"}</span>
                 <span className="num text-ink-2">{other.invoice_date ? formatAuDate(other.invoice_date) : "no date"}</span>
                 <span className="num text-ink-2">{other.total_cents === null ? "no total" : formatMoney(other.total_cents)}</span>
                 <a className="link inline-flex items-center gap-1" href={`/bills/${other.id}`} target="_blank" rel="noreferrer">

@@ -187,5 +187,35 @@ export const DOCUMENT_STATUS: Record<DocumentStatus, Omit<StatusInfo<never>, "ta
   },
 };
 
+/**
+ * While a file is being read, the app keeps a note of when it first saw the read in the document's `error` field: the
+ * row has nowhere else for it, and the tick needs it to tell a read that is stuck from one that has just begun. The
+ * note is for the app. It is never a reason to show staff, whatever status the document is in when a screen sees it.
+ *
+ *   readingNote(now)            the note to store
+ *   readingSince(doc.error)     the time in a stored note, or null when the text is anything else
+ *   documentProblem(doc)        what to tell staff about a file that could not be read; null when it has not failed
+ */
+const READING_NOTE = /^Reading in progress since (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)\.$/;
+
+export function readingNote(since: Date): string {
+  return `Reading in progress since ${since.toISOString()}.`;
+}
+
+export function readingSince(error: string | null | undefined): string | null {
+  return READING_NOTE.exec((error ?? "").trim())?.[1] ?? null;
+}
+
+/**
+ * Why a file could not be read, in words for staff: the reason recorded when the read failed, or the standing
+ * explanation when none was recorded (or only the app's own reading note is there). Null unless the file has failed.
+ * Every screen that says why a file failed takes it from here, so the reading note can never be shown as a reason.
+ */
+export function documentProblem(doc: { status: DocumentStatus; error?: string | null } | null | undefined): string | null {
+  if (!doc || doc.status !== "failed") return null;
+  const reason = doc.error?.trim();
+  return reason && readingSince(reason) === null ? reason : DOCUMENT_STATUS.failed.explanation;
+}
+
 /** Documents the app is working on right now. */
 export const DOCUMENT_IN_FLIGHT_STATUSES: DocumentStatus[] = ["reading"];

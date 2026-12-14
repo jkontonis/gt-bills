@@ -10,7 +10,15 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "mock:reckon": "tsx tools/mock-reckon.ts"
+    "test:repo": "bash tools/dev-stack/test-repo.sh",
+    "check:schema": "bash tools/check-schema.sh",
+    "check:app": "node tools/dev-stack/app-check.mjs --full",
+    "check": "eslint && tsc --noEmit && vitest run",
+    "mock:reckon": "tsx tools/mock-reckon.ts",
+    "stack:start": "bash tools/dev-stack/start.sh",
+    "stack:stop": "bash tools/dev-stack/stop.sh",
+    "stack:status": "bash tools/dev-stack/status.sh",
+    "stack:reset": "bash tools/dev-stack/reset.sh"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",

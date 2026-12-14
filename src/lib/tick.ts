@@ -17,6 +17,7 @@ import { addBillEvent, applyPostResponses, UNCONFIRMED_MESSAGE } from "@/lib/bil
 import { reconcileOutstanding } from "@/lib/bills/reconcile";
 import { FUNCTION_BUDGET_MS, isRequestGone, pollQbxml, ReckonNotReadyError, SENDING_STALE_MS } from "@/lib/reckon/session";
 import { applySyncResponses } from "@/lib/reckon/sync";
+import { readingNote, readingSince } from "@/lib/status";
 import type { PostAttempt, ReckonConnection } from "@/lib/types";
 
 /** A document that has been "reading" for longer than this was abandoned by a server that stopped. */
@@ -27,11 +28,11 @@ const PENDING_HOPELESS_MS = 2 * 60 * 60_000;
 const COLLECT_LOCK_SECONDS = 120;
 
 const STUCK_READ_MESSAGE = "Reading this file was interrupted before it finished. Try reading it again; if it keeps happening, let an admin know.";
-/**
- * A document row has no "reading since" time, so the tick keeps one in `error` while a document is being read
- * (nothing shows that field in that state, and the reader overwrites it when the read ends, whichever way it ends).
+/*
+ * A document row has no "reading since" time, so the tick keeps one in `error` while a document is being read: the
+ * note built by readingNote() in lib/status. No screen shows it (they all go through documentProblem() there), and
+ * every way a read can end replaces it in the same step that changes the document's status.
  */
-const READING_SINCE = /^Reading in progress since (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)\.$/;
 
 const olderThan = (iso: string | null, ms: number, nowMs: number) => iso !== null && nowMs - Date.parse(iso) > ms;
 
@@ -182,13 +183,13 @@ async function releaseStuckDocuments(ctx: Ctx): Promise<number> {
   const nowMs = now.getTime();
   let changed = 0;
   for (const doc of await repo.listDocuments({ status: ["reading"], limit: 500 })) {
-    const since = READING_SINCE.exec(doc.error ?? "")?.[1];
+    const since = readingSince(doc.error);
     const sinceMs = since ? Date.parse(since) : Number.NaN;
     if (Number.isNaN(sinceMs) || sinceMs > nowMs) {
       // First sighting of this read: note when. Looked at again first, in case the read has just ended.
       const fresh = await repo.getDocument(doc.id);
-      if (fresh && fresh.status === "reading" && !READING_SINCE.test(fresh.error ?? "")) {
-        const note = `Reading in progress since ${now.toISOString()}.`;
+      if (fresh && fresh.status === "reading" && readingSince(fresh.error) === null) {
+        const note = readingNote(now);
         await repo.updateDocument(doc.id, { error: note });
         // If the read ended in that instant, the note must not be left on a finished document.
         const after = await repo.getDocument(doc.id);
@@ -198,8 +199,8 @@ async function releaseStuckDocuments(ctx: Ctx): Promise<number> {
     }
     if (nowMs - sinceMs <= READING_STUCK_MS) continue;
     // The reader ends a read with this same atomic step, so only one of us gets to say how it ended.
-    if (await repo.transitionDocument(doc.id, ["reading"], "failed")) {
-      await repo.updateDocument(doc.id, { error: STUCK_READ_MESSAGE });
+    // The reason goes on in that same step: the document is never "failed" with the reading note as its reason.
+    if (await repo.transitionDocument(doc.id, ["reading"], "failed", { error: STUCK_READ_MESSAGE })) {
       changed++;
       await repo
         .addEvent({ bill_id: null, document_id: doc.id, actor_id: null, type: "read_failed", detail: STUCK_READ_MESSAGE })

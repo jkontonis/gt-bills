@@ -37,6 +37,8 @@ const EVENT_WORDS: Record<string, string> = {
   discarded: "Discarded",
   restored: "Restored",
   bank_details_saved: "Supplier's bank details recorded",
+  coding_remembered: "Remembered for this supplier",
+  not_sent: "Not sent",
 };
 
 /** Events that are about sending. An attempt with one of these close by is already in the story. */

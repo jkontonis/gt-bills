@@ -545,9 +545,9 @@ export function summaryLines(input: SummaryInput, ctx: DeriveLinesContext): NewB
   return number([withGst(taxableEx, gst), gstFree(freeEx)]);
 }
 
-function summaryFromReading(inv: ExtractedInvoice, header: Header, ctx: DeriveLinesContext): NewBillLine[] {
+function summaryFromReading(inv: ExtractedInvoice, header: Header, ctx: DeriveLinesContext, refNumber?: string | null): NewBillLine[] {
   const c = coding(ctx);
-  const input: SummaryInput = { docType: header.docType, refNumber: tidy(inv.invoice_number), totalCents: header.total, gstCents: header.gst };
+  const input: SummaryInput = { docType: header.docType, refNumber: refNumber === undefined ? tidy(inv.invoice_number) : tidy(refNumber), totalCents: header.total, gstCents: header.gst };
   if (header.total === null) return [];
 
   // When the invoice lines add up and every one has a settled tax treatment, they say exactly how much carries GST.
@@ -654,13 +654,149 @@ function holdAgainst(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLine
  * between "summary" and "lines" (the reading is kept on the bill for exactly this).
  * "lines" gives no lines when the reading has none with an amount; "summary" gives none when there is no total.
  */
-export function deriveLines(inv: ExtractedInvoice, mode: LineMode, ctx: DeriveLinesContext): NewBillLine[] {
+export function deriveLines(inv: ExtractedInvoice, mode: LineMode, ctx: DeriveLinesContext, figures?: BillFigures): NewBillLine[] {
   // a bill with no reading stored (the column is nullable) has nothing to derive from
   if (!inv || typeof inv !== "object") return [];
-  const header = readHeader(inv);
-  if (mode === "summary") return summaryFromReading(inv, header, ctx);
+  const header = headerFor(inv, figures);
+  if (mode === "summary") return summaryFromReading(inv, header, ctx, figures?.refNumber);
   const c = coding(ctx);
   return toBillLines(readLines(inv, header, c), c);
+}
+
+/**
+ * A bill's own figures as they stand now, for rebuilding its lines once a person has corrected what the reader
+ * read. The lines of a reading are only ever right against a total and a GST; when a reviewer has put those right on
+ * the bill, a rebuild has to hold the lines against the corrected figures, not against the misread ones.
+ */
+export interface BillFigures extends ReadingFigures {
+  docType?: BillDocType;
+  /** The bill's Ref No., which a summary line carries in its description. Leave out to use the number as read. */
+  refNumber?: string | null;
+}
+
+/**
+ * The header the lines are worked out against: the reading's own, unless the bill's total or GST now differ from it.
+ * Then the bill's figures stand, and the subtotal is what they leave (the reading's subtotal belonged to the figures
+ * that were corrected). A bill with no total at all has given nothing to go by, so the reading's is kept.
+ */
+function headerFor(inv: ExtractedInvoice, figures: BillFigures | undefined): Header {
+  const read = readHeader(inv);
+  if (!figures) return read;
+  const docType = figures.docType ?? read.docType;
+  const total = believable(figures.totalCents);
+  const gst = believable(figures.gstCents);
+  if (total === null || (total === read.total && gst === read.gst)) return { ...read, docType };
+  return { docType, lineSign: read.lineSign, total, gst, subtotal: gst === null ? null : total - gst };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A summary bill whose total or GST a person has corrected
+// ---------------------------------------------------------------------------------------------------------------------
+export interface SummaryCorrection {
+  docType: BillDocType;
+  refNumber: string | null;
+  /** The total and GST the lines were built for: the figures as they were before the correction. */
+  from: ReadingFigures;
+  /** The total and GST as corrected. */
+  to: ReadingFigures;
+  /** The bill's lines as they stand. Their coding and their wording are carried over to the rebuilt lines. */
+  lines: readonly NewBillLine[];
+}
+
+type LineKind = "taxable" | "free" | "open";
+
+/**
+ * The lines of a summary bill after a person has corrected its total or its GST, or null when the lines should be
+ * left exactly as they are.
+ *
+ * A summary bill's one or two lines are made from the total and the GST and from nothing else, so when a reviewer
+ * puts one of those two figures right the lines have to follow, or the bill stops adding up and the reviewer is left
+ * to redo by hand a sum the app has already done once. The rebuilt lines add up to the corrected total and carry the
+ * corrected GST, exactly as summaryLines makes them. What the reviewer chose on the old lines is kept: the account or
+ * item, the class, a tax code of the same kind, and any wording they changed.
+ *
+ * Null (leave the lines alone) when:
+ *   * neither figure has changed;
+ *   * the lines are no longer the ones a summary is made of, because a person has reshaped them (more than two lines,
+ *     two of the same kind, or lines that did not add up to the old figures): their work is not thrown away, and
+ *     validation says what does not add up;
+ *   * there is no usable total to build from;
+ *   * the GST has been cleared on a bill split over two lines, where nothing says how much of the total is taxable.
+ *
+ * Both the review screen (as the figure is typed) and the server (when a save changes a figure and brings no lines
+ * of its own) ask this, so what the reviewer sees is what is stored. Never throws.
+ */
+export function summaryLinesAfterCorrection(input: SummaryCorrection, ctx: DeriveLinesContext): NewBillLine[] | null {
+  try {
+    return followCorrection(input, ctx);
+  } catch {
+    // a figure no sum can be done on (it is typed a keystroke at a time): the lines stay, and validation speaks
+    return null;
+  }
+}
+
+function followCorrection(input: SummaryCorrection, ctx: DeriveLinesContext): NewBillLine[] | null {
+  const from = { total: believable(input.from.totalCents), gst: believable(input.from.gstCents) };
+  const to = { total: believable(input.to.totalCents), gst: believable(input.to.gstCents) };
+  if (to.total === from.total && to.gst === from.gst) return null;
+  if (to.total === null) return null;
+
+  const codes = ctx.refData.taxCodes;
+  const current = input.lines.slice().sort((a, b) => a.position - b.position);
+  const kindOf = (l: Pick<NewBillLine, "tax_code" | "gst_cents">): LineKind => {
+    const rate = rateFor(l.tax_code, codes);
+    if (rate !== null) return rate > 0 ? "taxable" : "free";
+    return l.gst_cents !== 0 ? "taxable" : "open";
+  };
+
+  // Are these still the lines a summary is made of? At most one line that carries GST and one that does not, adding up
+  // to the figures they were built for. (A bill with no lines has nothing to lose.)
+  if (current.length > 2) return null;
+  if (current.some((l) => !Number.isSafeInteger(l.amount_ex_cents) || !Number.isSafeInteger(l.gst_cents))) return null;
+  if (current.length === 2 && (kindOf(current[0]) === "taxable") === (kindOf(current[1]) === "taxable")) return null;
+  if (current.length > 0) {
+    const linesGst = sum(current.map((l) => l.gst_cents));
+    const linesTotal = sum(current.map((l) => l.amount_ex_cents)) + linesGst;
+    if (from.total !== null && linesTotal !== from.total) return null;
+    if (from.gst !== null && linesGst !== from.gst) return null;
+  }
+
+  const base: SummaryInput = { docType: input.docType, refNumber: tidy(input.refNumber), totalCents: to.total, gstCents: to.gst };
+  let fresh: NewBillLine[];
+  if (to.gst === null && current.length === 2) {
+    return null; // two lines and no GST figure: nothing says where the split falls
+  } else if (to.gst === null && current.length === 1 && rateFor(current[0].tax_code, codes) !== null) {
+    // The document states no GST and the reviewer has said how the whole of it is taxed: that tax code decides, as a
+    // supplier's default tax code would.
+    const rate = rateFor(current[0].tax_code, codes)!;
+    const split = splitInclusive(to.total, rate);
+    fresh = summaryLines({ ...base, gstCents: split.gst, taxableExCents: rate > 0 ? split.ex : 0 }, ctx);
+  } else {
+    fresh = summaryLines(base, ctx);
+  }
+  if (fresh.length === 0) return null;
+
+  const used = new Set<NewBillLine>();
+  const rebuilt = fresh.map((line) => {
+    const kind = kindOf(line);
+    // the old line of the same kind; failing that, for a line without GST, the old line without GST of the other sort
+    const same = current.find((l) => !used.has(l) && kindOf(l) === kind) ?? (kind === "taxable" ? undefined : current.find((l) => !used.has(l) && kindOf(l) !== "taxable"));
+    if (same) used.add(same);
+    const coded = same ?? current[0]; // a line of a kind the bill did not have before is coded like the line it sits beside
+    if (!coded) return line;
+    const keepsTaxCode = same !== undefined && !!same.tax_code && rateFor(same.tax_code, codes) !== null && rateFor(same.tax_code, codes) === rateFor(line.tax_code, codes);
+    const toItem = coded.target === "item" && !!coded.item_list_id;
+    return {
+      ...line,
+      description: same && kindOf(same) === kind && same.description.trim() ? same.description : line.description,
+      tax_code: keepsTaxCode ? same.tax_code : line.tax_code,
+      target: toItem ? ("item" as const) : ("account" as const),
+      account_list_id: toItem ? null : (coded.account_list_id ?? line.account_list_id),
+      item_list_id: toItem ? coded.item_list_id : null,
+      class_list_id: coded.class_list_id ?? line.class_list_id,
+    };
+  });
+  return rebuilt.map((l, position) => ({ ...l, position }));
 }
 
 /**

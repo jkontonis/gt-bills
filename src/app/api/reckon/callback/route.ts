@@ -14,6 +14,8 @@ import { completeConnect } from "@/lib/reckon/session";
 import { OAUTH_COOKIE, oauthCookieOptions, readCookie, sameText, settingsUrl, unpackOauth } from "../oauthCookie";
 
 export const runtime = "nodejs";
+// swapping Reckon's code for tokens can take 30 seconds, and saving them may wait for a token refresh to finish
+export const maxDuration = 120;
 
 const DECLINED = "Reckon was not connected, because the sign-in at Reckon was cancelled or not allowed. Connect again when you are ready.";
 const RECKON_SAID_NO = "Reckon did not finish the sign-in, so nothing was connected. Go to Settings and connect to Reckon again.";

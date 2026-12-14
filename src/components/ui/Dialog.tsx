@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
 /** The dialogs that are open, in the order they were opened. Escape belongs to the last one only. */
@@ -18,6 +19,11 @@ const openDialogs: symbol[] = [];
  *
  * When one dialog is opened on top of another (a ConfirmDialog over a form), Escape closes only the top one, and the
  * page behind stays locked until the last one has closed.
+ *
+ * It is safe to put anywhere in a component: the dialog is drawn straight into <body>, not among the component's own
+ * elements. Left among them it would take on their layout: a parent with `space-y-*` gave it a bottom margin, which
+ * left the overlay 16px short of the screen edge (and gave the element before it a margin for as long as the dialog
+ * was open); a parent that is animated or transformed would shrink "the whole screen" to itself.
  */
 export default function Dialog({ open, onClose, title, children, wide, narrow, footer }: {
   open: boolean; onClose: () => void; title: React.ReactNode; children: React.ReactNode; wide?: boolean; narrow?: boolean; footer?: React.ReactNode;
@@ -40,9 +46,9 @@ export default function Dialog({ open, onClose, title, children, wide, narrow, f
       if (openDialogs.length === 0) document.body.style.overflow = "";
     };
   }, [open]);
-  if (!open) return null;
-  return (
-    <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true">
+  if (!open || typeof document === "undefined") return null;
+  return createPortal(
+    <div className="fixed inset-0 m-0 z-[70] flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true">
       <div className="absolute inset-0 bg-black/70 backdrop-blur-[2px]" onClick={onClose} />
       <div className={`relative card w-full ${wide ? "max-w-5xl" : narrow ? "max-w-md" : "max-w-2xl"} max-h-[96dvh] sm:max-h-[92dvh] flex flex-col fade-in rounded-b-none sm:rounded-b-xl`}>
         <div className="flex items-center gap-3 px-5 py-3.5 border-b border-line">
@@ -52,6 +58,7 @@ export default function Dialog({ open, onClose, title, children, wide, narrow, f
         <div className="overflow-y-auto px-5 py-4 flex-1">{children}</div>
         {footer && <div className="px-5 py-3 border-t border-line flex items-center justify-end gap-2 bg-panel rounded-b-xl">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

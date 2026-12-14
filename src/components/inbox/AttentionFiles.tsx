@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { FileText, RotateCw, ScanSearch } from "lucide-react";
 import { DocumentStatusPill } from "@/components/ui/StatusPill";
-import { DOCUMENT_STATUS } from "@/lib/status";
+import { documentProblem } from "@/lib/status";
 import type { DocumentRow, DocumentStatus } from "@/lib/types";
 import { count, formatWhen } from "./format";
 import RemoveFileButton from "./RemoveFileButton";
@@ -80,7 +80,8 @@ export default function AttentionFiles({ documents }: { documents: DocumentRow[]
 }
 
 function explain(doc: DocumentRow): string {
-  if (doc.status === "failed") return doc.error?.trim() || DOCUMENT_STATUS.failed.explanation;
+  const problem = documentProblem(doc); // the reason it could not be read; never the note kept while it is being read
+  if (problem) return problem;
   if (doc.status === "no_bill") return `${doc.kind_note?.trim() ? `Looks like: ${doc.kind_note.trim()}. ` : "It is not an invoice or a credit note. "}No bill was made from it.`;
   if (doc.status === "uploaded") return "It was stored but never read. Read it now to turn it into a bill.";
   return "Being read now. This list updates by itself.";

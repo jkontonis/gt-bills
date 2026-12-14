@@ -191,6 +191,15 @@ describe("saveBillEdits", () => {
   it("answers with the checks as they stand after the save", async () => {
     const bill = await cleanBill();
     const saved = await saveBillEdits(w.ctx, bill.id, { version: bill.version, patch: { total_cents: 12000 } }, w.staff.id);
+    // (a summary bill's lines follow its total, so it is the subtotal and GST that no longer agree with the total)
+    expect(saved.issues.map((i) => i.code)).toContain("totals_inconsistent");
+    expect(saved.issues.some((i) => i.level === "error")).toBe(true);
+  });
+
+  it("answers with the checks as they stand after the save, for a bill entered line by line", async () => {
+    const [bill] = await readIn([twoLines()]);
+    const lines = await rederiveBill(w.ctx, bill.id, { version: bill.version, line_mode: "lines" }, w.staff.id);
+    const saved = await saveBillEdits(w.ctx, bill.id, { version: lines.bill.version, patch: { total_cents: 14000 } }, w.staff.id);
     expect(saved.issues.map((i) => i.code)).toContain("total_mismatch");
   });
 
@@ -446,6 +455,16 @@ describe("approveBill", () => {
   it("checks the bill as edited, not as it was", async () => {
     const bill = await cleanBill();
     const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: { total_cents: 5 }, acknowledged: [] }, w.staff.id));
+    // (the lines of a summary bill follow its total: what is wrong now is that $5.00 cannot carry $10.00 of GST)
+    expect(no.issues.map((i) => i.code)).toContain("totals_inconsistent");
+    expect(no.issues.filter((i) => i.level === "error").length).toBeGreaterThan(0);
+    expect(no.bill.total_cents).toBe(5);
+  });
+
+  it("checks a bill entered line by line as edited, not as it was", async () => {
+    const [bill] = await readIn([twoLines()]);
+    const lines = await rederiveBill(w.ctx, bill.id, { version: bill.version, line_mode: "lines" }, w.staff.id);
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: lines.bill.version, patch: { total_cents: 5 }, acknowledged: [] }, w.staff.id));
     expect(no.issues.map((i) => i.code)).toContain("total_mismatch");
   });
 

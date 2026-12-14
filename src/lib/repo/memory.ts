@@ -278,12 +278,14 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       return copy(next);
     },
 
-    async transitionDocument(id, from, to) {
+    async transitionDocument(id, from, to, patch) {
       const target = checkedDocumentStatus(to, "The status to move the document to");
       const allowed = from.map((s) => checkedDocumentStatus(s, "The status to move the document from"));
+      const p = checkedDocumentPatch(patch ?? {});
       const row = state.documents.get(key(id));
       if (!row || !allowed.includes(row.status)) return null;
-      const next: DocumentRow = { ...row, status: target };
+      const next: DocumentRow = { ...row, ...p, status: target };
+      if (p.read_at !== undefined) next.read_at = stamp(p.read_at);
       state.documents.set(row.id, next);
       return copy(next);
     },

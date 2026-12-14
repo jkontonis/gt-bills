@@ -1,7 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-
-const PUBLIC_PATHS = ["/login", "/auth/callback", "/auth/signout", "/api/allowlist", "/api/cron", "/not-staff", "/manifest.webmanifest"];
+import { isPublicPath } from "@/lib/publicPaths";
 
 export async function middleware(request: NextRequest) {
   let response = NextResponse.next({ request });
@@ -27,7 +26,7 @@ export async function middleware(request: NextRequest) {
   const { data: { user } } = await supabase.auth.getUser();
 
   const { pathname } = request.nextUrl;
-  const isPublic = PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + "/"));
+  const isPublic = isPublicPath(pathname);
 
   if (!user && !isPublic) {
     const url = request.nextUrl.clone();
@@ -45,5 +44,8 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|icon.svg|manifest.webmanifest|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
+  // Runs for everything except Next's own assets and the files in /public, which all sit at the top level
+  // ("/logo.png", "/manifest.webmanifest"). The picture rule is for a single top-level name only: an address with a
+  // folder in it ("/api/bills/x.png", "/bills/x.png") is a page or a route however it ends, and is checked.
+  matcher: ["/((?!_next/static|_next/image|[^/]+\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)"],
 };

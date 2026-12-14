@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
-import type { Staff } from "@/lib/types";
+import { whoIsThis, type Who } from "./who";
 
 /** Session-bound client for server components and route handlers (respects RLS). */
 export async function supabaseServer() {
@@ -33,11 +33,21 @@ export function supabaseAdmin() {
   });
 }
 
-/** The signed-in user's staff record, or null when signed out / not on the staff list. */
-export async function currentStaff(): Promise<{ staff: Staff | null; email: string | null }> {
+/**
+ * The signed-in user's staff record: `{ staff: null, email: null }` when signed out, `{ staff: null, email }` when
+ * signed in but not on the staff list. Throws StaffCheckFailed (lib/supabase/who) when the sign-in service or the
+ * database could not answer: that is "could not check", and must never be treated as "not on the staff list".
+ */
+export async function currentStaff(): Promise<Who> {
   const supabase = await supabaseServer();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { staff: null, email: null };
-  const { data } = await supabase.from("staff").select("*").eq("user_id", user.id).maybeSingle();
-  return { staff: (data as Staff | null) ?? null, email: user.email ?? null };
+  return whoIsThis({
+    async getUser() {
+      const { data, error } = await supabase.auth.getUser();
+      return { user: data?.user ?? null, error };
+    },
+    async findStaff(userId) {
+      const { data, error } = await supabase.from("staff").select("*").eq("user_id", userId).maybeSingle();
+      return { data, error };
+    },
+  });
 }

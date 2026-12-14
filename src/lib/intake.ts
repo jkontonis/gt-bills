@@ -349,14 +349,14 @@ export async function readDocumentIntoBills(ctx: Ctx, store: DocStore, documentI
 
     if (drafts.length === 0) {
       const note = kindNote(invoices);
-      if (!(await repo.transitionDocument(claimed.id, ["reading"], "no_bill"))) return alreadyHandled(repo, claimed.id);
-      const document = await repo.updateDocument(claimed.id, { error: null, kind_note: note, read_at: readAt });
+      const document = await repo.transitionDocument(claimed.id, ["reading"], "no_bill", { error: null, kind_note: note, read_at: readAt });
+      if (!document) return alreadyHandled(repo, claimed.id);
       await repo.addEvent({ bill_id: null, document_id: claimed.id, actor_id: staffId, type: "no_bill", detail: `Read by ${model}: ${note}.` });
       return { document, bill_ids: [] };
     }
 
     // Ending the read is the claim on making the bills: whoever moves the document out of "reading" makes them.
-    if (!(await repo.transitionDocument(claimed.id, ["reading"], "read"))) return alreadyHandled(repo, claimed.id);
+    if (!(await repo.transitionDocument(claimed.id, ["reading"], "read", { error: null }))) return alreadyHandled(repo, claimed.id);
     holding = "read";
     for (const draft of drafts) {
       const bill = await repo.createBill(draft.bill, draft.lines);
@@ -390,8 +390,8 @@ export async function readDocumentIntoBills(ctx: Ctx, store: DocStore, documentI
     let document: DocumentRow | null;
     if (holding === "reading") {
       // only if it is still ours: a read that was given up on and started again belongs to the newer request
-      const failed = await repo.transitionDocument(claimed.id, ["reading"], "failed");
-      document = failed ? await repo.updateDocument(claimed.id, { error: message }) : await repo.getDocument(claimed.id);
+      // the reason goes on in the same step, so the file is never "could not be read" without it
+      document = (await repo.transitionDocument(claimed.id, ["reading"], "failed", { error: message })) ?? (await repo.getDocument(claimed.id));
     } else {
       document = await repo.updateDocument(claimed.id, { status: "failed", error: message });
     }

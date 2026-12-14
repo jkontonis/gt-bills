@@ -605,6 +605,48 @@ describe("the Reckon log (R10)", () => {
   });
 });
 
+describe("an answer from Reckon holding characters the database cannot store", () => {
+  const NUL = "\u0000";
+
+  it("is still written to the log, and the lists copied from it are stored clean", async () => {
+    const w = await world({ lists: false });
+    // NUL padding after the document (seen from Reckon), one inside a supplier's name, and half an emoji in another
+    w.rewriteAnswer = (_rq, answer) => `${answer.replace("<Name>", `<Name>${NUL}`).replace("</Name>", "\ud83d</Name>")}${NUL}${NUL}${NUL}`;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await syncReferenceData(w.ctx);
+
+    expect(result).toMatchObject({ ok: true });
+    const suppliers = (await w.repo.getRefData({ includeInactive: true })).suppliers;
+    expect(suppliers.length).toBe(w.company.vendors.length);
+    expect(suppliers.every((s) => !/[\u0000\ud800-\udfff]/.test(s.name))).toBe(true);
+    expect(suppliers.map((s) => s.name).sort()).toEqual(w.company.vendors.map((v) => v.name).sort());
+
+    const entry = (await w.repo.listReckonLog(10)).find((e) => e.purpose === "sync");
+    expect(entry, "the call is in the log").toBeDefined();
+    expect(entry!.response_xml).toContain("<VendorRet>");
+    expect(entry!.response_xml).not.toContain(NUL);
+    expect(errors.mock.calls.filter((c) => String(c[0]).includes("Reckon log"))).toEqual([]);
+  });
+
+  it("is still written to the log when the answer is a refusal, and the reason kept on the connection is clean", async () => {
+    const w = await world();
+    w.mock.setBehaviour({ forceStatus: 500, forceBody: `Internal${NUL} error${NUL}${NUL}` });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { outcome } = await runQbxml(w.ctx, "test", [companyQueryRq("1")]);
+
+    expect(outcome.kind).not.toBe("complete");
+    const [entry] = await w.repo.listReckonLog(10);
+    expect(entry).toMatchObject({ purpose: "test", http_status: 500 });
+    expect(`${entry.response_xml ?? ""}${entry.error ?? ""}`).toContain("Internal error");
+    expect(JSON.stringify(entry)).not.toContain("\\u0000");
+    const conn = await w.repo.getConnection();
+    expect(conn.last_error === null || !conn.last_error.includes(NUL)).toBe(true);
+    expect(errors.mock.calls.filter((c) => String(c[0]).includes("Reckon log"))).toEqual([]);
+  });
+});
+
 describe("pollQbxml", () => {
   it("is allowed while sending is paused and while the lock is held, and renews a refused sign-in", async () => {
     const w = await world();

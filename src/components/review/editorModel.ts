@@ -6,8 +6,10 @@
  *   headerPatch(draft, base)       only the fields that differ from what is saved, ready for PUT /api/bills/[id]
  *   linesChanged / toNewLines      whether the lines differ from what is saved, and the lines as the server takes them
  *   withLineChange / ...           every way a line can change, including when its GST is worked out again
+ *   summaryLinesFollowing(...)     a summary bill's lines after its total or GST was corrected on the form
  *   balanceOf(draft)               "the lines add up to X, the document says Y"
  */
+import { summaryLinesAfterCorrection, type DeriveLinesContext } from "@/lib/bills/derive";
 import { gstAtRate, isWorkableCents, rateFor } from "@/lib/bills/gst";
 import type { BillPatch } from "@/lib/repo/types";
 import type { BillDocType, BillLine, BillWithLines, Cents, Issue, LineMode, LineTarget, NewBillLine, ReckonTaxCode } from "@/lib/types";
@@ -272,6 +274,63 @@ export function blankLine(defaults: { account_list_id: string | null; class_list
     item_list_id: null,
     class_list_id: defaults.class_list_id,
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A summary bill's lines follow its total and GST
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * The lines of a summary bill as they were when the person began changing its total or GST, with the figures those
+ * lines were built for. Every keystroke in the total or GST box is worked out from here, not from the keystroke
+ * before, so the half-typed amounts in between ("1", "12", "123") cost nothing.
+ */
+export interface SummaryAnchor {
+  total_cents: Cents | null;
+  gst_cents: Cents | null;
+  lines: readonly LineDraft[];
+}
+
+/**
+ * A summary bill's lines for the total and GST now in the draft, rebuilt from the anchor: the same sum the server
+ * does when a save corrects a figure (lib/bills/derive's summaryLinesAfterCorrection), so what is on screen is what
+ * will be stored. The account, class, tax code and wording chosen on the old lines are kept, and each line keeps its
+ * place on screen. Null when the lines should stay as the anchor has them: the figures are back where they started,
+ * there is no total to build from, or the lines are no longer a summary's because the person has reshaped them.
+ */
+export function summaryLinesFollowing(
+  anchor: SummaryAnchor,
+  draft: Pick<BillDraft, "doc_type" | "ref_number" | "total_cents" | "gst_cents">,
+  ctx: DeriveLinesContext,
+): LineDraft[] | null {
+  if (firstLineWithoutAmount(anchor.lines) !== null) return null;
+  const rebuilt = summaryLinesAfterCorrection(
+    {
+      docType: draft.doc_type,
+      refNumber: cleanText(draft.ref_number),
+      from: { totalCents: anchor.total_cents, gstCents: anchor.gst_cents },
+      to: { totalCents: draft.total_cents, gstCents: draft.gst_cents },
+      lines: toNewLines(anchor.lines),
+    },
+    ctx,
+  );
+  if (!rebuilt) return null;
+  return rebuilt.map((l, i) => {
+    const was = anchor.lines[i];
+    return {
+      key: was ? was.key : newLineKey(),
+      description: l.description,
+      quantity: l.quantity,
+      unit_price: l.unit_price,
+      amount_ex_cents: l.amount_ex_cents,
+      gst_cents: l.gst_cents,
+      gst_typed: false,
+      tax_code: l.tax_code,
+      target: l.target,
+      account_list_id: l.account_list_id,
+      item_list_id: l.item_list_id,
+      class_list_id: l.class_list_id,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
