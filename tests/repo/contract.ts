@@ -1119,6 +1119,39 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect((await repo.getBill(bill.id))?.reckon_duplicate).toBeNull();
       });
 
+      it("keeps, with that hold, what Reckon said each of the bills it has is, for the person who is asked to tick it", async () => {
+        const bill = await repo.createBill(newBill({ status: "approved", approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }), []);
+        const found = [
+          { txn_id: "1A2B-1700000000", doc_type: "bill" as const, ref_number: "INV-1001", txn_date: "2026-11-20", total_cents: 110000 },
+          // Reckon gave nothing the app could read for these three: kept as blanks, not guessed
+          { txn_id: "1A2C-1700000001", doc_type: "credit" as const, ref_number: null, txn_date: null, total_cents: null },
+        ];
+        const hold = { supplier_list_id: "S-1", ref_number: "INV-1001", doc_type: "bill" as const, txn_ids: found.map((f) => f.txn_id), message: "Reckon already has a bill from this supplier with this Ref No.", found };
+        await repo.claimBill(bill.id);
+        const held = await repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: hold.message, reckon_duplicate: hold });
+        expect(held?.reckon_duplicate).toEqual(hold);
+        expect((await repo.getBill(bill.id))?.reckon_duplicate).toEqual(hold);
+        expect((await repo.listBills()).find((b) => b.id === bill.id)?.reckon_duplicate).toEqual(hold);
+        expect((await repo.saveBill(bill.id, 1, { memo: "looked at" })).reckon_duplicate).toEqual(hold);
+
+        // every part of it is held to the same rules as the bill's own figures and dates
+        const one = found[0];
+        const wrong = [
+          "one bill",
+          [7],
+          [{ ...one, txn_id: "" }],
+          [{ ...one, doc_type: "invoice" }],
+          [{ ...one, txn_date: "20/11/2026" }],
+          [{ ...one, txn_date: "2026-02-30" }],
+          [{ ...one, total_cents: 1100.5 }],
+          [{ ...one, total_cents: "110000" }],
+        ];
+        for (const bad of wrong) {
+          await expect(repo.transitionBill(bill.id, ["needs_review"], "needs_review", { reckon_duplicate: { ...hold, found: bad as never } }), JSON.stringify(bad)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        expect((await repo.getBill(bill.id))?.reckon_duplicate).toEqual(hold);
+      });
+
       it("lets exactly one of many concurrent status changes win, whatever they are racing to do", async () => {
         const bill = await repo.createBill(newBill({ status: "approved", approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }), []);
         const racers = Array.from({ length: 12 }, (_, i) =>

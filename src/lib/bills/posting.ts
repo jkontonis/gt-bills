@@ -17,9 +17,9 @@ import { formatMoney } from "@/lib/money";
 import { billAddRq, billQueryRq, QbxmlBuildError, toPayableTxns, validateRequest, vendorCreditAddRq, vendorCreditQueryRq } from "@/lib/reckon/qbxml";
 import type { PayableTxnRet, QbxmlResponse, XmlNode } from "@/lib/reckon/qbxml/types";
 import { assertReckonReady, FUNCTION_BUDGET_MS, MIN_TIME_TO_SEND_MS, ReckonNotReadyError, runQbxml } from "@/lib/reckon/session";
-import { isUuid, refKey } from "@/lib/repo/checks";
+import { checkedIsoDate, isUuid, refKey } from "@/lib/repo/checks";
 import type { BillSystemPatch } from "@/lib/repo";
-import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, ReckonDuplicate, RefData } from "@/lib/types";
+import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, ReckonDuplicate, ReckonHeldTxn, RefData } from "@/lib/types";
 import { billsToCheckAgainst } from "./duplicates";
 import { reckonCheckNote } from "./inReckon";
 import { findMarker, makeMarker, MappingError, toBillAddInput, toVendorCreditAddInput } from "./mapping";
@@ -291,23 +291,50 @@ function duplicateMessage(bill: BillWithLines, found: PayableTxnRet[]): string {
   const theirs = existing.type === "VendorCredit" ? "bill credit" : "bill";
   const ref = (existing.refNumber ?? bill.ref_number ?? "").trim();
   const more = found.length > 1 ? ` (and ${found.length - 1} more with the same Ref No.)` : "";
-  return `Reckon already has a ${theirs} from this supplier with Ref No. ${ref}, dated ${formatAuDate(existing.txnDate)} for ${formatMoney(existing.total)}${more}, so this ${docWord(bill)} was not sent. If it really is a separate ${docWord(bill)}, open it, ${DUPLICATE_HINT} and send it again.`;
+  return `Reckon already has a ${theirs} from this supplier with Ref No. ${ref}, dated ${formatAuDate(existing.txnDate)} for ${formatMoney(existing.total)}${more}, so this ${docWord(bill)} was not sent. If it really is a separate ${docWord(bill)}, open it, ${DUPLICATE_HINT}, approve it again and send it again.`;
 }
 
-/** What a hold for "Reckon already has this" is about: the bill's supplier, Ref No. and kind, and the transactions found. */
+/** At most this many of the transactions Reckon holds are kept with a hold to show the reviewer; the rest are counted. */
+const MAX_HELD_SHOWN = 10;
+
+/** One transaction Reckon holds, as the review screen lists it. Anything Reckon gave in a form the app does not expect is left blank. */
+function heldTxn(t: PayableTxnRet): ReckonHeldTxn {
+  let date: string | null = null;
+  try {
+    date = checkedIsoDate(t.txnDate, "The date Reckon gave"); // the same rule the Repo holds the stored value to
+  } catch {
+    date = null;
+  }
+  return {
+    txn_id: t.txnId,
+    doc_type: t.type === "VendorCredit" ? "credit" : "bill",
+    ref_number: t.refNumber?.trim() || null,
+    txn_date: date,
+    total_cents: Number.isSafeInteger(t.total) ? t.total : null,
+  };
+}
+
+/**
+ * What a hold for "Reckon already has this" is about: the bill's supplier, Ref No. and kind, and the transactions
+ * found. `txn_ids` is what a tick is tied to (lib/bills/ticks); `found` is the same transactions as Reckon describes
+ * them, so that the person asked to tick can see what they are ticking.
+ */
 function duplicateHold(bill: BillWithLines, found: PayableTxnRet[]): ReckonDuplicate {
+  const byId = new Map(found.map((t) => [t.txnId, t]));
+  const ids = Array.from(byId.keys()).sort();
   return {
     supplier_list_id: bill.supplier_list_id ?? "",
     ref_number: refKey(bill.ref_number),
     doc_type: bill.doc_type,
-    txn_ids: Array.from(new Set(found.map((t) => t.txnId))).sort(),
+    txn_ids: ids,
     message: duplicateMessage(bill, found),
+    // (Reckon always gives a transaction its id; one without would have nothing to be listed under)
+    found: ids.filter((id) => id !== "").slice(0, MAX_HELD_SHOWN).map((id) => heldTxn(byId.get(id) as PayableTxnRet)),
   };
 }
 
-/** What an attempt was sent as, when that is not what the bill is now: where an earlier send may have left a bill in Reckon. */
+/** A Ref No. and kind of document the bill was sent as before, when that is not what the bill is now. */
 interface SentAs {
-  supplierListId: string;
   refNumber: string;
   docType: Bill["doc_type"];
 }
@@ -317,17 +344,23 @@ interface SentAs {
  * bill had when it left. If a send was written off as not sent while Reckon was in fact still writing the bill, and
  * the bill was then changed, the bill in Reckon sits under the old details, where a check by the new ones cannot see
  * it. So every earlier name is asked about too.
+ *
+ * Each is asked about by its Ref No. alone, without the supplier: the supplier it was sent under may since have been
+ * merged into another in Reckon, or removed, and Reckon answers a question that names such a supplier with an error.
+ * Whichever supplier Reckon files it under now, a transaction carrying one of this bill's markers is this bill.
  */
 function sentUnderOtherNames(bill: BillWithLines, attempts: PostAttempt[]): SentAs[] {
   const now = `${bill.supplier_list_id ?? ""}|${refKey(bill.ref_number)}|${bill.doc_type}`;
-  const seen = new Set<string>([now]);
+  const seen = new Set<string>();
   const others: SentAs[] = [];
   for (const a of attempts) {
-    if (!a.sent_supplier_list_id || !a.sent_ref_number?.trim() || !a.sent_doc_type) continue; // not kept (an attempt from before it was)
-    const as = `${a.sent_supplier_list_id}|${refKey(a.sent_ref_number)}|${a.sent_doc_type}`;
+    const ref = a.sent_ref_number?.trim();
+    if (!ref || !a.sent_doc_type) continue; // not kept (an attempt from before it was)
+    if (`${a.sent_supplier_list_id ?? ""}|${refKey(ref)}|${a.sent_doc_type}` === now) continue; // the main question covers it
+    const as = `${ref}|${a.sent_doc_type}`;
     if (seen.has(as)) continue;
     seen.add(as);
-    others.push({ supplierListId: a.sent_supplier_list_id, refNumber: a.sent_ref_number.trim(), docType: a.sent_doc_type });
+    others.push({ refNumber: ref, docType: a.sent_doc_type });
   }
   return others;
 }
@@ -394,7 +427,7 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
         const earlier: string[] = [];
         for (const [n, as] of sentUnderOtherNames(bill, attempts).entries()) {
           const requestId = `${bill.id}~${n + 1}`;
-          const before = { requestId, vendor: { listId: as.supplierListId }, refNumber: as.refNumber };
+          const before = { requestId, refNumber: as.refNumber }; // (by Ref No. alone: see sentUnderOtherNames)
           own.push(as.docType === "credit" ? vendorCreditQueryRq(before) : billQueryRq(before));
           earlier.push(requestId);
         }
@@ -453,8 +486,9 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
       const past = history.get(bill.id) ?? { attempts: [], earlier: [] };
 
       // Did an earlier send, made before the bill was changed, leave it in Reckon under what it was sent as then?
-      // Reckon is asked about every earlier supplier and Ref No.; a transaction carrying one of this bill's own
-      // markers is this bill, whatever it is called there. Not being able to ask is a reason to send nothing.
+      // Reckon is asked about every earlier Ref No.; a transaction carrying one of this bill's own markers is this
+      // bill, whatever it is called there and whichever supplier it is filed under. No answer, an answer that is an
+      // error, or one that cannot be read, is a reason to send nothing.
       let before: { txn: PayableTxnRet; attempt: PostAttempt } | null = null;
       let unsure: string | null = null;
       for (const requestId of past.earlier) {
@@ -463,7 +497,11 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
           unsure = "Reckon did not say whether it already has this one from an earlier send, so it was not sent. It is still approved; send it again.";
           break;
         }
-        if (answer.statusSeverity === "Error") continue; // (say, a supplier since removed from Reckon: nothing of ours can be found under it)
+        if (answer.statusSeverity === "Error") {
+          // Reckon would not say. The earlier send may be sitting there, so nothing is sent on a guess.
+          unsure = `Reckon could not say whether it already has this one from an earlier send, so it was not sent.${quoted(answer.statusMessage)} It is still approved; send it again in a few minutes, and let an admin know if it keeps happening.`;
+          break;
+        }
         try {
           before = findByMarker(toPayableTxns(answer), past.attempts);
         } catch (e) {

@@ -8,12 +8,17 @@
  *   withLineChange / ...           every way a line can change, including when its GST is worked out again
  *   summaryLinesFollowing(...)     a summary bill's lines after its total or GST was corrected on the form
  *   balanceOf(draft)               "the lines add up to X, the document says Y"
+ *   ticksToSend / ticksThatStand   which ticks count, for the warnings as they now stand
+ *   lapsedTickCodes / warningsAskedAgain   which warnings the person is being asked about again, so the screen can say why
+ *   heldInReckon(bill, issue)      what Reckon already has under the bill's Ref No., to show with the warning about it
+ *   wentBackToBeChecked(a, b)      a change put a bill Reckon did not take back in the list to be checked
+ *   afterSaveWords(done, from)     what to say after a save, including that the bill went back to be checked
  */
 import { summaryLinesAfterCorrection, type DeriveLinesContext } from "@/lib/bills/derive";
 import { gstAtRate, isWorkableCents, rateFor } from "@/lib/bills/gst";
-import { tickKey } from "@/lib/bills/ticks";
+import { DUPLICATE_IN_RECKON, reckonDuplicateKey, reckonDuplicateStands, tickCode, tickKey } from "@/lib/bills/ticks";
 import type { BillPatch } from "@/lib/repo/types";
-import type { BillDocType, BillLine, BillWithLines, Cents, Issue, LineMode, LineTarget, NewBillLine, ReckonTaxCode } from "@/lib/types";
+import type { Bill, BillDocType, BillLine, BillStatus, BillWithLines, Cents, Issue, LineMode, LineTarget, NewBillLine, ReckonHeldTxn, ReckonTaxCode } from "@/lib/types";
 
 /** Reckon's limit for a bill's Ref No. */
 export const MAX_REF_LENGTH = 20;
@@ -400,4 +405,70 @@ export function ticksThatStand(acknowledged: readonly string[], after: readonly 
 /** The warnings that have not been ticked as they now stand: what "N to confirm" counts. */
 export function warningsToConfirm(warnings: readonly Issue[], ticked: ReadonlySet<string>): Issue[] {
   return warnings.filter((w) => !ticked.has(tickKey(w)));
+}
+
+/**
+ * The kinds of warning (their codes) that had a tick which no longer counts: the tick was given for a warning that is
+ * not there any more exactly as it was (another duplicate has turned up, Reckon now has something else under the
+ * Ref No., the date it was about was changed). The screen uses this to say why a warning is being asked about again,
+ * instead of leaving the person to wonder where their tick went.
+ */
+export function lapsedTickCodes(acknowledged: readonly string[], after: readonly Issue[]): string[] {
+  const live = new Set(after.filter((i) => i.level === "warning").map(tickKey));
+  return Array.from(new Set(acknowledged.filter((key) => !live.has(key)).map(tickCode))).sort();
+}
+
+/**
+ * The warnings the person is being asked about again: not ticked as they now stand, and of a kind that had a tick
+ * which no longer counts (`lapsed`, from lapsedTickCodes). A warning of a kind nobody has ticked before is simply new.
+ */
+export function warningsAskedAgain(warnings: readonly Issue[], ticked: ReadonlySet<string>, lapsed: readonly string[]): Issue[] {
+  const kinds = new Set(lapsed);
+  return warnings.filter((w) => kinds.has(w.code) && !ticked.has(tickKey(w)));
+}
+
+/** What Reckon already has under a bill's supplier and Ref No., as far as the app kept it when it held the bill back. */
+export interface HeldInReckon {
+  /** Each transaction as Reckon described it (at most the first few). */
+  shown: ReckonHeldTxn[];
+  /** How many more Reckon has that are not listed in `shown`. */
+  more: number;
+  /** How many Reckon has in all: what a tick against the warning covers. */
+  count: number;
+}
+
+/**
+ * For the warning "Reckon already has a bill with this Ref No.": what Reckon holds, so the person asked to tick can
+ * see what the tick is for. Null for any other warning, and when the details kept on the bill are not the ones this
+ * warning is about (the bill has moved on since), because showing the wrong list beside a tick would be worse than none.
+ */
+export function heldInReckon(bill: Pick<Bill, "supplier_list_id" | "ref_number" | "doc_type" | "reckon_duplicate">, issue: Pick<Issue, "code" | "key">): HeldInReckon | null {
+  if (issue.code !== DUPLICATE_IN_RECKON) return null;
+  const hold = bill.reckon_duplicate;
+  if (!hold || !reckonDuplicateStands(bill) || reckonDuplicateKey(hold) !== tickKey(issue)) return null;
+  const count = new Set(hold.txn_ids).size;
+  const shown = (hold.found ?? []).filter((f) => hold.txn_ids.includes(f.txn_id));
+  return { shown, more: Math.max(0, count - shown.length), count };
+}
+
+/**
+ * True when a change has just put a bill Reckon did not take back in the list to be checked: it was "not sent" and is
+ * now "to check". (Saving any change does that, because only what someone approved may go to Reckon.) The screen says
+ * so in plain words whenever this is true, whichever button caused the save.
+ */
+export function wentBackToBeChecked(before: BillStatus, after: BillStatus): boolean {
+  return before === "post_failed" && after === "needs_review";
+}
+
+/**
+ * What to tell the person after a save, in plain words. `from` is what the server said the save took the bill out of
+ * (SaveBillResponse.back_to_check_from), or what the screen can see for itself; `done` is the usual sentence for
+ * the save ("Saved.", "Supplier set to ..."). A save that sent the bill back to be checked is never just "Saved".
+ */
+export function afterSaveWords(done: string, from: "approved" | "post_failed" | null | undefined): { kind: "ok" | "info"; text: string } {
+  if (from === "post_failed") return { kind: "info", text: `${done} This bill is back in the list to be checked: approve it again before it can be sent to Reckon.` };
+  if (from === "approved") {
+    return { kind: "info", text: `${done} This bill had been approved, and your change put it back in the list to be checked: it has to be approved again before it is sent to Reckon.` };
+  }
+  return { kind: "ok", text: done };
 }

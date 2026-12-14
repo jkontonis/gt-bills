@@ -268,6 +268,9 @@ describe("saveBillEdits", () => {
     expect(saved.bill).toMatchObject({ status: "needs_review", approved_by: null, approved_at: null, total_cents: 99900 });
     expect(await events(bill.id)).toEqual(["read", "approved", "unapproved", "edited"]);
     expect((await w.repo.listEvents(bill.id))[2].detail).toBe("Changed after it was approved, so it is back in the list to be checked.");
+    // the answer says so, for the screen to tell the person; a save of a bill that is simply waiting says nothing
+    expect(saved.back_to_check_from).toBe("approved");
+    expect(await saveBillEdits(w.ctx, bill.id, { version: saved.bill.version, patch: { memo: "again" } }, w.staff.id)).not.toHaveProperty("back_to_check_from");
   });
 
   it("leaves an approved bill approved when the save comes from an old copy", async () => {
@@ -283,6 +286,7 @@ describe("saveBillEdits", () => {
     const saved = await saveBillEdits(w.ctx, bill.id, { version: bill.version, patch: { ref_number: "INV-FIXED" } }, w.staff.id);
     // Reckon's reason stays on the bill so the reviewer can still read why it came back
     expect(saved.bill).toMatchObject({ status: "needs_review", ref_number: "INV-FIXED", approved_by: null, approved_at: null, approved_version: null, post_error: "Reckon did not take this bill." });
+    expect(saved.back_to_check_from).toBe("post_failed");
     expect(await w.repo.getBill(bill.id)).toEqual(saved.bill);
     // ... and it cannot be picked up for sending until someone approves it again
     expect(await w.repo.claimBill(bill.id)).toBeNull();
@@ -386,6 +390,7 @@ describe("rederiveBill", () => {
     const approved = (await approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: [] }, w.staff.id)).bill;
     const rebuilt = await rederiveBill(w.ctx, bill.id, { version: approved.version, line_mode: "lines" }, w.staff.id);
     expect(rebuilt.bill).toMatchObject({ status: "needs_review", approved_by: null, acknowledged_warnings: [] });
+    expect(rebuilt.back_to_check_from).toBe("approved");
   });
 
   it("refuses an old copy of the bill", async () => {

@@ -137,6 +137,21 @@ export interface ReckonDuplicate {
   doc_type: BillDocType;
   txn_ids: string[]; // Reckon's TxnIDs of the transactions found, sorted
   message: string; // the sentence shown to staff
+  /**
+   * What Reckon held, as Reckon described it, so the reviewer can be shown what a tick is about: one entry for each of
+   * the first ten of `txn_ids`, in that order (the rest are only counted). Not there on a hold recorded before this
+   * was kept; the sentence in `message` then has to do. The tick itself is tied to `txn_ids`, never to this list.
+   */
+  found?: ReckonHeldTxn[];
+}
+
+/** One transaction Reckon already held under a bill's supplier and Ref No. when a send was held back. */
+export interface ReckonHeldTxn {
+  txn_id: string;
+  doc_type: BillDocType; // Reckon's Bill or Bill Credit
+  ref_number: string | null; // as Reckon has it
+  txn_date: string | null; // yyyy-mm-dd
+  total_cents: Cents | null; // including GST
 }
 
 export type LineTarget = "account" | "item";

@@ -189,7 +189,10 @@ async function main() {
   let approved = first;
   if (first.status === 422 && first.json?.code === "not_approvable" && first.json.issues.every((i) => i.level === "warning")) {
     const now = (await app(`/api/bills/${billId}`)).json;
-    approved = await app(`/api/bills/${billId}/approve`, { method: "POST", body: { version: now.bill.version, patch: {}, lines, acknowledged: first.json.issues.map((i) => i.code) } });
+    // a tick is sent as the warning's key (the warning exactly as it is shown), taken from the bill as it now stands;
+    // the code alone ticks nothing
+    const ticks = (now.issues ?? []).filter((i) => i.level === "warning").map((i) => i.key ?? i.code);
+    approved = await app(`/api/bills/${billId}/approve`, { method: "POST", body: { version: now.bill.version, patch: {}, lines, acknowledged: ticks } });
   }
   const why = approved.json?.issues?.length ? `; ${approved.json.issues.map((i) => `${i.level} ${i.code}: ${i.message}`).join(" | ")}` : "";
   if (!report(approved.json?.bill?.status === "approved", `the simple invoice is approved (account: ${packaging?.full_name ?? "none found"})`, approved.json?.bill ? `HTTP ${approved.status}, status ${approved.json.bill.status}${short(why, 500)}` : `HTTP ${approved.status} ${short(approved.json ?? approved.text, 500)}`)) return;

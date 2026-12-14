@@ -100,6 +100,12 @@ export interface SaveBillBody {
 export interface SaveBillResponse {
   bill: BillWithLines;
   issues: Issue[];
+  /**
+   * Set by a save (PUT, rederive) that took the bill out of "approved" or "not sent" and put it back in the list to
+   * be checked, as every save of such a bill does: which of the two it had been. The screen says so in plain words,
+   * whatever it believed the bill's status to be when Save was pressed.
+   */
+  back_to_check_from?: "approved" | "post_failed";
 }
 
 /**
@@ -113,7 +119,9 @@ export interface RederiveBody {
 
 /**
  * POST /api/bills/[id]/approve — saves any last edits, re-checks everything, and marks the bill ready to send.
- * 422 with code "not_approvable" and the issues when a check fails.
+ * 422 with code "not_approvable" and the issues when a check fails. The edits are saved first, so a refused approval
+ * leaves the bill "to check" like any other save: a bill Reckon did not take ("not sent") is then back in the list to
+ * be checked, and is not sent until an approval succeeds.
  */
 export interface ApproveBody extends SaveBillBody {
   /**
@@ -124,8 +132,13 @@ export interface ApproveBody extends SaveBillBody {
 }
 export interface NotApprovableError extends ApiError {
   code: "not_approvable";
+  /**
+   * Everything the checks found for the bill as it now stands. A warning among them whose `key` is not one of the
+   * `acknowledged` keys that were sent still needs its tick: either it was never ticked, or it is not the warning
+   * that was ticked any more (the screen says which, see components/review/editorModel lapsedTickCodes).
+   */
   issues: Issue[];
-  bill?: BillWithLines; // the bill as saved (the edits sent with the approval were kept, so its version has moved on)
+  bill?: BillWithLines; // the bill as saved (the edits sent with the approval were kept, so its version and perhaps its status have moved on)
 }
 // POST /api/bills/[id]/unapprove — back to needs_review (from approved or post_failed). Answers SaveBillResponse.
 // POST /api/bills/[id]/discard  { reason: string } — answers SaveBillResponse.
@@ -136,6 +149,12 @@ export interface NotApprovableError extends ApiError {
  * and settles it one way or the other. The body is optional. Answers SaveBillResponse: the bill as it now stands.
  * Any staff member may ask; `give_up: true` (stop waiting and treat the send as not having happened, so the bill can
  * be sent again) is for an admin only, 403 with code "admin_only" otherwise. Can take a few minutes.
+ *
+ * Either way Reckon is asked first, for the bill's supplier and Ref No., and a bill carrying the reference this app
+ * wrote in its Memo is marked "posted", never "not sent". When Reckon answers that lookup with an error (the supplier
+ * was merged or removed there, say), a plain recheck changes nothing and says so (409, code "failed"); with `give_up` Reckon is then
+ * asked by the Ref No. alone, and only if nothing of this app's is there does the bill become "post_failed". When
+ * Reckon cannot be asked at all, nothing changes.
  */
 export interface RecheckBody {
   give_up?: boolean;

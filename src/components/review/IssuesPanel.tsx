@@ -10,6 +10,11 @@
  * again in the browser. While the form has changes the server has not seen, the panel says so rather than pretending
  * the list is current. Every warning has its own tick: a tick is for that warning exactly as it is shown (its key,
  * lib/bills/ticks), so two warnings of one kind are confirmed one by one, and a warning that changes comes back unticked.
+ * A warning that comes back like that says so ("You are being asked again..."), so nobody is left wondering where
+ * their tick went.
+ *
+ * The warning "Reckon already has a bill with this Ref No." also lists what Reckon has (kept on the bill when it was
+ * held back) and says what a tick against it means: this bill goes into Reckon as well as those, and only those.
  *
  * Also here: how sure the reader was, and links to other documents from the same supplier with the same invoice number
  * (the same Ref No., or the same number written differently: exactly the bills the duplicate warning is about).
@@ -21,8 +26,8 @@ import StatusPill from "@/components/ui/StatusPill";
 import { formatAuDate } from "@/lib/dates";
 import { formatMoney } from "@/lib/money";
 import { tickKey } from "@/lib/bills/ticks";
-import type { Bill, Issue } from "@/lib/types";
-import { warningsToConfirm } from "./editorModel";
+import type { Bill, Issue, ReckonHeldTxn } from "@/lib/types";
+import { heldInReckon, warningsToConfirm, type HeldInReckon } from "./editorModel";
 import { countOf } from "./format";
 import { FIELD_ID, targetIdFor } from "./focus";
 import type { BillEditor } from "./useBillEditor";
@@ -33,8 +38,50 @@ const CONFIDENCE_WORDS: Record<NonNullable<Bill["confidence"]>, string> = {
   low: "The reader was not confident about this document.",
 };
 
+/** One transaction Reckon has, as a line a person can match against Reckon's own screen. */
+function heldLine(t: ReckonHeldTxn): string {
+  const parts = [t.doc_type === "credit" ? "Bill Credit" : "Bill"];
+  if (t.ref_number) parts.push(`Ref No. ${t.ref_number}`);
+  parts.push(t.txn_date ? `dated ${formatAuDate(t.txn_date)}` : "no date given");
+  parts.push(t.total_cents === null ? "no total given" : `${formatMoney(t.total_cents)} including GST`);
+  return parts.join(", ");
+}
+
+/** Under the warning "Reckon already has a bill with this Ref No.": what Reckon has, and what a tick against it means. */
+function HeldInReckonDetails({ held, credit, readOnly }: { held: HeldInReckon; credit: boolean; readOnly: boolean }) {
+  const one = held.count === 1;
+  const mine = credit ? "credit note" : "bill";
+  return (
+    <div className="mt-1.5 border-l-2 border-line pl-2.5 py-0.5 text-[.82rem] text-ink-2">
+      {held.shown.length > 0 && (
+        <>
+          <p className="font-semibold text-ink">What Reckon has under this supplier and Ref No.</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5">
+            {held.shown.map((t) => (
+              <li key={t.txn_id} className="num">{heldLine(t)}</li>
+            ))}
+          </ul>
+          {held.more > 0 && <p className="mt-1">And {held.more} more with the same Ref No. Look them all up in Reckon before you tick.</p>}
+        </>
+      )}
+      {!readOnly && (
+        <p className={held.shown.length > 0 ? "mt-1.5" : ""}>
+          <span className="font-semibold text-ink">What a tick means:</span> you have looked at {one ? "it" : "them"} in Reckon, {one ? "it is" : "they are"} for something else, and
+          this {mine} should go into Reckon as well. Your tick covers {held.shown.length > 0 ? (one ? "the one listed here" : "the ones listed here") : (one ? "the one Reckon has now" : `the ${held.count} Reckon has now`)} and
+          nothing else: if Reckon has anything different under this Ref No. when the {mine} is sent, it is held back and you are asked again.
+        </p>
+      )}
+      {!readOnly && (
+        <p className="mt-1">
+          If {one ? "it is" : "one of them is"} this same {mine}, do not tick. Discard this one instead, so it is not paid twice.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function IssuesPanel({ editor, readOnly = false }: { editor: BillEditor; readOnly?: boolean }) {
-  const { errors, warnings, ticked, detail } = editor;
+  const { errors, warnings, ticked, askedAgain, detail } = editor;
   const bill = detail.bill;
   const canGo = (issue: Issue) => !readOnly && targetIdFor(issue, editor.checkedLineKeys) !== null;
   const unticked = warningsToConfirm(warnings, ticked).length;
@@ -101,6 +148,9 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
           <ul className="space-y-1.5">
             {warnings.map((issue, i) => {
               const id = `bill-check-${issue.code}-${i}`;
+              const held = heldInReckon(bill, issue);
+              // a tick given for this kind of warning no longer counts, because the warning is not the one that was ticked
+              const again = !readOnly && askedAgain.has(tickKey(issue));
               return (
                 <li key={`${issue.code}-${issue.line ?? ""}-${i}`} className="flex items-start gap-2.5">
                   <input
@@ -119,6 +169,13 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
                         <button type="button" className="link" onClick={() => editor.focusIssue(issue)}><span className="text-xs">Show it</span></button>
                       </>
                     )}
+                    {again && (
+                      <p className="mt-1 text-[.82rem] text-warn">
+                        <span className="font-semibold">You are being asked again</span> because this warning has changed since it was ticked. A tick only counts for the
+                        warning exactly as it was shown, so read it as it is now and tick it if it is still right.
+                      </p>
+                    )}
+                    {held && <HeldInReckonDetails held={held} credit={bill.doc_type === "credit"} readOnly={readOnly} />}
                   </div>
                 </li>
               );

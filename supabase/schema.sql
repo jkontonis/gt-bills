@@ -196,17 +196,21 @@ create table if not exists public.bills (
 );
 
 -- Added after the first version of the table.
--- approved_version: bills approved before the column existed were approved as they stood, so those that are approved,
--- on their way or in Reckon are given their current version, once, at the moment the column is added. A bill Reckon
--- did not take (post_failed) is NOT given one: it could be changed without being approved again before this column
--- existed, so nobody can say it is still what was approved. It has to be approved again before it can be sent.
+-- approved_version: a bill that was "approved" before the column existed was approved as it stood (changing an
+-- approved bill always sent it back to be checked first), so it is given its current version, once, at the moment the
+-- column is added, and can still be sent. So are bills already in Reckon, and bills on their way there at that
+-- moment (the rule below needs it of them).
+-- A bill Reckon did not take (post_failed) is NOT given one, and nor is one still being checked with Reckon
+-- (post_unknown), which becomes post_failed if Reckon turns out not to have it: before this column existed such a
+-- bill could be changed and sent again without being approved again, so nobody can say it is still what was
+-- approved. It has to be approved again before it can be sent. (Tested by tools/sql/10_upgrade.sql.)
 do $$
 begin
   if not exists (select 1 from information_schema.columns
                   where table_schema = 'public' and table_name = 'bills' and column_name = 'approved_version') then
     alter table public.bills add column approved_version integer;
     update public.bills set approved_version = version
-     where status = 'posting' or (approved_at is not null and status in ('approved','post_unknown','posted'));
+     where status = 'posting' or (approved_at is not null and status in ('approved','posted'));
   end if;
 end $$;
 alter table public.bills add column if not exists reckon_duplicate jsonb;

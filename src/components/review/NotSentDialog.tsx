@@ -6,7 +6,9 @@
  * This is the one step on the screen that can put a bill into Reckon twice: a bill marked as not sent can be sent
  * again. So the question says what to look for in Reckon first, and the button only comes on once the person has
  * ticked that they looked and it is not there. The app also asks Reckon once more before it marks anything, and when
- * Reckon has the bill after all it is marked In Reckon instead.
+ * Reckon has the bill after all it is marked In Reckon instead. The dialog says what that last look is (the supplier
+ * and Ref No., then the Ref No. alone if Reckon cannot look the supplier up) and the three ways it can end, so the
+ * person letting go knows what was checked for them and what was not.
  *
  *   <NotSentDialog open={marking} onClose={() => setMarking(false)} supplier="Hazeldene's Chicken Farm" refNumber="INV-1"
  *                  total={13200} credit={false} onMark={() => editor.recheck(true)} />
@@ -16,6 +18,7 @@
  */
 import { useEffect, useState } from "react";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { MARKER_PREFIX } from "@/lib/bills/inReckon";
 import { formatMoney } from "@/lib/money";
 
 export default function NotSentDialog({ open, onClose, onMark, supplier, refNumber, total, credit }: {
@@ -59,6 +62,19 @@ export default function NotSentDialog({ open, onClose, onMark, supplier, refNumb
           </ul>
           <p className="mt-2">
             Marking it as not sent lets it be sent again. If it is in Reckon after all, sending it again enters it twice.
+          </p>
+          <p className="mt-2">
+            <span className="font-semibold text-ink">What the app checks before it lets go.</span> It asks Reckon once more for this supplier&apos;s {credit ? "bill credits" : "bills"}
+            {ref ? <> with Ref No. <span className="num whitespace-nowrap">{ref}</span></> : " with this Ref No."} and looks for the reference it wrote at the front of the Memo when it sent this one (it starts with {MARKER_PREFIX}). If Reckon
+            cannot look the supplier up (it was merged or removed, say), it asks by the Ref No. alone.
+          </p>
+          <ul className="mt-1 list-disc space-y-1 pl-5">
+            <li>Found: the bill is marked In Reckon, and nothing is sent again.</li>
+            <li>Not found: the bill is marked Not sent, and it can then be sent again.</li>
+            <li>Reckon does not answer, or is still working on this bill: nothing changes, and you can try again in a few minutes.</li>
+          </ul>
+          <p className="mt-2">
+            The app can only recognise a bill it sent itself. One typed into Reckon by hand has no such reference, which is why you need to look first.
           </p>
         </>
       }

@@ -384,13 +384,28 @@ function optReckonDuplicate(v: unknown, name: string): ReckonDuplicate | null {
   if (v === null || v === undefined) return null;
   const d = record(v, name);
   if (!Array.isArray(d.txn_ids) || d.txn_ids.some((x) => typeof x !== "string")) bad(`${name}.txn_ids must be a list of text.`);
-  return {
+  const hold: ReckonDuplicate = {
     supplier_list_id: filledText(d.supplier_list_id, `${name}.supplier_list_id`),
     ref_number: filledText(d.ref_number, `${name}.ref_number`),
     doc_type: oneOf(d.doc_type, DOC_TYPES, `${name}.doc_type`),
     txn_ids: (d.txn_ids as string[]).map((x) => storable(x, `${name}.txn_ids`)),
     message: text(d.message, `${name}.message`),
   };
+  // (what Reckon held, for the screen: left out entirely when it was not given, so an older hold reads back as it was)
+  if (d.found !== undefined && d.found !== null) {
+    if (!Array.isArray(d.found)) bad(`${name}.found must be a list.`);
+    hold.found = (d.found as unknown[]).map((entry, i) => {
+      const f = record(entry, `${name}.found ${i}`);
+      return {
+        txn_id: filledText(f.txn_id, `${name}.found ${i}.txn_id`),
+        doc_type: oneOf(f.doc_type, DOC_TYPES, `${name}.found ${i}.doc_type`),
+        ref_number: optText(f.ref_number, `${name}.found ${i}.ref_number`),
+        txn_date: optIsoDate(f.txn_date, `${name}.found ${i}.txn_date`),
+        total_cents: optCents(f.total_cents, `${name}.found ${i}.total_cents`),
+      };
+    });
+  }
+  return hold;
 }
 
 export function checkedNewBill(bill: NewBill): NewBill {

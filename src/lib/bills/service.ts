@@ -160,6 +160,17 @@ async function answer(ctx: Ctx, bill: BillWithLines): Promise<SaveBillResponse> 
 }
 
 /**
+ * The answer to a save, which also says when the save took an approved bill, or one Reckon did not take, back to the
+ * list to be checked (write() always does): the screen tells the person in plain words, and does not have to rely on
+ * what it believed the bill's status was.
+ */
+async function savedAnswer(ctx: Ctx, before: Pick<Bill, "status">, saved: BillWithLines): Promise<SaveBillResponse> {
+  const said = await answer(ctx, saved);
+  const from = before.status === "approved" || before.status === "post_failed" ? before.status : null;
+  return from && saved.status === "needs_review" ? { ...said, back_to_check_from: from } : said;
+}
+
+/**
  * The bill with its checks as they stand right now: what every action on a bill answers with. For the routes whose
  * work is done by another module (a re-check against Reckon) and which then report where the bill ended up.
  */
@@ -437,7 +448,7 @@ export async function saveBillEdits(ctx: Ctx, id: string, body: SaveBillBody, st
     type: "edited",
     detail: changed.length ? `Changed: ${changed.join(", ")}.` : "Saved with nothing changed.",
   });
-  return answer(ctx, saved);
+  return savedAnswer(ctx, before, saved);
 }
 
 /**
@@ -483,7 +494,7 @@ export async function rederiveBill(ctx: Ctx, id: string, body: RederiveBody, sta
     type: "edited",
     detail: body.line_mode === "lines" ? "Lines rebuilt from the document, one for every invoice line." : "Lines rebuilt from the document as a summary.",
   });
-  return answer(ctx, saved);
+  return savedAnswer(ctx, before, saved);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -40,6 +40,7 @@ import type {
   ReckonClass,
   ReckonConnection,
   ReckonDuplicate,
+  ReckonHeldTxn,
   ReckonItem,
   ReckonLogEntry,
   ReckonSupplier,
@@ -173,13 +174,31 @@ function toReckonDuplicate(v: unknown): ReckonDuplicate | null {
   if (v === null || v === undefined || typeof v !== "object" || Array.isArray(v)) return null;
   const d = v as Record<string, unknown>;
   if (typeof d.supplier_list_id !== "string" || typeof d.ref_number !== "string" || (d.doc_type !== "bill" && d.doc_type !== "credit")) return null;
-  return {
+  const hold: ReckonDuplicate = {
     supplier_list_id: d.supplier_list_id,
     ref_number: d.ref_number,
     doc_type: d.doc_type,
     txn_ids: Array.isArray(d.txn_ids) ? d.txn_ids.filter((x): x is string => typeof x === "string") : [],
     message: typeof d.message === "string" ? d.message : "",
   };
+  // what Reckon held, when it was kept: only for the screen, so an entry that is not in the form the app writes is left out
+  if (Array.isArray(d.found)) {
+    hold.found = d.found.flatMap((entry): ReckonHeldTxn[] => {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+      const f = entry as Record<string, unknown>;
+      if (typeof f.txn_id !== "string" || (f.doc_type !== "bill" && f.doc_type !== "credit")) return [];
+      return [
+        {
+          txn_id: f.txn_id,
+          doc_type: f.doc_type,
+          ref_number: typeof f.ref_number === "string" ? f.ref_number : null,
+          txn_date: typeof f.txn_date === "string" ? f.txn_date : null,
+          total_cents: typeof f.total_cents === "number" && Number.isSafeInteger(f.total_cents) ? f.total_cents : null,
+        },
+      ];
+    });
+  }
+  return hold;
 }
 
 /**

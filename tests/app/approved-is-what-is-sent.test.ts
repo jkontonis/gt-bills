@@ -361,6 +361,25 @@ describe("M2: a tick for 'Reckon already has this Ref No.' is for the bills in R
     expect(now.issues.find((i) => i.code === "duplicate_in_reckon")?.key).not.toBe(firstKey);
   });
 
+  it("what Reckon holds is kept with the hold, so the person asked to tick can see what they are ticking", async () => {
+    const w = await world();
+    enterInReckon(w, { refNumber: "INV-700", txnDate: "2026-11-20" });
+    enterInReckon(w, { refNumber: "inv-700", txnDate: "2026-12-03", expenseLines: [{ account: { fullName: PACKAGING }, amount: 10000, taxCode: "NCG" }] });
+    const bill = await approvedBill(w, { ref_number: "INV-700", supplier_abn_printed: abnOf(w, MALLEE) });
+    expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("post_failed");
+
+    const hold = (await fresh(w, bill.id)).reckon_duplicate!;
+    const theirs = w.company.bills.filter((b) => (b.refNumber ?? "").toLowerCase() === "inv-700").sort((a, b) => (a.txnId < b.txnId ? -1 : 1));
+    expect(theirs).toHaveLength(2);
+    // each one as Reckon has it: its own Ref No., date and total including GST, in the order of the ids the tick is tied to
+    expect(hold.found).toEqual(theirs.map((t) => ({ txn_id: t.txnId, doc_type: "bill", ref_number: t.refNumber, txn_date: t.txnDate, total_cents: t.total })));
+    expect(hold.found!.map((f) => f.txn_id)).toEqual(hold.txn_ids);
+    expect(hold.found!.map((f) => f.total_cents).sort()).toEqual([11000, 27500]);
+    // and it is still there for the review screen after the bill has been opened and saved
+    const saved = await saveBillEdits(w.ctx, bill.id, { version: (await fresh(w, bill.id)).version, patch: { memo: "checking with the supplier" } }, w.staff.id);
+    expect(saved.bill.reckon_duplicate?.found).toEqual(hold.found);
+  });
+
   it("a hold that still stands is honoured once ticked, and the same tick is not asked for twice", async () => {
     const w = await world();
     enterInReckon(w, { refNumber: "INV-600" });
@@ -407,6 +426,30 @@ describe("M-3: a tick for 'already in the app' is for the other bills the review
     expect(again.bill.acknowledged_warnings).not.toEqual(approved.bill.acknowledged_warnings);
     expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("posted");
     expect(third.id).not.toBe(bill.id);
+  });
+
+  it("a second copy arriving while the reviewer has the bill open: the tick for the first does not approve it", async () => {
+    const w = await world();
+    await toCheck(w, { ref_number: "INV-OPEN" });
+    const bill = await toCheck(w, { ref_number: "INV-OPEN" });
+    // what the screen showed her: one warning, about the one other bill
+    const shownIssues = (await approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: [] }, w.staff.id).catch((e: unknown) => e)) as NotApprovable;
+    const shownWarning = shownIssues.issues.filter((i) => i.code === "duplicate_in_app");
+    expect(shownWarning).toHaveLength(1);
+
+    // a third copy comes in by email; she ticks what she was shown and presses Approve, changing nothing
+    await toCheck(w, { ref_number: "INV-OPEN" });
+    const refused = (await approveBill(w.ctx, bill.id, { version: shownIssues.bill.version, patch: {}, acknowledged: [shownWarning[0].key!] }, w.staff.id).catch((e: unknown) => e)) as NotApprovable;
+
+    expect(refused).toBeInstanceOf(NotApprovable);
+    expect(refused.acknowledged).toEqual([]);
+    const now = refused.issues.find((i) => i.code === "duplicate_in_app")!;
+    expect(now.key).not.toBe(shownWarning[0].key);
+    expect((await fresh(w, bill.id)).status).toBe("needs_review");
+    expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("needs_review");
+    expect(posts(w)).toHaveLength(0);
+    // the warning as it now reads, ticked, approves it
+    expect((await approveBill(w.ctx, bill.id, { version: refused.bill.version, patch: {}, acknowledged: [now.key!] }, w.staff.id)).bill.status).toBe("approved");
   });
 
   it("a tick recorded by the kind of warning alone does not get a bill past the check at sending", async () => {
@@ -751,10 +794,11 @@ describe("W15: a bill that went into Reckon under one supplier and Ref No. is fo
     expect(after).toMatchObject({ status: "posted", reckon_txn_id: inReckon(w, oldRef).txnId, post_error: resent.message });
     // the send that was written off is the one that went through
     expect((await attemptsOf(w, failed.id)).map((a) => [a.outcome, a.txn_id])).toEqual([["succeeded", after.reckon_txn_id]]);
-    // the question put to Reckon before sending named the old Ref No. as well as the new one
+    // the question put to Reckon before sending named the old Ref No. as well as the new one: the new one under the
+    // bill's supplier, the old one by itself (whichever supplier Reckon files it under now)
     const check = w.processed.filter((xml) => xml.includes("BillQueryRq")).at(-1)!;
     expect(check).toContain(`<FromRefNumber>${newRef}</FromRefNumber>`);
-    expect(check).toContain(`<FromRefNumber>${oldRef}</FromRefNumber>`);
+    expect(check).toContain(`<RefNumber>${oldRef}</RefNumber>`);
     // and a further press changes nothing
     expect((await postBills(w.ctx, [failed.id], { id: w.staff.id }))[0].status).toBe("posted");
     expect(w.company.bills).toHaveLength(1);
@@ -773,9 +817,35 @@ describe("W15: a bill that went into Reckon under one supplier and Ref No. is fo
     expect(w.company.bills[0].vendor.listId).toBe(vendorId(w, MALLEE));
     expect(processedWith(w, "BillAddRq")).toBe(1);
     expect(resent.message).toMatch(/went into Reckon on an earlier send/);
+    // asked under the supplier it has now, and by the Ref No. alone for the earlier send: the first supplier is not
+    // named, because a supplier since merged or removed in Reckon would turn that question into an error
     const check = w.processed.filter((xml) => xml.includes("BillQueryRq")).at(-1)!;
     expect(check).toContain(`<ListID>${vendorId(w, IRONBARK)}</ListID>`);
-    expect(check).toContain(`<ListID>${vendorId(w, MALLEE)}</ListID>`);
+    expect(check).toContain(`<RefNumber>${failed.ref_number}</RefNumber>`);
+    expect(check).not.toContain(vendorId(w, MALLEE));
+  });
+
+  it("the same when the first supplier has since been merged into another in Reckon and the Ref No. was changed here too", async () => {
+    const w = await world();
+    const failed = await writtenOffWhileReckonWasWriting(w);
+    const oldRef = failed.ref_number!;
+    const newRef = `${oldRef}-B`;
+    // in Reckon the two supplier records are merged: the bill from the first send now sits under the one that is kept,
+    // and the other is gone (a question that names it is answered with an error)
+    w.company.bills[0].vendor = { listId: vendorId(w, IRONBARK), fullName: IRONBARK };
+    removeSupplierFromReckon(w, vendorId(w, MALLEE));
+
+    // here the reviewer picks the supplier that is left, corrects the Ref No., approves and sends
+    const approved = await approveAgain(w, failed.id, { patch: { supplier_list_id: vendorId(w, IRONBARK), supplier_name_printed: IRONBARK, ref_number: newRef } });
+    expect(approved.bill).toMatchObject({ status: "approved", supplier_list_id: vendorId(w, IRONBARK), ref_number: newRef });
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    // found under the old Ref No. by its marker; no second bill
+    expect(resent.status).toBe("posted");
+    expect(resent.message).toMatch(new RegExp(`went into Reckon on an earlier send, as Ref No\\. ${oldRef}`));
+    expect(w.company.bills.map((b) => b.refNumber)).toEqual([oldRef]);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+    expect((await fresh(w, failed.id)).reckon_txn_id).toBe(inReckon(w, oldRef).txnId);
   });
 
   it("the same after two changes: every name it was ever sent under is asked about", async () => {
@@ -845,6 +915,33 @@ describe("W15: a bill that went into Reckon under one supplier and Ref No. is fo
     expect(resent.status).toBe("approved");
     expect(resent.message).toMatch(/did not say whether it already has this one from an earlier send/);
     expect(processedWith(w, "BillAddRq")).toBe(1);
+    expect(w.company.bills).toHaveLength(1);
+  });
+
+  it("sends nothing when Reckon answers the question about the earlier send with an error", async () => {
+    const w = await world();
+    const failed = await writtenOffWhileReckonWasWriting(w);
+    const newRef = `${failed.ref_number}-B`;
+    expect((await approveAgain(w, failed.id, { patch: { ref_number: newRef } })).bill.status).toBe("approved");
+    // Reckon answers the second question (the one about the old Ref No.) with an error
+    w.rewriteAnswer = (_rq, answer) => {
+      const all = [...answer.matchAll(/<BillQueryRs\b[^>]*?(?:\/>|>[\s\S]*?<\/BillQueryRs>)/g)];
+      if (all.length !== 2) return answer;
+      const requestId = /requestID="([^"]*)"/.exec(all[1][0])?.[1] ?? "";
+      return answer.replace(all[1][0], `<BillQueryRs requestID="${requestId}" statusCode="3180" statusSeverity="Error" statusMessage="There was an error when processing the request."/>`);
+    };
+
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    // the earlier send may be sitting in Reckon, so nothing goes on a guess; the bill stays approved for another try
+    expect(resent.status).toBe("approved");
+    expect(resent.message).toMatch(/could not say whether it already has this one from an earlier send, so it was not sent/);
+    expect(isStaffSentence(resent.message)).toBe(true);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+    expect(w.company.bills).toHaveLength(1);
+    // once Reckon answers, the next press finds it
+    w.rewriteAnswer = null;
+    expect((await postBills(w.ctx, [failed.id], { id: w.staff.id }))[0].status).toBe("posted");
     expect(w.company.bills).toHaveLength(1);
   });
 });

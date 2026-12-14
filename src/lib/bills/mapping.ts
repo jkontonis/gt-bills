@@ -15,6 +15,7 @@ import { valueFormatProblem } from "@/lib/reckon/qbxml";
 import type { BillAddInput, ExpenseLineInput, ItemLineInput, Ref, VendorCreditAddInput } from "@/lib/reckon/qbxml/types";
 import type { AppSettings, Bill, BillWithLines, Cents, RefData } from "@/lib/types";
 import { findTaxCode, MAX_CENTS, rateFor } from "./gst";
+import { MARKER_PREFIX } from "./inReckon";
 import { billErrors, hasControlCharacter, isSendableQuantity, quantityProblem } from "./validate";
 
 // These two rules live with validation, which reports them to the reviewer first; they are handed on from here because
@@ -63,7 +64,6 @@ const NOT_RECKON_ID = "an ID that is not in the form Reckon gives them, so nothi
 // ---------------------------------------------------------------------------------------------------------------------
 /** Crockford base 32: no I, L, O or U, so a marker read aloud or retyped cannot be confused. */
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const MARKER_PREFIX = "GTB-";
 /** Finds a marker anywhere in a piece of text (a Reckon memo, say). */
 export const MARKER_PATTERN = /GTB-[0-9A-HJKMNP-TV-Z]{8}/;
 

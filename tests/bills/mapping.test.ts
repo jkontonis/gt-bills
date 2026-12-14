@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { MARKER_PREFIX } from "@/lib/bills/inReckon";
 import { buildMemo, findMarker, hasControlCharacter, isSendableQuantity, makeMarker, mappedTotal, MappingError, MARKER_PATTERN, toBillAddInput, toVendorCreditAddInput, type MappingOptions } from "@/lib/bills/mapping";
 import type { BillWithLines } from "@/lib/types";
 import { ACC_AP, ACC_FREIGHT, ACC_OLD, ACC_POULTRY, CLASS_OLD, CLASS_PLANT, ITEM_CARTON, ITEM_OLD, SUP, bill, billLine, refData, rng, settings } from "./helpers";
@@ -67,6 +68,9 @@ describe("makeMarker", () => {
     expect(findMarker("GTB-7K2M9QXI")).toBeNull(); // I is not in the alphabet
     expect(findMarker(null)).toBeNull();
     expect(MARKER_PATTERN.test(makeMarker())).toBe(true);
+    // the screens tell staff what the reference starts with (lib/bills/inReckon): it has to be what is really written
+    expect(makeMarker().startsWith(MARKER_PREFIX)).toBe(true);
+    expect(MARKER_PATTERN.source.startsWith(MARKER_PREFIX)).toBe(true);
   });
 });
 

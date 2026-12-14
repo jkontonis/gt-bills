@@ -28,12 +28,13 @@ import { useRefData } from "@/components/shell/RefDataProvider";
 import { useToast } from "@/components/ui/Toast";
 import { api, apiErrorMessage, hasApiCode, isAbortError } from "@/lib/api/client";
 import type { ApproveBody, BillDetail, NotApprovableError, RecheckBody, RecheckResponse, RederiveBody, SaveBillBody, SaveBillResponse } from "@/lib/api/types";
+import { tickKey } from "@/lib/bills/ticks";
 import { formatMoney } from "@/lib/money";
 import { afterRecheck, isInFlight } from "@/lib/status";
 import type { BillStatus, BillWithLines, Issue, LineMode, ReckonSupplier, ReckonTaxCode, SupplierSettings } from "@/lib/types";
 import {
-  balanceOf, blankLine, cleanText, draftFromBill, firstLineWithoutAmount, headerPatch, linesChanged, MAX_REF_LENGTH, sameAsSent, sameContent,
-  sameLine, sameLines, summaryLinesFollowing, ticksThatStand, ticksToSend, toNewLines, warningsToConfirm, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
+  afterSaveWords, balanceOf, blankLine, cleanText, draftFromBill, firstLineWithoutAmount, headerPatch, linesChanged, MAX_REF_LENGTH, sameAsSent, sameContent,
+  sameLine, sameLines, summaryLinesFollowing, lapsedTickCodes, ticksThatStand, ticksToSend, toNewLines, warningsAskedAgain, warningsToConfirm, wentBackToBeChecked, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
   type Balance, type BillDraft, type DraftField, type LineChange, type LineDraft, type SummaryAnchor,
 } from "./editorModel";
 import { FIELD_ID, focusById, lineFieldId, targetIdFor } from "./focus";
@@ -60,6 +61,12 @@ interface State {
    * warning that is not there any more, or has changed, is dropped when the checks are worked out again.
    */
   acknowledged: string[];
+  /**
+   * The kinds of warning (codes) that had a tick which no longer counts, because the warning has changed since it was
+   * ticked. A warning of one of these kinds that is not ticked as it now stands is shown with the reason it is being
+   * asked about again (editorModel's warningsAskedAgain).
+   */
+  askAgain: string[];
   busy: Busy | null;
   /** Someone else changed the bill underneath unsaved work. Nothing more is sent until the person reloads. */
   stale: boolean;
@@ -114,6 +121,8 @@ function start(detail: BillDetail): State {
     checked: base,
     issues: detail.issues ?? [],
     acknowledged: detail.bill.acknowledged_warnings ?? [],
+    // ticks recorded with the bill that are for a warning it no longer carries as it was: that warning is asked again
+    askAgain: lapsedTickCodes(detail.bill.acknowledged_warnings ?? [], detail.issues ?? []),
     busy: null,
     stale: false,
     linesTouched: false,
@@ -141,6 +150,12 @@ function changeLine(state: State, key: string, change: (line: LineDraft) => Line
     return next;
   });
   return changed ? withLines(state, lines) : state;
+}
+
+/** The kinds being asked about again once the checks have been worked out afresh: those already asked, and any whose tick has just stopped counting. */
+function askAgainAfter(state: Pick<State, "askAgain" | "acknowledged">, after: readonly Issue[]): string[] {
+  const lapsed = lapsedTickCodes(state.acknowledged, after);
+  return lapsed.every((code) => state.askAgain.includes(code)) ? state.askAgain : Array.from(new Set([...state.askAgain, ...lapsed])).sort();
 }
 
 const time = (iso: string) => {
@@ -209,8 +224,10 @@ function reducer(state: State, action: Action): State {
     case "loaded": {
       // asked for by the person (a reload, a rebuild of the lines): whatever was on screen is replaced
       const fresh = start(action.detail);
-      const stillTicked = action.detail.bill.id === state.detail.bill.id ? ticksThatStand(state.acknowledged, fresh.issues) : [];
-      return { ...fresh, acknowledged: Array.from(new Set([...fresh.acknowledged, ...stillTicked])), busy: state.busy, earlier: action.earlier ?? null };
+      const same = action.detail.bill.id === state.detail.bill.id;
+      const stillTicked = same ? ticksThatStand(state.acknowledged, fresh.issues) : [];
+      const askAgain = same ? Array.from(new Set([...fresh.askAgain, ...askAgainAfter(state, fresh.issues)])).sort() : fresh.askAgain;
+      return { ...fresh, acknowledged: Array.from(new Set([...fresh.acknowledged, ...stillTicked])), askAgain, busy: state.busy, earlier: action.earlier ?? null };
     }
 
     case "moved":
@@ -230,6 +247,7 @@ function reducer(state: State, action: Action): State {
         draft,
         issues: action.issues,
         acknowledged: ticksThatStand(state.acknowledged, action.issues),
+        askAgain: askAgainAfter(state, action.issues),
         stale: false,
         earlier: action.keepLines ? state.earlier : null,
         anchor: null,
@@ -238,7 +256,7 @@ function reducer(state: State, action: Action): State {
 
     case "refused":
       // approval was refused: these checks are for what was sent with it
-      return { ...state, issues: action.issues, checked: action.sent, acknowledged: ticksThatStand(state.acknowledged, action.issues) };
+      return { ...state, issues: action.issues, checked: action.sent, acknowledged: ticksThatStand(state.acknowledged, action.issues), askAgain: askAgainAfter(state, action.issues) };
 
     case "afterRefusal": {
       const bill = action.bill;
@@ -269,7 +287,7 @@ function reducer(state: State, action: Action): State {
       // the same saved bill: take what surrounds it (history, duplicates, a fresh link to the document)
       if (state.checked !== state.base) return { ...state, detail: next };
       const issues = next.issues ?? [];
-      return { ...state, detail: next, issues, acknowledged: ticksThatStand(state.acknowledged, issues) };
+      return { ...state, detail: next, issues, acknowledged: ticksThatStand(state.acknowledged, issues), askAgain: askAgainAfter(state, issues) };
     }
   }
 }
@@ -304,6 +322,11 @@ export interface BillEditor {
   warnings: Issue[];
   /** The keys of the warnings that are ticked (Issue.key: a tick is for one warning as it was shown). */
   ticked: ReadonlySet<string>;
+  /**
+   * The keys of the warnings the person is being asked about again: each had a tick that no longer counts, because the
+   * warning has changed since it was ticked. The checks panel says so beside each one.
+   */
+  askedAgain: ReadonlySet<string>;
   /** Keys of the lines the checks were worked out for, in order: Issue.line counts along these. */
   checkedLineKeys: readonly string[];
   /** The draft has changed since the checks were worked out. */
@@ -476,6 +499,8 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
   const errors = useMemo(() => issues.filter((i) => i.level === "error"), [issues]);
   const warnings = useMemo(() => issues.filter((i) => i.level !== "error"), [issues]);
   const ticked = useMemo<ReadonlySet<string>>(() => new Set(acknowledged), [acknowledged]);
+  const askAgain = state.askAgain;
+  const askedAgain = useMemo<ReadonlySet<string>>(() => new Set(warningsAskedAgain(warnings, ticked, askAgain).map(tickKey)), [warnings, ticked, askAgain]);
   const checkedLineKeys = useMemo(() => checked.lines.map((l) => l.key), [checked]);
   const checksOutOfDate = useMemo(() => !sameContent(draft, checked), [draft, checked]);
   const checkedLineByKey = useMemo(() => new Map(checked.lines.map((l) => [l.key, l])), [checked]);
@@ -596,9 +621,9 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
         if (linesChanged(s.draft, s.base)) body.lines = toNewLines(s.draft.lines);
         const res = await api<SaveBillResponse>(`/api/bills/${id}`, { method: "PUT", body });
         dispatch({ type: "saved", bill: res.bill, issues: res.issues ?? [], sent: s.draft });
-        // a bill Reckon did not take goes back to be checked when it is changed: say so, because "Send again" will not send it now
-        const backToCheck = s.detail.bill.status === "post_failed" && res.bill.status === "needs_review";
-        toast(backToCheck ? { kind: "info", text: "Saved. This bill is back in the list to be checked: approve it again before it can be sent to Reckon." } : { kind: "ok", text: "Saved." });
+        // a bill Reckon did not take (or one a colleague approved a moment ago) goes back to be checked when it is
+        // changed: say so, because it will not be sent now until someone approves it. The server says which it was.
+        toast(afterSaveWords("Saved.", res.back_to_check_from ?? (wentBackToBeChecked(s.detail.bill.status, res.bill.status) ? "post_failed" : null)));
         saved = true;
       } catch (e) {
         fail(e);
@@ -655,7 +680,18 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
         const answer = e.body as Partial<NotApprovableError> | null;
         const refused = Array.isArray(answer?.issues) ? answer.issues : [];
         dispatch({ type: "refused", issues: refused, sent: s.draft });
-        toast({ kind: "error", text: e.message });
+        // Two things the person would otherwise have to work out for themselves: a tick they gave no longer counts
+        // (the warning is not the one they ticked), and a bill Reckon did not take is now back in the list to be checked.
+        const tickLapsed = lapsedTickCodes(body.acknowledged, refused).length > 0;
+        const backToCheck = !!answer?.bill && wentBackToBeChecked(s.detail.bill.status, answer.bill.status);
+        toast({
+          kind: "error",
+          text: [
+            e.message,
+            tickLapsed ? "A warning you ticked has changed since you ticked it, so its tick no longer counts: it is shown again under Please confirm, with the reason." : null,
+            backToCheck ? "Your changes were saved, and this bill is back in the list to be checked: it is not sent to Reckon until it has been approved." : null,
+          ].filter((part): part is string => part !== null).join(" "),
+        });
         // The server saves the edits before it checks, so the bill's version has moved on. The next save has to name
         // the new one: take it from the answer when it carries the bill, otherwise ask for the bill again.
         if (answer?.bill && typeof answer.bill.version === "number" && Array.isArray(answer.bill.lines)) {
@@ -711,27 +747,32 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
           const nothingToRebuildFrom = hasApiCode(e, "no_reading") || hasApiCode(e, "nothing_to_derive");
           if (supplier && nothingToRebuildFrom) {
             // a bill with no reading behind it (entered by hand) has nothing to rebuild from: that is not a failure
-            toast({ kind: "ok", text: `Supplier set to ${supplier.name}. The lines were left as they are.` });
+            toast(afterSaveWords(`Supplier set to ${supplier.name}. The lines were left as they are.`, headerSaved.back_to_check_from));
           } else {
-            fail(e, supplier ? `The supplier was set to ${supplier.name}, but the lines could not be rebuilt for it.` : "Your other changes were saved, but the lines could not be rebuilt.");
+            // (those saved changes also sent a bill that was approved, or that Reckon did not take, back to be checked)
+            const back = headerSaved.back_to_check_from ? " This bill is back in the list to be checked, and has to be approved again before it is sent to Reckon." : "";
+            fail(e, `${supplier ? `The supplier was set to ${supplier.name}, but the lines could not be rebuilt for it.` : "Your other changes were saved, but the lines could not be rebuilt."}${back}`);
           }
           void quietReload();
         }
         if (supplier) dispatch({ type: "choosing", id: null });
         return;
       }
-      const done = supplier
+      const changed = supplier
         ? `Supplier set to ${supplier.name}. The lines now follow its usual coding.`
         : how.mode === "lines" ? "The bill now has every line from the document." : "The bill is now coded as one line.";
+      // a rebuild is a saved change like any other: a bill that was approved, or that Reckon did not take, is back in the list to be checked
+      const said = (now: BillStatus) =>
+        afterSaveWords(changed, headerSaved?.back_to_check_from ?? rebuilt?.back_to_check_from ?? (wentBackToBeChecked(s.detail.bill.status, now) ? "post_failed" : null));
       try {
         const fresh = await fetchDetail();
         dispatch({ type: "loaded", detail: fresh, earlier: sameLines(draftFromBill(fresh.bill).lines, shown.lines) ? null : shown });
-        toast({ kind: "ok", text: done });
+        toast(said(fresh.bill.status));
       } catch (e) {
         if (rebuilt && rebuilt.bill) {
           // the rebuilt bill came back with the answer; what surrounds it catches up with the next refresh
           dispatch({ type: "loaded", detail: { ...s.detail, bill: rebuilt.bill, issues: rebuilt.issues ?? [] }, earlier: shown });
-          toast({ kind: "ok", text: done });
+          toast(said(rebuilt.bill.status));
           void quietReload();
         } else {
           // rebuilt on the server, but it cannot be shown: nothing more may be sent until the bill is reloaded
@@ -848,7 +889,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
   const locked = state.busy !== null && state.busy !== "save";
 
   return {
-    id, detail, draft, base, issues, errors, warnings, ticked, checkedLineKeys, checksOutOfDate, fieldUnchanged, lineUnchanged,
+    id, detail, draft, base, issues, errors, warnings, ticked, askedAgain, checkedLineKeys, checksOutOfDate, fieldUnchanged, lineUnchanged,
     busy: state.busy, stale: state.stale, dirty, canEdit, locked, balance, approveBlocker,
     hasEarlierLines: state.earlier !== null,
     supplierId: state.choosing ?? draft.supplier_list_id,

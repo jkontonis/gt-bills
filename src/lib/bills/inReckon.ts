@@ -16,6 +16,12 @@
 import { formatMoney } from "@/lib/money";
 import type { Bill } from "@/lib/types";
 
+/**
+ * How the reference the app writes at the front of a bill's Memo in Reckon begins ("GTB-7K2M9QXA"): what a person can
+ * look for in Reckon to tell a bill this app sent from one typed in by hand. (The marker itself: lib/bills/mapping.)
+ */
+export const MARKER_PREFIX = "GTB-";
+
 /** The history entry written when a person marks a bill as checked in Reckon (lib/bills/checked). */
 export const CHECKED_IN_RECKON_EVENT = "checked_in_reckon";
 
