@@ -8,7 +8,24 @@ const keyProblem = publishableKeyProblem(
 );
 if (keyProblem) throw new Error(keyProblem);
 
+/**
+ * Sent with every page and answer. The policy only names what cannot break the app: no other site may show it in a
+ * frame (frame-ancestors, and X-Frame-Options for older browsers), a page cannot change where its relative links point
+ * (base-uri), there are no plugins (object-src), and forms only post back to the app (form-action). There is no
+ * script-src: Next's own inline scripts and the theme script in the layout would need a nonce on every page, and the
+ * address checks (lib/safeNext) are what stop a link from carrying a script.
+ */
+const SECURITY_HEADERS = [
+  { key: "Content-Security-Policy", value: "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'" },
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+];
+
 const nextConfig: NextConfig = {
+  async headers() {
+    return [{ source: "/:path*", headers: SECURITY_HEADERS }];
+  },
   serverExternalPackages: ["@anthropic-ai/sdk", "@kenjiuno/msgreader"],
   experimental: {
     serverActions: { bodySizeLimit: "30mb" },

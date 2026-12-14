@@ -26,6 +26,16 @@
 
 -- ---------------------------------------------------------------------------
 -- Staff (the sign-in allow-list). A person can only sign in if their email is here.
+--
+-- Each person also needs a sign-in in Supabase Auth. The app makes it when an admin adds them in Settings > Staff
+-- (confirmed, no password: they sign in with a code emailed to them). Nobody can make one for themselves: in the
+-- Supabase dashboard, Authentication > Sign In / Providers, "Allow new users to sign up" must be OFF.
+-- The first admin (the owner), once, after running this file:
+--   1. insert into public.staff (email, full_name, role) values ('owner@example.com', 'Owner Name', 'admin');
+--   2. Authentication > Users > Add user > Create new user: the same email, "Auto Confirm User" ticked (if a password
+--      is asked for, a long random one that nobody keeps). The trigger below links it to the row.
+--   3. Sign in to the app with a code; add everyone else in Settings > Staff. A row put in with SQL shows
+--      "Set up sign-in" there, which makes its sign-in.
 -- ---------------------------------------------------------------------------
 create table if not exists public.staff (
   id          uuid primary key default gen_random_uuid(),
