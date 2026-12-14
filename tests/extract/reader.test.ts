@@ -4,7 +4,7 @@
  */
 import Anthropic from "@anthropic-ai/sdk";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { EXTRACTION_JSON_SCHEMA, readDocument, ReaderError, type ReaderDeps, type ReaderInput } from "@/lib/extract";
+import { EXTRACTION_JSON_SCHEMA, MAX_REQUEST_BYTES, MAX_UPLOAD_BYTES, readDocument, ReaderError, requestBytes, type ReaderDeps, type ReaderInput } from "@/lib/extract";
 import {
   API_WORDING,
   CTX,
@@ -15,6 +15,7 @@ import {
   fileInput,
   heicBytes,
   jpegBytes,
+  msgBytes,
   pdfBytes,
   startFakeApi,
   wireInvoice,
@@ -356,6 +357,68 @@ describe("readDocument: answers that must not be used", () => {
   it("says so when an invoice has more lines than the reader takes", async () => {
     answer(good(wireInvoice({ lines: Array.from({ length: 301 }, () => wireLine()) })));
     expect((await failure()).userMessage).toMatch(/more than 300 lines/);
+  });
+});
+
+// D-6. The API takes requests up to 32 MB, and a file goes in as base64 (a third bigger), so a file between about
+// 21 MB and the 25 MB upload limit used to be sent, turned away with a 413 every time, and charged nothing but a wait.
+describe("readDocument: a file too big for one request", () => {
+  const MiB = 1024 * 1024;
+  /** A PDF of `size` bytes: a real header, padded out. */
+  const bigPdf = (size: number) => {
+    const bytes = new Uint8Array(size);
+    bytes.set(pdfBytes());
+    return bytes;
+  };
+
+  it("refuses a 23 MB PDF (under the upload limit) before anything is sent, and says what to do", async () => {
+    const pdf = bigPdf(23 * MiB);
+    expect(pdf.length).toBeLessThan(MAX_UPLOAD_BYTES); // the upload itself was allowed
+    answer(good());
+    const error = await failure(fileInput(pdf, "Statement-Nov.pdf", "application/pdf"));
+    expect(api.requests).toHaveLength(0); // refused here, not by the API
+    expect(error.userMessage).toBe(
+      "This file is 23.0 MB, which is too big for the reader to take in one go (it can take files up to about 21 MB). Split the PDF into smaller files (a few pages each) and upload those, or scan it again at a lower resolution (200 dpi is plenty), which makes it much smaller.",
+    );
+    expect(error.cause_).toMatchObject({ limit: MAX_REQUEST_BYTES });
+    expect((error.cause_ as { requestBytes: number }).requestBytes).toBeGreaterThan(MAX_REQUEST_BYTES);
+  });
+
+  it("still sends a 21 MB PDF, whose request fits", async () => {
+    answer(good());
+    await readDocument(fileInput(bigPdf(21 * MiB), "Statement-Oct.pdf", "application/pdf"), CTX, { client });
+    expect(api.requests).toHaveLength(1);
+  });
+
+  it("counts everything in the request, not only the file: the instructions and the supplier list too", async () => {
+    // a file that fits on its own (its base64 is a little under the limit) but not with everything that goes with it
+    const pdf = bigPdf(Math.floor(((MAX_REQUEST_BYTES - 2_000) * 3) / 4));
+    answer(good());
+    const error = await failure(fileInput(pdf, "edge.pdf", "application/pdf"));
+    expect(api.requests).toHaveLength(0);
+    expect(error.userMessage).toMatch(/too big for the reader to take in one go/);
+  });
+
+  it("refuses a saved email whose attachments are too big together, with advice for an email", async () => {
+    // an Outlook .msg keeps attachments as plain bytes, so 23 MB of PDFs is a 23 MB upload
+    const part = bigPdf(Math.floor(11.5 * MiB));
+    const msg = msgBytes({ senderName: "Hillside Packaging", senderEmail: "accounts@hillside.example", subject: "Statements", body: "Statements attached.", attachments: [
+      { fileName: "one.pdf", contentType: "application/pdf", bytes: part },
+      { fileName: "two.pdf", contentType: "application/pdf", bytes: part },
+    ] });
+    expect(msg.length).toBeLessThan(MAX_UPLOAD_BYTES);
+    answer(good());
+    const error = await failure(fileInput(msg, "Statements.msg", "application/vnd.ms-outlook"));
+    expect(api.requests).toHaveLength(0);
+    expect(error.userMessage).toMatch(/^This email and its attachments come to 23\.\d MB, which is too big for the reader to take in one go/);
+    expect(error.userMessage).toMatch(/Save the attachments from the email and upload them one at a time/);
+  });
+
+  it("measures base64 as it is sent and text as UTF-8 bytes", () => {
+    expect(requestBytes([{ type: "text", text: "abc" }])).toBe(3);
+    expect(requestBytes([{ type: "text", text: "Café" }])).toBe(5);
+    expect(requestBytes([{ type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } }])).toBe(4);
+    expect(requestBytes([{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "QUJDRA==" }, title: "a.pdf" }])).toBe(13);
   });
 });
 

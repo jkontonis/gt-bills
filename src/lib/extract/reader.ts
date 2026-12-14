@@ -14,10 +14,13 @@
  * Every failure leaves here as a ReaderError whose message can be shown to office staff as it is.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { fileToBlocks } from "./blocks";
+import { fileToBlocks, requestTooBig } from "./blocks";
 import { buildSystem, buildUserContent, oneLine } from "./prompt";
 import { EXTRACTION_JSON_SCHEMA, extractionSchema, MAX_LINES_PER_INVOICE } from "./schema";
 import { ReaderError, type ExtractedInvoice, type Extraction, type ReaderContext, type ReaderInput } from "./types";
+
+/** The answer's form goes in every request too. */
+const SCHEMA_BYTES = Buffer.byteLength(JSON.stringify(EXTRACTION_JSON_SCHEMA), "utf8");
 
 export const DEFAULT_MODEL = "claude-opus-5-5";
 export const DEFAULT_EFFORT = "medium";
