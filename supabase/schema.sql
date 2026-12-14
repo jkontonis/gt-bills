@@ -315,12 +315,14 @@ create table if not exists public.post_attempts (
   sent_supplier_list_id text,
   sent_ref_number       text,
   sent_doc_type         text,
+  sent_fingerprint      text,                    -- a digest of what was sent: a bill that no longer gives it was changed since
   started_at      timestamptz not null default now(),
   resolved_at     timestamptz
 );
 alter table public.post_attempts add column if not exists sent_supplier_list_id text;
 alter table public.post_attempts add column if not exists sent_ref_number       text;
 alter table public.post_attempts add column if not exists sent_doc_type         text;
+alter table public.post_attempts add column if not exists sent_fingerprint      text;
 create index if not exists post_attempts_bill_idx    on public.post_attempts(bill_id, started_at desc);
 create index if not exists post_attempts_outcome_idx on public.post_attempts(outcome, started_at);
 create index if not exists post_attempts_marker_idx  on public.post_attempts(marker);
@@ -332,6 +334,9 @@ alter table public.post_attempts add constraint post_attempts_outcome_ok
 alter table public.post_attempts drop constraint if exists post_attempts_sent_doc_type_ok;
 alter table public.post_attempts add constraint post_attempts_sent_doc_type_ok
   check (sent_doc_type is null or sent_doc_type in ('bill','credit'));
+alter table public.post_attempts drop constraint if exists post_attempts_sent_fingerprint_ok;
+alter table public.post_attempts add constraint post_attempts_sent_fingerprint_ok
+  check (sent_fingerprint is null or sent_fingerprint ~ '^[0-9a-f]{64}$');
 
 -- Raw request / response log, admins only. Never holds the company-file password or tokens.
 create table if not exists public.reckon_log (

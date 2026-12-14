@@ -14,8 +14,7 @@
 import { useMemo } from "react";
 import DateField from "@/components/ui/DateField";
 import MoneyInput from "@/components/ui/MoneyInput";
-import { figuresRead } from "@/lib/bills/derive";
-import { MAX_REF_LENGTH, cleanText, type DraftField } from "./editorModel";
+import { MAX_REF_LENGTH, cleanText, figuresShown, totalsNotes, type DraftField } from "./editorModel";
 import { FIELD_ID } from "./focus";
 import SupplierPicker from "./SupplierPicker";
 import type { BillEditor } from "./useBillEditor";
@@ -38,28 +37,10 @@ export default function BillForm({ editor, disabled, onAddSupplier }: {
   const printedDiffers = !!printedNumber && printedNumber !== cleanText(draft.ref_number);
   const credit = draft.doc_type === "credit";
 
-  // What the reader itself found on the document (null: this bill was not made from a reading). The server works it
-  // out and sends it beside the bill (detail.figures_read), because the page leaves the reading itself on the server:
-  // a bill opened from the page has no extraction here. The reading is the fallback for a copy that carries it.
-  const sent = detail.figures_read;
-  const read = useMemo(() => {
-    if (sent) return sent;
-    try {
-      return figuresRead(bill.extraction);
-    } catch {
-      return null;
-    }
-  }, [sent, bill.extraction]);
-  /** The note under a total's box when the reader did not find that figure on the document. */
-  const notRead = (found: number | null | undefined, inBox: number | null): string | null => {
-    if (!read || found !== null) return null;
-    return inBox === null ? "None read from the document" : "Not read from the document";
-  };
-  const subtotalNote = notRead(read?.subtotalCents, draft.subtotal_cents);
-  // GST printed against the lines is GST on the document, even with no GST total
-  const gstNote = read?.gstOnLines ? null : notRead(read?.gstCents, draft.gst_cents);
-  const addedUp = !!read && read.totalCents === null && read.subtotalCents !== null && read.gstCents !== null && draft.total_cents === read.subtotalCents + read.gstCents;
-  const totalNote = addedUp ? "Not read from the document: the subtotal plus the GST" : notRead(read?.totalCents, draft.total_cents);
+  // What the reader itself found on the document, sent by the server beside the bill (the page leaves the reading on
+  // the server), and the note under each total's box that follows from it.
+  const read = useMemo(() => figuresShown(detail), [detail]);
+  const { subtotal: subtotalNote, gst: gstNote, total: totalNote } = totalsNotes(read, draft);
 
   return (
     <section className="card p-4" aria-label="Bill details">

@@ -23,6 +23,7 @@ import type { PayableTxnRet, QbxmlResponse, XmlNode } from "@/lib/reckon/qbxml/t
 import { FUNCTION_BUDGET_MS, ReckonCallError, ReckonNotReadyError, runQbxml, SENDING_STALE_MS } from "@/lib/reckon/session";
 import type { Bill, BillWithLines, PostAttempt } from "@/lib/types";
 import { addBillEvent, findByMarker, recordPosted, sameSupplierAndRef, UNCONFIRMED_MESSAGE } from "./posting";
+import { heldTwiceMessage, needsAdminMessage } from "./inReckon";
 
 /** reconcileOutstanding asks Reckon at most once in this many seconds, whoever calls it. */
 export const RECONCILE_INTERVAL_SECONDS = 60;
@@ -35,10 +36,8 @@ export const LOOKUP_ERROR_NEEDS_ADMIN_MS = 3 * 60 * 60_000;
 
 const docWord = (bill: Pick<Bill, "doc_type">) => (bill.doc_type === "credit" ? "credit note" : "bill");
 
-/** The reason shown on a bill Reckon keeps refusing to look up. Still "will not be sent again": only an admin can end the wait. */
-export function needsAdminMessage(bill: Pick<Bill, "doc_type" | "ref_number">): string {
-  return `Reckon keeps answering with an error when it is asked about this supplier's ${bill.doc_type === "credit" ? "bill credits" : "bills"}, so the app cannot tell whether this ${docWord(bill)} went in. It will not be sent again until that is settled. An admin needs to look at it: look in Reckon for Ref No. ${(bill.ref_number ?? "").trim()}, then use Mark as not sent here. The app looks in Reckon by Ref No. once more before it accepts that.`;
-}
+/** (The reason shown on a bill Reckon keeps refusing to look up is built in lib/bills/inReckon, where the screens read it.) */
+export { needsAdminMessage };
 
 /** The reason on a bill written off after Reckon could only be asked by Ref No. */
 function notSentWithoutSupplier(bill: Pick<Bill, "doc_type" | "ref_number">): string {
@@ -124,7 +123,7 @@ async function settle(ctx: Ctx, target: Target, rs: QbxmlResponse | undefined, g
     }
     if (!moved && bill.status === "posted" && bill.reckon_txn_id && bill.reckon_txn_id !== found.txn.txnId) {
       // Two sends both went through. Money is at stake, so say it where staff will see it.
-      const warning = `Reckon holds this ${bill.doc_type === "credit" ? "credit note" : "bill"} twice (Ref No. ${bill.ref_number ?? ""}). Open the supplier in Reckon and delete one of the two.`;
+      const warning = heldTwiceMessage(bill);
       // Whatever is already recorded against the bill (Reckon's total differing from the bill's, say) still needs a
       // person as well, so it is kept beside this, not replaced by it. The bill is listed under Sending and problems
       // until someone marks it as checked (lib/bills/inReckon).

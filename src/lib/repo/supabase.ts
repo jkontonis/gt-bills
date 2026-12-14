@@ -243,6 +243,7 @@ function toAttempt(r: Row): PostAttempt {
     sent_supplier_list_id: typeof r.sent_supplier_list_id === "string" ? r.sent_supplier_list_id : null,
     sent_ref_number: typeof r.sent_ref_number === "string" ? r.sent_ref_number : null,
     sent_doc_type: r.sent_doc_type === "bill" || r.sent_doc_type === "credit" ? r.sent_doc_type : null,
+    sent_fingerprint: typeof r.sent_fingerprint === "string" ? r.sent_fingerprint : null,
   };
 }
 

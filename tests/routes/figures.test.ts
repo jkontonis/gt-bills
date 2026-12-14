@@ -40,6 +40,8 @@ import { POST as registerRoute } from "@/app/api/documents/route";
 import type { BillDetail, ReadDocumentResponse, RegisterDocumentResponse, SaveBillResponse } from "@/lib/api/types";
 import type { ExtractedInvoice } from "@/lib/extract/types";
 import type { Issue } from "@/lib/types";
+import { draftFromBill, figuresShown, totalsNotes } from "@/components/review/editorModel";
+import { forTheBrowser, getBillDetail } from "@/lib/bills/service";
 import { bytes, codeHazeldene, exLine, fakeReader, hazeldene, world } from "../service/helpers";
 import { params, read, refused, request, signedInAs } from "./helpers";
 
@@ -202,5 +204,40 @@ describe("M-4 through the routes: what a summary bill codes GST-free", () => {
     const d = await open(hazeldene({ invoice_number: "M4-C", amount_due: 610 }));
     expect(d.issues?.[0].message).toContain("The amount due on the document was read as $610.00, which is more than the total here ($110.00).");
     await approvedOnlyOnceTicked(d, ["warning:amount_due_differs"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The repair round: the "Not read from the document" marks under the totals, on a bill as the page first shows it.
+// The page sends the bill without its reading (forTheBrowser); the marks used to be worked out from that reading and so
+// never showed until a save brought an API answer, and went again on the next refresh.
+// ---------------------------------------------------------------------------------------------------------------------
+describe("the marks under the totals, on a bill opened from the page", () => {
+  const marksAsOpened = async (id: string) => {
+    const loaded = await getBillDetail(h.world.ctx, h.world.store, id);
+    const sent = forTheBrowser(loaded!);
+    expect(sent.bill.extraction).toBeNull(); // the reading stays on the server
+    return totalsNotes(figuresShown(sent), draftFromBill(sent.bill));
+  };
+
+  it("a GST and a subtotal not read are marked, and so is a total that was added up", async () => {
+    await codeHazeldene(h.world.repo, { default_tax_code: "NCG" });
+    const noGstRead = await open(noGst());
+    expect(await marksAsOpened(noGstRead.bill.id)).toEqual({ subtotal: null, gst: "None read from the document", total: null });
+
+    const addedUp = await open(hazeldene({ invoice_number: "M1-T2", subtotal_ex_gst: 1000, gst_total: 100, total_inc_gst: null, lines: [] }));
+    expect(await marksAsOpened(addedUp.bill.id)).toEqual({ subtotal: null, gst: null, total: "Not read from the document: the subtotal plus the GST" });
+
+    const noSubtotal = await open(hazeldene({ invoice_number: "M1-S", subtotal_ex_gst: null, gst_total: 10, total_inc_gst: 110, lines: [] }));
+    expect(await marksAsOpened(noSubtotal.bill.id)).toEqual({ subtotal: "None read from the document", gst: null, total: null });
+  });
+
+  it("the same marks as the API answer gives, and none for a document whose figures were all read", async () => {
+    await codeHazeldene(h.world.repo);
+    const d = await open(hazeldene({ invoice_number: "M1-ALL" }));
+    expect(d.figures_read).toEqual({ subtotalCents: 10000, gstCents: 1000, totalCents: 11000, amountDueCents: null, gstOnLines: false });
+    expect(await marksAsOpened(d.bill.id)).toEqual({ subtotal: null, gst: null, total: null });
+    const typed = await open(noGst({ invoice_number: "M1-API" }));
+    expect(totalsNotes(figuresShown(typed), draftFromBill(typed.bill))).toEqual(await marksAsOpened(typed.bill.id));
   });
 });

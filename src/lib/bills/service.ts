@@ -241,6 +241,19 @@ export async function getBillDetail(ctx: Ctx, store: DocStore, id: string): Prom
   };
 }
 
+/**
+ * The bill as the review page sends it to the browser. A stored bill carries the AI's whole reading of the document,
+ * which the screen has no use for and which can be large; it stays on the server. What the screen does need from it,
+ * the figures the reader found, travels as BillDetail.figures_read.
+ */
+export function forTheBrowser(detail: BillDetail): BillDetail {
+  return {
+    ...detail,
+    bill: { ...detail.bill, extraction: null },
+    duplicates: detail.duplicates.map((other) => ({ ...other, extraction: null })),
+  };
+}
+
 /** What the reader found on the document, for the screen (BillDetail.figures_read). Never throws. */
 function figuresReadOf(bill: Bill): FiguresRead | null {
   try {
@@ -648,10 +661,14 @@ async function approveSaved(ctx: Ctx, before: BillWithLines, saved: BillWithLine
   // now stands is dropped. So a tick for a warning that the edits sent with this approval have changed, or that has
   // become a warning about something else since the screen was loaded, does not count, and the bill is not approved
   // until the warning as it now reads has been looked at.
-  const { issues } = await check(ctx, bill);
+  //
+  // The checks are worked out as if the ticks sent were already recorded on the bill: a tick that was given for some
+  // possible duplicates still counts while the warning points at some of those and no others (lib/bills/ticks
+  // inAppDuplicateKey), as it does when the bill is sent. (The save on the way here has cleared the ticks recorded.)
+  const asked = (Array.isArray(body.acknowledged) ? body.acknowledged : []).filter((key): key is string => typeof key === "string");
+  const { issues } = await check(ctx, { ...bill, acknowledged_warnings: asked });
   const present = new Set(issues.filter((i) => i.level === "warning").map(tickKey));
-  const asked = Array.isArray(body.acknowledged) ? body.acknowledged : [];
-  const ticked = Array.from(new Set(asked.filter((key) => typeof key === "string" && present.has(key))));
+  const ticked = Array.from(new Set(asked.filter((key) => present.has(key))));
   if (!canApprove(issues, ticked)) throw new NotApprovable(issues, bill, ticked);
 
   if (ticked.length) bill = await repo.saveBill(bill.id, bill.version, { acknowledged_warnings: ticked });

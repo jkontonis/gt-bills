@@ -6,7 +6,7 @@ import BillReview from "@/components/review/BillReview";
 import EmptyState from "@/components/ui/EmptyState";
 import type { BillDetail } from "@/lib/api/types";
 import { serverCtx } from "@/lib/app/ctx";
-import { getBillDetail } from "@/lib/bills/service";
+import { forTheBrowser, getBillDetail } from "@/lib/bills/service";
 import { supabaseDocStore } from "@/lib/intake";
 import { isUuid } from "@/lib/repo";
 import { currentStaff } from "@/lib/supabase/server";
@@ -81,16 +81,4 @@ async function load(id: string): Promise<Loaded> {
     console.error("bills/[id]: could not load the bill on the server; the screen will fetch it instead", e);
     return { detail: null, failed: true, toCheck: null };
   }
-}
-
-/**
- * The bill as it is sent to the browser. A stored bill carries the AI's whole reading of the document, which the
- * screen has no use for and which can be large; it stays on the server.
- */
-function forTheBrowser(detail: BillDetail): BillDetail {
-  return {
-    ...detail,
-    bill: { ...detail.bill, extraction: null },
-    duplicates: detail.duplicates.map((other) => ({ ...other, extraction: null })),
-  };
 }

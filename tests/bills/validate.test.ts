@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { tickCode, warningKey } from "@/lib/bills/ticks";
+import { inAppDuplicateKey, MAX_TICK_KEY_LENGTH, tickCode, warningKey } from "@/lib/bills/ticks";
 import { canApprove, validateBill, type ValidateContext } from "@/lib/bills/validate";
 import type { Bill, BillWithLines, Issue } from "@/lib/types";
 import { ABN_B, ACC_AP, ACC_FREIGHT, ACC_OLD, ACC_POULTRY, ACC_TAXED, CLASS_OLD, CLASS_PLANT, ITEM_CARTON, ITEM_OLD, TODAY, bill, billLine, readingOf, refData, settings, supplierSettings } from "./helpers";
@@ -490,5 +490,42 @@ describe("canApprove", () => {
     expect(tomorrow.find((i) => i.code === "invoice_date_old")!.message).not.toBe(today.find((i) => i.code === "invoice_date_old")!.message);
     expect(tomorrow.find((i) => i.code === "invoice_date_old")!.key).toBe(tick);
     expect(validateBill({ ...b, invoice_date: "2026-01-06" }, { ...ctx(), today: "2026-12-14" }).find((i) => i.code === "invoice_date_old")!.key).not.toBe(tick);
+  });
+});
+
+// Repair of R8: the key of a possible duplicate names each other document, so a tick holds for any of those it was given for
+describe("the key of the 'already in the app' warning", () => {
+  it("names each other document: the same documents give the same key, in any order", () => {
+    expect(inAppDuplicateKey(["b", "a"], [])).toBe(inAppDuplicateKey(["a", "b"], null));
+    expect(inAppDuplicateKey(["a", "b"], [])).not.toBe(inAppDuplicateKey(["a", "c"], []));
+    expect(tickCode(inAppDuplicateKey(["a"], []))).toBe("duplicate_in_app");
+  });
+
+  it("takes the key of a tick given for those documents and more; not of one given for fewer or others", () => {
+    const both = inAppDuplicateKey(["a", "b"], []);
+    expect(inAppDuplicateKey(["a"], [both])).toBe(both);
+    expect(inAppDuplicateKey(["b"], ["something_else#x", both])).toBe(both);
+    // a document that was not among them makes it another warning
+    expect(inAppDuplicateKey(["a", "c"], [both])).not.toBe(both);
+    expect(inAppDuplicateKey(["c"], [both])).not.toBe(both);
+    // a tick for one does not stand for two
+    const one = inAppDuplicateKey(["a"], []);
+    expect(inAppDuplicateKey(["a", "b"], [one])).not.toBe(one);
+    // a tick of another kind, however it is written, is not taken
+    expect(inAppDuplicateKey(["a"], [`invoice_date_old#${both.split("#")[1]}`])).toBe(one);
+  });
+
+  it("keeps a tick recorded before keys named each document, for exactly the documents it was given for", () => {
+    expect(inAppDuplicateKey(["a", "b"], ["duplicate_in_app#old"], "duplicate_in_app#old")).toBe("duplicate_in_app#old");
+    expect(inAppDuplicateKey(["a", "b"], [], "duplicate_in_app#old")).not.toBe("duplicate_in_app#old");
+  });
+
+  it("stays short enough to be sent back with an approval, however many documents there are", () => {
+    const many = Array.from({ length: 60 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
+    for (const n of [1, 25, 26, 60]) expect(inAppDuplicateKey(many.slice(0, n), []).length).toBeLessThanOrEqual(MAX_TICK_KEY_LENGTH);
+    // past 25 documents, the key is for all of them together: a tick then holds only for exactly those
+    const all = inAppDuplicateKey(many, []);
+    expect(inAppDuplicateKey(many.slice(1), [all])).not.toBe(all);
+    expect(inAppDuplicateKey(many, [all])).toBe(all);
   });
 });

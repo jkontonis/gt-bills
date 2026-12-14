@@ -48,8 +48,8 @@ const LINE_KEYS = [
   "quantity", "target", "tax_code", "unit_price",
 ];
 const ATTEMPT_KEYS = [
-  "batch_id", "bill_id", "http_status", "id", "marker", "outcome", "request_id", "resolved_at", "sent_doc_type", "sent_ref_number",
-  "sent_supplier_list_id", "started_at", "started_by", "status_code", "status_message", "txn_id",
+  "batch_id", "bill_id", "http_status", "id", "marker", "outcome", "request_id", "resolved_at", "sent_doc_type", "sent_fingerprint",
+  "sent_ref_number", "sent_supplier_list_id", "started_at", "started_by", "status_code", "status_message", "txn_id",
 ];
 const LOG_KEYS = ["batch_id", "created_at", "duration_ms", "error", "http_status", "id", "purpose", "request_id", "request_xml", "response_xml"];
 const CONNECTION_KEYS = [
@@ -1506,7 +1506,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         const attempt = await repo.createAttempt(newAttempt(bill.id, { batch_id: "batch-7", marker: "GTB-7K2M9QXA" }));
         expect(sortedKeys(attempt)).toEqual(ATTEMPT_KEYS);
         expect(attempt.id).toMatch(UUID);
-        expect(attempt).toMatchObject({ bill_id: bill.id, batch_id: "batch-7", marker: "GTB-7K2M9QXA", outcome: "sending", request_id: null, http_status: null, status_code: null, status_message: null, txn_id: null, started_by: null, resolved_at: null, sent_supplier_list_id: null, sent_ref_number: null, sent_doc_type: null });
+        expect(attempt).toMatchObject({ bill_id: bill.id, batch_id: "batch-7", marker: "GTB-7K2M9QXA", outcome: "sending", request_id: null, http_status: null, status_code: null, status_message: null, txn_id: null, started_by: null, resolved_at: null, sent_supplier_list_id: null, sent_ref_number: null, sent_doc_type: null, sent_fingerprint: null });
         expectRecent(attempt.started_at);
 
         const pending = await repo.updateAttempt(attempt.id, { outcome: "pending", request_id: "req-123", http_status: 202 });
@@ -1523,15 +1523,19 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
 
       it("keeps the supplier, Ref No. and type a bill was sent under, so it can be looked for in Reckon after the bill is changed", async () => {
         const bill = await repo.createBill(newBill(), []);
-        const sent = await repo.createAttempt({ ...newAttempt(bill.id), sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit" });
-        expect(sent).toMatchObject({ sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit" });
+        const sent = await repo.createAttempt({ ...newAttempt(bill.id), sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit", sent_fingerprint: "a3f1c2d4e5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90" });
+        expect(sent).toMatchObject({ sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit", sent_fingerprint: "a3f1c2d4e5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90" });
         // an update of the outcome leaves them as they were
         const later = await repo.updateAttempt(sent.id, { outcome: "unknown" });
-        expect(later).toMatchObject({ outcome: "unknown", sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit" });
+        expect(later).toMatchObject({ outcome: "unknown", sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit", sent_fingerprint: "a3f1c2d4e5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90" });
         expect(await repo.listAttempts(bill.id)).toEqual([later]);
         expect((await repo.listAttemptsByOutcome(["unknown"])).find((a) => a.id === sent.id)).toEqual(later);
         await expect(repo.createAttempt({ ...newAttempt(bill.id), sent_doc_type: "invoice" as never })).rejects.toBeInstanceOf(RepoInputError);
         await expect(repo.createAttempt({ ...newAttempt(bill.id), sent_ref_number: 7 as never })).rejects.toBeInstanceOf(RepoInputError);
+        // the digest of what was sent is a SHA-256 in lower-case hex
+        for (const bad of ["", "abc", "A3F1C2D4E5B60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90", 7]) {
+          await expect(repo.createAttempt({ ...newAttempt(bill.id), sent_fingerprint: bad as never })).rejects.toBeInstanceOf(RepoInputError);
+        }
       });
 
       it("refuses an attempt that cannot be stored, or for a bill that does not exist", async () => {

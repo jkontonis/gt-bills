@@ -9,7 +9,20 @@ import { outcomeDetail, outcomeWords, summarise, toCheckInReckon } from "@/compo
 import type { SentBill } from "@/components/inbox/sendStore";
 import { INBOX_TABS, inboxTab, inboxTabCount, inboxTabNeedsAttention, toInboxBill, type InboxBill } from "@/components/inbox/tabs";
 import type { PostResult } from "@/lib/api/types";
-import { apartWords, CHECK_IN_RECKON_HINT, needsCheckInReckon, reckonCheckNote, reckonFixSteps, totalsApart, totalsApartConsequence, totalsApartSentence } from "@/lib/bills/inReckon";
+import {
+  apartWords,
+  CHECK_IN_RECKON_HINT,
+  checkItems,
+  earlierSendNote,
+  heldTwiceMessage,
+  needsCheckInReckon,
+  reckonCheckNote,
+  reckonCheckView,
+  reckonFixSteps,
+  totalsApart,
+  totalsApartConsequence,
+  totalsApartSentence,
+} from "@/lib/bills/inReckon";
 import { totalMismatchMessage } from "@/lib/bills/posting";
 import type { BillListItem } from "@/lib/types";
 import { bill as makeBill } from "../bills/helpers";
@@ -186,5 +199,71 @@ describe("the inbox", () => {
   it("has hover words for such a bill that do not say there is nothing more to do", () => {
     expect(CHECK_IN_RECKON_HINT).toMatch(/needs checking there/);
     expect(CHECK_IN_RECKON_HINT).not.toMatch(/nothing more to do/i);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Repair of R2: the notice on a bill's own screen gives the steps for correcting the GST only when that is the one
+// thing recorded. A note about an earlier send, or about a second copy in Reckon, is shown in full, each on its own,
+// with the two totals as plain facts and no GST steps, whether or not the totals differ too.
+describe("the notice on the bill's screen when more than Reckon's GST is recorded", () => {
+  const posted = (over: Partial<Parameters<typeof makeBill>[0]> = {}) =>
+    makeBill({ status: "posted", posted_at: "2026-12-10T01:00:00Z", reckon_txn_id: "T-1", doc_type: "bill", ref_number: "INV-1001-B", ...over });
+  const EARLIER = earlierSendNote(
+    { doc_type: "bill", supplier_list_id: "V-1", ref_number: "INV-1001-B", total_cents: 13200 },
+    { supplierName: "Mallee Transport & Logistics", supplierListId: "V-1", refNumber: "INV-1001", docType: "bill", totalCents: 11000, changedSince: true },
+    "Mallee Transport & Logistics",
+  )!;
+  const TWICE = heldTwiceMessage({ doc_type: "bill", ref_number: "INV-1001-B" });
+
+  it("Reckon's own GST sum, and nothing else: the two totals, what it means, and the steps", () => {
+    const view = reckonCheckView(posted({ total_cents: 11001, reckon_total_cents: 11000, post_error: DIFFERS }), "Bass Coast Energy")!;
+    expect(view.title).toBe("In Reckon, but for a different total");
+    expect(view.items).toEqual([{ kind: "totals", text: DIFFERS }]);
+    expect(view.gst?.steps).toHaveLength(4);
+    expect(view.gst?.consequence).toMatch(/1 cent less owing/);
+  });
+
+  it("an earlier send and a different total: the note in full, the totals as they are, and no steps about the GST", () => {
+    expect(EARLIER).toContain("Reckon has it for $110.00, and this bill is now for $132.00.");
+    const view = reckonCheckView(posted({ total_cents: 13200, reckon_total_cents: 11000, post_error: EARLIER }), "Mallee Transport & Logistics")!;
+    expect(view.title).toBe("In Reckon, but it needs checking there");
+    expect(view.items).toEqual([{ kind: "earlier_send", text: EARLIER }]);
+    expect(view.apart).toEqual({ ours: 13200, reckons: 11000, over: -2200 });
+    expect(view.gst).toBeNull();
+  });
+
+  it("a different total and a second copy in Reckon: both, each on its own, and no steps about the GST", () => {
+    const view = reckonCheckView(posted({ total_cents: 11001, reckon_total_cents: 11000, post_error: `${DIFFERS} ${TWICE}` }), null)!;
+    expect(view.items).toEqual([
+      { kind: "totals", text: DIFFERS },
+      { kind: "held_twice", text: TWICE },
+    ]);
+    expect(view.gst).toBeNull();
+    expect(view.apart).not.toBeNull();
+  });
+
+  it("an earlier send and a second copy in Reckon: both, each on its own", () => {
+    const view = reckonCheckView(posted({ total_cents: 13200, reckon_total_cents: 11000, post_error: `${EARLIER} ${TWICE}` }), null)!;
+    expect(view.items.map((i) => i.kind)).toEqual(["earlier_send", "held_twice"]);
+    expect(view.gst).toBeNull();
+  });
+
+  it("a second copy alone, with the totals the same: just that", () => {
+    const view = reckonCheckView(posted({ total_cents: 11000, reckon_total_cents: 11000, post_error: TWICE }), null)!;
+    expect(view.items).toEqual([{ kind: "held_twice", text: TWICE }]);
+    expect(view.apart).toBeNull();
+    expect(view.gst).toBeNull();
+  });
+
+  it("a note in other words (from an older version, say) with the totals apart: shown as it is, with no steps about the GST", () => {
+    const view = reckonCheckView(posted({ total_cents: 13200, reckon_total_cents: 11000, post_error: HARMLESS }), null)!;
+    expect(view.items).toEqual([{ kind: "other", text: HARMLESS }]);
+    expect(view.gst).toBeNull();
+  });
+
+  it("nothing recorded: no notice", () => {
+    expect(reckonCheckView(posted({ total_cents: 11001, reckon_total_cents: 11000, post_error: null }), null)).toBeNull();
+    expect(checkItems(posted({ post_error: DIFFERS, status: "post_failed" }))).toEqual([]);
   });
 });

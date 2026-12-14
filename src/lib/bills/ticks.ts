@@ -68,6 +68,44 @@ export function unticked(issues: readonly Issue[], acknowledged: readonly string
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// "Another document like this one is already in the app"
+// ---------------------------------------------------------------------------------------------------------------------
+/** The warning code for a document that may already be in the app under the same supplier and Ref No. */
+export const DUPLICATE_IN_APP = "duplicate_in_app";
+/**
+ * The most other documents the key of that warning names one by one (each takes up to 12 characters of the key, and
+ * a key is at most MAX_TICK_KEY_LENGTH long). Past this many, the key is for all of them together, as one.
+ */
+const MOST_NAMED_IN_KEY = 25;
+/** The longest a tick's key can be (lib/api/server approveBody). */
+export const MAX_TICK_KEY_LENGTH = 400;
+
+/**
+ * The key of the "already in the app" warning: one short fingerprint for each of the other documents it points at,
+ * in a steady order. A tick is the reviewer saying "this is a separate document from each of those", so a tick given
+ * when the warning pointed at some documents still counts while it points at some of the same ones and no others: after
+ * a second scan among them has been thrown out, say. A document that was not among them (one that has come in since,
+ * or one whose Ref No. was changed to this one) makes it a different warning, which needs a tick of its own.
+ *
+ * So, when one of the ticks in `acknowledged` was given for these documents and perhaps more, the warning takes that
+ * tick's key, and the tick stands. `legacyKey` is the key the same warning had before keys named each document: a tick
+ * recorded then still counts, for exactly the documents it was given for.
+ */
+export function inAppDuplicateKey(otherIds: readonly string[], acknowledged: readonly string[] | null | undefined, legacyKey?: string): string {
+  const ids = Array.from(new Set(otherIds)).sort();
+  if (ids.length > MOST_NAMED_IN_KEY) return `${DUPLICATE_IN_APP}#${fingerprint(ids.join(","))}`;
+  const named = ids.map(fingerprint).sort();
+  for (const key of acknowledged ?? []) {
+    if (typeof key !== "string") continue;
+    if (legacyKey !== undefined && key === legacyKey) return key;
+    if (tickCode(key) !== DUPLICATE_IN_APP) continue;
+    const covered = new Set(key.slice(DUPLICATE_IN_APP.length + 1).split("."));
+    if (named.length > 0 && named.every((fp) => covered.has(fp))) return key;
+  }
+  return `${DUPLICATE_IN_APP}#${named.join(".")}`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // "Reckon already has a bill with this supplier and Ref No."
 // ---------------------------------------------------------------------------------------------------------------------
 /** The warning code a reviewer ticks to send a bill although Reckon already holds one with the same supplier and Ref No. */

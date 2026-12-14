@@ -14,7 +14,7 @@
  *   wentBackToBeChecked(a, b)      a change put a bill Reckon did not take back in the list to be checked
  *   afterSaveWords(done, from)     what to say after a save, including that the bill went back to be checked
  */
-import { summaryLinesAfterCorrection, type DeriveLinesContext } from "@/lib/bills/derive";
+import { figuresRead, summaryLinesAfterCorrection, type DeriveLinesContext, type FiguresRead } from "@/lib/bills/derive";
 import { gstAtRate, isWorkableCents, rateFor } from "@/lib/bills/gst";
 import { DUPLICATE_IN_RECKON, reckonDuplicateKey, reckonDuplicateStands, tickCode, tickKey } from "@/lib/bills/ticks";
 import type { BillPatch } from "@/lib/repo/types";
@@ -471,4 +471,47 @@ export function afterSaveWords(done: string, from: "approved" | "post_failed" | 
     return { kind: "info", text: `${done} This bill had been approved, and your change put it back in the list to be checked: it has to be approved again before it is sent to Reckon.` };
   }
   return { kind: "ok", text: done };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The notes under the three totals
+// ---------------------------------------------------------------------------------------------------------------------
+/**
+ * What the reader found on the document, as the screen has it: worked out by the server and sent beside the bill
+ * (BillDetail.figures_read), because the page leaves the reading itself on the server. A copy of the bill that does
+ * carry its reading (an API answer) is asked as well, for a detail that came without the figures. Null: no reading.
+ */
+export function figuresShown(detail: { figures_read?: FiguresRead | null; bill: Pick<Bill, "extraction"> }): FiguresRead | null {
+  if (detail.figures_read) return detail.figures_read;
+  try {
+    return figuresRead(detail.bill.extraction);
+  } catch {
+    return null;
+  }
+}
+
+/** The note under each total's box when the reader did not find that figure on the document; null where it did. */
+export interface TotalsNotes {
+  subtotal: string | null;
+  gst: string | null;
+  total: string | null;
+}
+
+/**
+ * The notes under the subtotal, GST and total boxes. A figure the reader did not find is never shown as if it had
+ * been read: an empty box says "None read from the document", a filled one "Not read from the document", and a total
+ * the app added up (the subtotal plus the GST, see derive) says so. GST printed against the lines is GST on the
+ * document, even with no GST total. Nothing is said for a bill not made from a reading.
+ */
+export function totalsNotes(read: FiguresRead | null, figures: Pick<BillDraft, "subtotal_cents" | "gst_cents" | "total_cents">): TotalsNotes {
+  const notRead = (found: number | null | undefined, inBox: number | null): string | null => {
+    if (!read || found !== null) return null;
+    return inBox === null ? "None read from the document" : "Not read from the document";
+  };
+  const addedUp = !!read && read.totalCents === null && read.subtotalCents !== null && read.gstCents !== null && figures.total_cents === read.subtotalCents + read.gstCents;
+  return {
+    subtotal: notRead(read?.subtotalCents, figures.subtotal_cents),
+    gst: read?.gstOnLines ? null : notRead(read?.gstCents, figures.gst_cents),
+    total: addedUp ? "Not read from the document: the subtotal plus the GST" : notRead(read?.totalCents, figures.total_cents),
+  };
 }

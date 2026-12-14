@@ -562,8 +562,8 @@ export function checkedBillFilter(filter: BillFilter | null | undefined): Checke
 // Sending to Reckon
 // ---------------------------------------------------------------------------------------------------------------------
 /** A send attempt to record. What the bill was sent as may be left out (it is then stored as "not kept"). */
-export type NewAttempt = Omit<PostAttempt, "id" | "started_at" | "resolved_at" | "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type"> &
-  Partial<Pick<PostAttempt, "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type">>;
+export type NewAttempt = Omit<PostAttempt, "id" | "started_at" | "resolved_at" | "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type" | "sent_fingerprint"> &
+  Partial<Pick<PostAttempt, "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type" | "sent_fingerprint">>;
 export type AttemptPatch = Partial<
   Pick<PostAttempt, "outcome" | "request_id" | "http_status" | "status_code" | "status_message" | "txn_id" | "resolved_at">
 >;
@@ -584,7 +584,15 @@ export function checkedNewAttempt(attempt: NewAttempt): NewAttempt {
     sent_supplier_list_id: optText(a.sent_supplier_list_id, "attempt.sent_supplier_list_id"),
     sent_ref_number: optText(a.sent_ref_number, "attempt.sent_ref_number"),
     sent_doc_type: optOneOf(a.sent_doc_type, DOC_TYPES, "attempt.sent_doc_type"),
+    sent_fingerprint: optFingerprint(a.sent_fingerprint, "attempt.sent_fingerprint"),
   };
+}
+
+/** The digest of what a send put to Reckon: 64 lower-case hex digits (SHA-256), or null when it is not kept. */
+function optFingerprint(v: unknown, what: string): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== "string" || !/^[0-9a-f]{64}$/.test(v)) throw new RepoInputError(`${what} has to be a SHA-256 digest in lower-case hex, or left out.`);
+  return v;
 }
 
 export function checkedAttemptPatch(patch: AttemptPatch): AttemptPatch {

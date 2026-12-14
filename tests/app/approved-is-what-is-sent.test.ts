@@ -12,9 +12,10 @@
  * The real code, the in-memory Repo, and the mock of Reckon with the fake company file behind it.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { postBills, UNCONFIRMED_MESSAGE } from "@/lib/bills/posting";
+import { reckonCheckNote } from "@/lib/bills/inReckon";
+import { postBills, sentFingerprint, UNCONFIRMED_MESSAGE } from "@/lib/bills/posting";
 import { LOOKUP_ERROR_NEEDS_ADMIN_MS, needsAdminMessage, reconcileBill } from "@/lib/bills/reconcile";
-import { approveBill, NotApprovable, saveBillEdits } from "@/lib/bills/service";
+import { approveBill, billAnswer, discardBill, NotApprovable, saveBillEdits } from "@/lib/bills/service";
 import { tickedCodes } from "@/lib/bills/ticks";
 import * as client from "@/lib/reckon/client";
 import { BillNotEditableError } from "@/lib/repo";
@@ -483,6 +484,76 @@ describe("M-3: a tick for 'already in the app' is for the other bills the review
     expect((await fresh(w, bill.id)).status).toBe("needs_review");
     expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("needs_review");
   });
+
+  // Repair of R8: a tick says "separate from each of those"; it holds while the warning points at some of them and no others
+  it("ticked about two other bills, one of which is then thrown out as a second scan: the approved one still goes", async () => {
+    const w = await world();
+    const first = await toCheck(w, { ref_number: "INV-SCAN", invoice_date: "2026-11-01" });
+    const scan = await toCheck(w, { ref_number: "INV-SCAN" });
+    const bill = await toCheck(w, { ref_number: "INV-SCAN" });
+    const approved = await approveAgain(w, bill.id);
+    expect(approved.bill.status).toBe("approved");
+    const [tick] = approved.bill.acknowledged_warnings;
+
+    await discardBill(w.ctx, scan.id, "second scan of the same invoice", w.staff.id);
+    // the warning is still there, about the one bill left, and the tick recorded for both stands against it
+    const { issues } = await billAnswer(w.ctx, bill.id);
+    const now = issues.find((i) => i.code === "duplicate_in_app")!;
+    expect(now.message).toMatch(/^Another bill from this supplier with Ref No\. INV-SCAN /);
+    expect(now.key).toBe(tick);
+    const [sent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+
+    expect(sent.status).toBe("posted");
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+    void first;
+  });
+
+  it("the same tick does not let through a bill that has come in since, even with one of the first two gone", async () => {
+    const w = await world();
+    await toCheck(w, { ref_number: "INV-SCAN2", invoice_date: "2026-11-01" });
+    const scan = await toCheck(w, { ref_number: "INV-SCAN2" });
+    const bill = await toCheck(w, { ref_number: "INV-SCAN2" });
+    expect((await approveAgain(w, bill.id)).bill.status).toBe("approved");
+
+    await discardBill(w.ctx, scan.id, "second scan", w.staff.id);
+    await toCheck(w, { ref_number: "INV-SCAN2" }); // a new copy, by email
+    const [held] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+
+    expect(held.status).toBe("post_failed");
+    expect(held.message).toMatch(/2 other documents from this supplier with Ref No\. INV-SCAN2 are already in the app/);
+    expect(posts(w)).toHaveLength(0);
+  });
+
+  it("approving again keeps the tick for the bills that are left, without asking again", async () => {
+    const w = await world();
+    await toCheck(w, { ref_number: "INV-SCAN3", invoice_date: "2026-11-01" });
+    const scan = await toCheck(w, { ref_number: "INV-SCAN3" });
+    const bill = await toCheck(w, { ref_number: "INV-SCAN3" });
+    const shownIssues = (await approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: [] }, w.staff.id).catch((e: unknown) => e)) as NotApprovable;
+    const tick = shownIssues.issues.find((i) => i.code === "duplicate_in_app")!.key!;
+    // she ticks it; before she presses Approve, a colleague throws the second scan out
+    await discardBill(w.ctx, scan.id, "second scan", w.staff.id);
+    const approved = await approveBill(w.ctx, bill.id, { version: shownIssues.bill.version, patch: {}, acknowledged: [tick] }, w.staff.id);
+
+    expect(approved.bill.status).toBe("approved");
+    expect(approved.bill.acknowledged_warnings).toEqual([tick]);
+    expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("posted");
+  });
+
+  it("a tick for one other bill does not stand for a different one", async () => {
+    const w = await world();
+    const a = await toCheck(w, { ref_number: "INV-SWAP", invoice_date: "2026-11-01" });
+    const bill = await toCheck(w, { ref_number: "INV-SWAP" });
+    expect((await approveAgain(w, bill.id)).bill.status).toBe("approved");
+    // the first one is thrown out, and another with the same Ref No. comes in
+    await discardBill(w.ctx, a.id, "wrong supplier", w.staff.id);
+    await toCheck(w, { ref_number: "INV-SWAP" });
+
+    const [held] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+
+    expect(held.status).toBe("post_failed");
+    expect(posts(w)).toHaveLength(0);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -785,8 +856,11 @@ describe("W15: a bill that went into Reckon under one supplier and Ref No. is fo
     expect(w.company.bills.map((b) => b.refNumber)).toEqual([oldRef]);
     expect(processedWith(w, "BillAddRq")).toBe(1);
     expect(resent.status).toBe("posted");
-    expect(resent.message).toMatch(new RegExp(`went into Reckon on an earlier send, as Ref No\\. ${oldRef}, before it was changed here`));
-    expect(resent.message).toMatch(/open it in Reckon and make the same changes there/);
+    // (changed deliberately in the repair of W15/R9: the note now says who Reckon has it from, under which Ref No. and
+    // as what kind of document, and what is different here)
+    expect(resent.message).toMatch(/went into Reckon on an earlier send, before it was changed here, so it was not sent again/);
+    expect(resent.message).toContain(`Reckon has it as a bill from ${MALLEE}, Ref No. ${oldRef}, as it was first sent.`);
+    expect(resent.message).toContain(`Open it in Reckon and make the same changes there (the Ref No. here is now ${newRef}), so that it matches this bill.`);
     expect(isStaffSentence(resent.message)).toBe(true);
     // the app says it has to be checked in Reckon, not that all is done
     expect(resent.check_in_reckon).toBe(resent.message);
@@ -842,7 +916,11 @@ describe("W15: a bill that went into Reckon under one supplier and Ref No. is fo
 
     // found under the old Ref No. by its marker; no second bill
     expect(resent.status).toBe("posted");
-    expect(resent.message).toMatch(new RegExp(`went into Reckon on an earlier send, as Ref No\\. ${oldRef}`));
+    // (changed deliberately in the repair of W15/R9: the note names the Ref No. Reckon has it under, and the supplier
+    // and Ref No. it has here now. The merge above is made on a copy of the mock's bills, so Reckon still files it under
+    // the first supplier.)
+    expect(resent.message).toContain(`Reckon has it as a bill from ${MALLEE}, Ref No. ${oldRef}, as it was first sent.`);
+    expect(resent.message).toContain(`(the supplier here is now ${IRONBARK}, and the Ref No. here is now ${newRef})`);
     expect(w.company.bills.map((b) => b.refNumber)).toEqual([oldRef]);
     expect(processedWith(w, "BillAddRq")).toBe(1);
     expect((await fresh(w, failed.id)).reckon_txn_id).toBe(inReckon(w, oldRef).txnId);
@@ -943,5 +1021,143 @@ describe("W15: a bill that went into Reckon under one supplier and Ref No. is fo
     w.rewriteAnswer = null;
     expect((await postBills(w.ctx, [failed.id], { id: w.staff.id }))[0].status).toBe("posted");
     expect(w.company.bills).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Repair of W15 (left open) and R9: a bill found in Reckon from a send made before it was changed here, whatever was
+// changed. Reckon keeps the first send as it was; the bill is listed under "Check in Reckon" with what to do there.
+describe("a bill found in Reckon from a send made before it was changed here", () => {
+  /** Sent; the answer was lost; an admin marked it not sent while Reckon was still writing it. Reckon has it. */
+  async function writtenOff(w: World): Promise<BillWithLines> {
+    const bill = await sentWithoutAnswer(w, { supplier_abn_printed: abnOf(w, MALLEE) });
+    notShownYet(w);
+    expect((await reconcileBill(w.ctx, bill.id, { giveUp: true })).status).toBe("post_failed");
+    shown(w);
+    return fresh(w, bill.id);
+  }
+  const onTheCheckList = async (w: World, billId: string) => (await w.repo.listPostedToCheck()).bills.some((b) => b.id === billId);
+
+  it("coding and date changed, the total the same: it is listed to check in Reckon, with the changes to make there", async () => {
+    const w = await world();
+    const failed = await writtenOff(w);
+    const approved = await approveAgain(w, failed.id, { patch: { invoice_date: "2026-12-10" }, lines: [line(w, { account_list_id: accountId(w, PACKAGING), description: "Cartons" })] });
+    expect(approved.bill.status).toBe("approved");
+
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    expect(resent.status).toBe("posted");
+    expect(w.company.bills).toHaveLength(1);
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+    expect(resent.message).toBe(
+      `This bill went into Reckon on an earlier send, before it was changed here, so it was not sent again. Reckon has it as a bill from ${MALLEE}, Ref No. ${failed.ref_number}, as it was first sent. Open it in Reckon and make the same changes there, so that it matches this bill.`,
+    );
+    expect(isStaffSentence(resent.message)).toBe(true);
+    // not "all done": it waits under Check in Reckon until somebody marks it checked
+    expect(resent.check_in_reckon).toBe(resent.message);
+    const after = await fresh(w, failed.id);
+    expect(reckonCheckNote(after)).toBe(resent.message);
+    expect(await onTheCheckList(w, failed.id)).toBe(true);
+    // the totals agree, so nothing is said about GST
+    expect(resent.message).not.toMatch(/GST/);
+  });
+
+  it("the amount changed: both totals are given, and nothing is said about checking the GST", async () => {
+    const w = await world();
+    const failed = await writtenOff(w);
+    const approved = await approveAgain(w, failed.id, { patch: { subtotal_cents: 20000, gst_cents: 2000, total_cents: 22000 }, lines: [line(w, { amount_ex_cents: 20000, gst_cents: 2000 })] });
+    expect(approved.bill.status).toBe("approved");
+
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    expect(resent.status).toBe("posted");
+    expect(w.company.bills).toHaveLength(1);
+    expect(resent.message).toContain("Reckon has it for $110.00, and this bill is now for $220.00.");
+    expect(resent.message).toContain("Open it in Reckon and make the same changes there, so that it matches this bill.");
+    expect(resent.message).not.toMatch(/check the GST/i);
+    expect(resent.check_in_reckon).toBe(resent.message);
+    expect(await fresh(w, failed.id)).toMatchObject({ reckon_total_cents: 11000, total_cents: 22000 });
+  });
+
+  it("the supplier changed: the note names the supplier Reckon has it from and the one it has here", async () => {
+    const w = await world();
+    const failed = await writtenOff(w);
+    expect((await approveAgain(w, failed.id, { patch: { supplier_list_id: vendorId(w, IRONBARK), supplier_name_printed: IRONBARK } })).bill.status).toBe("approved");
+
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    expect(resent.status).toBe("posted");
+    expect(resent.message).toContain(`Reckon has it as a bill from ${MALLEE}, Ref No. ${failed.ref_number}, as it was first sent.`);
+    expect(resent.message).toContain(`Open it in Reckon and make the same changes there (the supplier here is now ${IRONBARK}), so that it matches this bill.`);
+    expect(resent.check_in_reckon).toBe(resent.message);
+  });
+
+  it("a bill changed to a credit note: Reckon cannot change the kind, so the note says to delete it there and enter it by hand", async () => {
+    const w = await world();
+    const failed = await writtenOff(w);
+    const approved = await approveAgain(w, failed.id, { patch: { doc_type: "credit", due_date: null } });
+    expect(approved.bill).toMatchObject({ status: "approved", doc_type: "credit" });
+
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    // nothing more goes into Reckon: the bill from the first send is still there, and no credit was added
+    expect(w.company.bills).toHaveLength(1);
+    expect(w.company.vendorCredits).toHaveLength(0);
+    expect(resent.status).toBe("posted");
+    expect(resent.message).toContain(`This credit note went into Reckon on an earlier send, before it was changed here, so it was not sent again. Reckon has it as a bill from ${MALLEE}, Ref No. ${failed.ref_number}, as it was first sent.`);
+    expect(resent.message).toContain("Reckon cannot turn a bill into a bill credit: delete it in Reckon, then enter this credit note in Reckon by hand as a bill credit, as it stands here.");
+    expect(resent.message).not.toMatch(/make the same changes there/);
+    expect(isStaffSentence(resent.message)).toBe(true);
+    expect(resent.check_in_reckon).toBe(resent.message);
+  });
+
+  it("approved again with nothing changed: no note, as before", async () => {
+    const w = await world();
+    const failed = await writtenOff(w);
+    expect((await approveAgain(w, failed.id)).bill.status).toBe("approved");
+
+    const [resent] = await postBills(w.ctx, [failed.id], { id: w.staff.id });
+
+    expect(resent.status).toBe("posted");
+    expect(resent.check_in_reckon).toBeNull();
+    expect(reckonCheckNote(await fresh(w, failed.id))).toBeNull();
+    expect(await onTheCheckList(w, failed.id)).toBe(false);
+  });
+
+  it("the same note when it is the check on an unconfirmed send that finds the earlier one", async () => {
+    const w = await world();
+    const failed = await writtenOff(w);
+    expect((await approveAgain(w, failed.id, { lines: [line(w, { account_list_id: accountId(w, PACKAGING) })] })).bill.status).toBe("approved");
+    // Reckon is not showing the first send yet, and the second never reaches it: the app cannot tell
+    notShownYet(w);
+    w.beforeSend = (out) => {
+      if (out.qbxml?.includes("AddRq")) w.mock.setBehaviour({ forceStatus: 504 });
+    };
+    expect((await postBills(w.ctx, [failed.id], { id: w.staff.id }))[0].status).toBe("post_unknown");
+    w.beforeSend = null;
+    w.mock.setBehaviour({ forceStatus: null as unknown as undefined });
+    shown(w);
+    expect(w.company.bills).toHaveLength(1);
+
+    const found = await reconcileBill(w.ctx, failed.id);
+
+    expect(found.status).toBe("posted");
+    expect(found.reckon_txn_id).toBe(inReckon(w, failed.ref_number!).txnId);
+    expect(reckonCheckNote(found)).toBe(
+      `This bill went into Reckon on an earlier send, before it was changed here, so it was not sent again. Reckon has it as a bill from ${MALLEE}, Ref No. ${failed.ref_number}, as it was first sent. Open it in Reckon and make the same changes there, so that it matches this bill.`,
+    );
+    expect(await onTheCheckList(w, failed.id)).toBe(true);
+  });
+
+  it("each send keeps a digest of what it put to Reckon; approving again without a change keeps the same digest", async () => {
+    const w = await world();
+    const bill = await sentWithoutAnswer(w);
+    const [first] = await attemptsOf(w, bill.id);
+    expect(first.sent_fingerprint).toBe(sentFingerprint(bill));
+    expect(first.sent_fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    const same = { ...bill, version: bill.version + 3, acknowledged_warnings: ["x#y"], approved_at: "2027-01-01T00:00:00Z" };
+    expect(sentFingerprint(same)).toBe(first.sent_fingerprint);
+    expect(sentFingerprint({ ...bill, lines: bill.lines.map((l) => ({ ...l, account_list_id: "other" })) })).not.toBe(first.sent_fingerprint);
+    expect(sentFingerprint({ ...bill, invoice_date: "2026-12-04" })).not.toBe(first.sent_fingerprint);
   });
 });

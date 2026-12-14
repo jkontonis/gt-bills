@@ -216,6 +216,13 @@ export interface PostAttempt {
   sent_supplier_list_id: string | null;
   sent_ref_number: string | null;
   sent_doc_type: BillDocType | null;
+  /**
+   * A digest of what this send put to Reckon (lib/bills/posting sentFingerprint: the supplier, Ref No., kind, dates,
+   * memo and lines). A bill that no longer gives the same digest was changed after this send: if the send turns out to
+   * have gone in after all, Reckon holds the bill as it was then, not as it is now. Null on attempts from before this
+   * was kept.
+   */
+  sent_fingerprint: string | null;
   started_at: string;
   resolved_at: string | null;
 }

@@ -10,6 +10,7 @@
  *   * An answer that says "created" or "refused" settles the bill. Anything else ("still working", no answer) leaves
  *     it for the tick, which collects the answer or looks for the bill in Reckon. The same document is never sent twice.
  */
+import { createHash } from "node:crypto";
 import type { Ctx } from "@/lib/app/ctx";
 import type { PostResult } from "@/lib/api/types";
 import { formatAuDate, melbourneToday } from "@/lib/dates";
@@ -21,7 +22,7 @@ import { checkedIsoDate, isUuid, refKey } from "@/lib/repo/checks";
 import type { BillSystemPatch } from "@/lib/repo";
 import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, ReckonDuplicate, ReckonHeldTxn, RefData } from "@/lib/types";
 import { billsToCheckAgainst } from "./duplicates";
-import { reckonCheckNote } from "./inReckon";
+import { earlierSendNote, reckonCheckNote, totalMismatchMessage } from "./inReckon";
 import { findMarker, makeMarker, MappingError, toBillAddInput, toVendorCreditAddInput } from "./mapping";
 import { ownBusinessFrom } from "./supplierMatch";
 import { DUPLICATE_IN_RECKON, reckonDuplicateKey, reckonDuplicateStands, tickKey } from "./ticks";
@@ -82,11 +83,8 @@ export function refusalMessage(bill: Pick<Bill, "doc_type">, statusMessage: stri
   return `Reckon would not create this ${docWord(bill)}.${quoted(statusMessage)} This usually means something it uses (the supplier, an account, an item, a class or a tax code) has changed in Reckon. Refresh the lists from Reckon in Settings, check the ${docWord(bill)}, then send it again.`;
 }
 
-/** The sentence for a bill that is in Reckon with a different total from ours, or null when the totals agree. */
-export function totalMismatchMessage(bill: Pick<Bill, "doc_type" | "total_cents">, reckonTotal: number): string | null {
-  if (bill.total_cents === null || bill.total_cents === reckonTotal) return null;
-  return `This ${docWord(bill)} is in Reckon, but the totals differ: Reckon has ${formatMoney(reckonTotal)} and this ${docWord(bill)} is for ${formatMoney(bill.total_cents)}. Open it in Reckon and check the GST on each line.`;
-}
+/** The sentence for a bill that is in Reckon with a different total from ours, or null when the totals agree (lib/bills/inReckon). */
+export { totalMismatchMessage };
 
 /** The transactions Reckon returned that really are for this bill's supplier and Ref No. (trimmed, any case). */
 export function sameSupplierAndRef(bill: Pick<Bill, "supplier_list_id" | "ref_number">, txns: PayableTxnRet[]): PayableTxnRet[] {
@@ -108,8 +106,14 @@ export function findByMarker(txns: PayableTxnRet[], attempts: PostAttempt[]): { 
 
 /**
  * Records that a bill is in Reckon: the bill becomes "posted" with Reckon's transaction id and total, and the
- * attempt that created it becomes "succeeded". When Reckon's total differs from the bill's, the bill is still
- * posted and `post_error` says so with both figures.
+ * attempt that created it becomes "succeeded".
+ *
+ * What goes in is not always the bill as it stands, and then `post_error` says so, for a person to put right in
+ * Reckon (the bill is listed under "Check in Reckon" until someone marks it as checked):
+ *   * the send that went in was made before the bill was changed here (a later version, or another supplier, Ref No.
+ *     or kind of document than the attempt was sent as): Reckon has it as it was first sent, and where (see
+ *     earlierSendNote). Any difference in totals is that change, so it is given as two figures and nothing more;
+ *   * otherwise, Reckon's total differs from the bill's: it worked the GST out for itself (totalMismatchMessage).
  * Returns the bill when this call made the change, or null when it was no longer in one of `from`.
  */
 export async function recordPosted(
@@ -118,12 +122,11 @@ export async function recordPosted(
     billId: string;
     from: BillStatus[];
     attempt: PostAttempt | null;
-    txn: { txnId: string; total: number };
+    /** What Reckon holds: a created or found transaction (its kind, Ref No. and supplier, when Reckon gave them). */
+    txn: { txnId: string; total: number; type?: PayableTxnRet["type"]; refNumber?: string | null; vendor?: { listId?: string | null; fullName?: string | null } | null };
     actorId: string | null;
     event: "posted" | "reconciled";
     detail: string;
-    /** Something staff must know about how the bill stands in Reckon; kept on the bill beside any difference in totals. */
-    note?: string | null;
     statusCode?: number | null;
     statusMessage?: string | null;
     httpStatus?: number | null;
@@ -132,8 +135,8 @@ export async function recordPosted(
   const { repo } = ctx;
   const now = ctx.now().toISOString();
   const before = await repo.getBill(p.billId);
-  const mismatch = before ? totalMismatchMessage(before, p.txn.total) : null;
-  const warning = [p.note ?? null, mismatch].filter((part): part is string => !!part).join(" ") || null;
+  const earlier = before && p.attempt ? await notSentAsItStands(ctx, before, p.attempt, p.txn) : null;
+  const warning = earlier ?? (before ? totalMismatchMessage(before, p.txn.total) : null);
   const moved = await repo.transitionBill(p.billId, p.from, "posted", {
     reckon_txn_id: p.txn.txnId,
     reckon_total_cents: p.txn.total,
@@ -154,6 +157,57 @@ export async function recordPosted(
   }
   if (moved) await addBillEvent(ctx, p.billId, p.actorId, p.event, warning ? `${p.detail} ${warning}` : p.detail);
   return moved;
+}
+
+/**
+ * A digest of everything about a bill that a send puts to Reckon (lib/bills/mapping): the supplier, Ref No. and kind,
+ * the dates, memo, PO number, totals, and each line's coding, amounts, description and quantity, in line order. Kept on
+ * each attempt, so that a bill found in Reckon from that send can be told apart from the bill as it stands now: the same
+ * digest means it went in as it is here; another means it was changed after that send. Approving again, or ticking
+ * warnings, changes nothing that is sent, so it does not change the digest.
+ */
+export function sentFingerprint(bill: BillWithLines): string {
+  const credit = bill.doc_type === "credit";
+  const lines = bill.lines
+    .slice()
+    .sort((a, b) => a.position - b.position)
+    .map((l) => [l.target, l.account_list_id, l.item_list_id, l.class_list_id, l.tax_code, l.amount_ex_cents, l.gst_cents, l.description, l.quantity]);
+  const sent = [
+    bill.doc_type,
+    bill.supplier_list_id,
+    (bill.ref_number ?? "").trim(),
+    bill.invoice_date,
+    credit ? null : bill.due_date,
+    bill.memo,
+    bill.po_number,
+    bill.total_cents,
+    bill.gst_cents,
+    lines,
+  ];
+  return createHash("sha256").update(JSON.stringify(sent)).digest("hex");
+}
+
+/**
+ * The note for a bill found in Reckon from a send that is not the bill as it stands (lib/bills/inReckon
+ * earlierSendNote), or null when it is. The attempt says what the bill was sent as, and the version it was sent at;
+ * Reckon's own answer, where it gives them, says where it is filed now.
+ */
+async function notSentAsItStands(ctx: Ctx, bill: BillWithLines, attempt: PostAttempt, txn: Parameters<typeof recordPosted>[1]["txn"]): Promise<string | null> {
+  const changedSince = attempt.sent_fingerprint !== null && attempt.sent_fingerprint !== sentFingerprint(bill);
+  const docType = txn.type ? (txn.type === "VendorCredit" ? "credit" : "bill") : (attempt.sent_doc_type ?? bill.doc_type);
+  const supplierListId = txn.vendor?.listId || attempt.sent_supplier_list_id || bill.supplier_list_id;
+  const refNumber = txn.refNumber?.trim() || attempt.sent_ref_number || bill.ref_number;
+  const sent = { supplierName: txn.vendor?.fullName?.trim() || null, supplierListId, refNumber, docType, totalCents: txn.total, changedSince } as const;
+  // nothing to say for a bill that went in as it stands: no need to look the suppliers up
+  if (earlierSendNote(bill, sent, null) === null) return null;
+  let suppliers: RefData["suppliers"] = [];
+  try {
+    suppliers = (await ctx.repo.getRefData({ includeInactive: true })).suppliers;
+  } catch (e) {
+    console.error("recordPosted: the supplier list could not be read for the note; it is written without the names", e instanceof Error ? e.message : e);
+  }
+  const nameOf = (id: string | null) => (id ? (suppliers.find((s) => s.list_id === id)?.name ?? null) : null);
+  return earlierSendNote(bill, { ...sent, supplierName: sent.supplierName ?? nameOf(supplierListId) }, nameOf(bill.supplier_list_id));
 }
 
 /**
@@ -515,6 +569,7 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
         continue;
       }
       if (before) {
+        // (recordPosted says where Reckon has it and what to do there: see notSentAsItStands)
         const was = before.txn.refNumber?.trim() || before.attempt.sent_ref_number || "the one it had then";
         await recordPosted(ctx, {
           billId: bill.id,
@@ -524,7 +579,6 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
           actorId: actor.id,
           event: "reconciled",
           detail: `Found in Reckon from an earlier send, under Ref No. ${was}, so it was not sent again.`,
-          note: `This ${docWord(bill)} went into Reckon on an earlier send, as Ref No. ${was}, before it was changed here, so it was not sent again. Reckon has it as it was first sent: open it in Reckon and make the same changes there.`,
         });
         held.delete(bill.id);
         notes.delete(key(bill.id)); // the bill's own reason says it
@@ -596,6 +650,7 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
           sent_supplier_list_id: bill.supplier_list_id,
           sent_ref_number: (bill.ref_number ?? "").trim() || null,
           sent_doc_type: bill.doc_type,
+          sent_fingerprint: sentFingerprint(bill),
         });
         unsent.set(attempt.id, attempt);
         let request: XmlNode;

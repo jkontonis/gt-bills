@@ -30,6 +30,7 @@ import type {
   SaveSupplierSettingsBody,
 } from "@/lib/api/types";
 import { NotApprovable, Refusal, type RefusalKind } from "@/lib/bills/service";
+import { MAX_TICK_KEY_LENGTH } from "@/lib/bills/ticks";
 import { isIsoDate } from "@/lib/dates";
 import { ReaderError } from "@/lib/extract/types";
 import { BillNotEditableError, NotFoundError, RepoInputError, StaleVersionError, isUuid } from "@/lib/repo";
@@ -426,7 +427,7 @@ export const approveBody: z.ZodType<ApproveBody> = z.object({
   version,
   patch: billPatch,
   lines: billLines.optional(),
-  acknowledged: z.array(z.string().max(100)).max(100),
+  acknowledged: z.array(z.string().max(MAX_TICK_KEY_LENGTH)).max(100),
 });
 
 /** POST /api/bills/[id]/discard. The reason is optional: a bill can be thrown out without saying why. */

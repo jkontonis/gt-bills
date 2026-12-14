@@ -168,8 +168,8 @@ export interface Repo {
   // --- sending to Reckon ----------------------------------------------------------------------------------------------
   /** Records a send attempt. `sent_supplier_list_id`, `sent_ref_number` and `sent_doc_type` say what the bill was sent as. */
   createAttempt(
-    a: Omit<PostAttempt, "id" | "started_at" | "resolved_at" | "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type"> &
-      Partial<Pick<PostAttempt, "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type">>,
+    a: Omit<PostAttempt, "id" | "started_at" | "resolved_at" | "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type" | "sent_fingerprint"> &
+      Partial<Pick<PostAttempt, "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type" | "sent_fingerprint">>,
   ): Promise<PostAttempt>;
   updateAttempt(
     id: string,

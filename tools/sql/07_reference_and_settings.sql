@@ -177,6 +177,9 @@ begin
   perform gt_test.same(gt_test.state_of($q$insert into public.documents (storage_path, file_name, content_type, size_bytes, sha256) values ('2026/12/other.pdf', 'again.pdf', 'application/pdf', 12345, 'abc123')$q$), '00000', 'the same file contents can be recorded twice (the app decides what to do about it)');
   perform gt_test.same(gt_test.state_of($q$update public.post_attempts set outcome = 'maybe'$q$), '23514', 'an unknown attempt outcome is refused');
   perform gt_test.same(gt_test.state_of($q$update public.post_attempts set outcome = 'unknown'$q$), '00000', 'an attempt can be marked unknown');
+  perform gt_test.same(gt_test.state_of($q$update public.post_attempts set sent_fingerprint = 'not a digest'$q$), '23514', 'the digest of what an attempt sent has to be a SHA-256 in hex');
+  perform gt_test.same(gt_test.state_of($q$update public.post_attempts set sent_fingerprint = 'a3f1c2d4e5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'$q$), '00000', 'the digest of what an attempt sent can be kept');
+  perform gt_test.same(gt_test.state_of($q$update public.post_attempts set sent_fingerprint = null$q$), '00000', 'and left out, for an attempt from before it was kept');
   perform gt_test.same(gt_test.state_of($q$insert into public.post_attempts (bill_id, batch_id, marker, outcome) values ('99999999-9999-4999-8999-999999999999', 'b', 'm', 'sending')$q$), '23503', 'an attempt cannot point at a bill that does not exist');
   perform gt_test.same(gt_test.state_of($q$insert into public.reckon_log (purpose) values ('gossip')$q$), '23514', 'an unknown log purpose is refused');
   perform gt_test.same(gt_test.state_of($q$insert into public.reckon_log (purpose, request_xml, response_xml, duration_ms) values ('poll', null, null, null)$q$), '00000', 'a log entry needs only a purpose');

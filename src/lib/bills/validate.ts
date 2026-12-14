@@ -18,7 +18,7 @@ import { sameBusinessName } from "@/lib/text";
 import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierSettings } from "@/lib/types";
 import { figuresRead, gstFreeLinesOnDocument, gstFreeOnDocument, readingBearsOut, readingMismatch, type FiguresRead, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
-import { tickKey, warningKey } from "./ticks";
+import { DUPLICATE_IN_APP, inAppDuplicateKey, tickKey, warningKey } from "./ticks";
 
 /** What the errors are worked out from: the bill itself, the lists copied from Reckon and the settings. */
 export interface BillCheckContext {
@@ -906,21 +906,31 @@ function readingWarning(off: ReadingMismatch | "unreadable", total: number, gst:
  */
 export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[] {
   const { errors, warnings } = inspect(bill, ctx);
-  return [...errors, ...warnings.map((w) => ({ ...w, key: warningKey(w, warningFacts(w, bill, ctx)) }))];
+  return [...errors, ...warnings.map((w) => ({ ...w, key: keyOf(w, bill, ctx) }))];
+}
+
+/**
+ * The key of a warning (lib/bills/ticks). A possible duplicate is about the other documents it points at, whichever
+ * state each of them is in today, and a tick recorded on the bill for those documents and perhaps more still counts
+ * (inAppDuplicateKey). Every other warning: warningFacts.
+ */
+function keyOf(warning: Issue, bill: BillWithLines, ctx: ValidateContext): string {
+  if (warning.code === DUPLICATE_IN_APP) {
+    const { exact, alike } = likelyDuplicates(bill, ctx.duplicates);
+    const ids = [...exact, ...alike].map((d) => d.id);
+    return inAppDuplicateKey(ids, bill.acknowledged_warnings, warningKey(warning, [...ids].sort().join(",")));
+  }
+  return warningKey(warning, warningFacts(warning, bill));
 }
 
 /**
  * What a warning is about, for its key (lib/bills/ticks), where the sentence itself is not the right measure: facts
  * that stay the same while the warning is the same warning and change when it has become another one.
- *   * A possible duplicate is about the other bills it points at, whichever state each of them is in today.
  *   * An old invoice date is about the date, not about how many days ago that was this morning.
+ *   * (A possible duplicate: keyOf.)
  * Every other warning is told apart by how it reads (undefined here), so a warning whose figures changed is a new one.
  */
-function warningFacts(warning: Issue, bill: BillWithLines, ctx: ValidateContext): string | undefined {
-  if (warning.code === "duplicate_in_app") {
-    const { exact, alike } = likelyDuplicates(bill, ctx.duplicates);
-    return [...exact, ...alike].map((d) => d.id).sort().join(",");
-  }
+function warningFacts(warning: Issue, bill: BillWithLines): string | undefined {
   if (warning.code === "invoice_date_old") return String(bill.invoice_date ?? "");
   return undefined;
 }

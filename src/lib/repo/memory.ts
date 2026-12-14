@@ -468,6 +468,7 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
         sent_supplier_list_id: a.sent_supplier_list_id ?? null,
         sent_ref_number: a.sent_ref_number ?? null,
         sent_doc_type: a.sent_doc_type ?? null,
+        sent_fingerprint: a.sent_fingerprint ?? null,
         started_at: now(),
         resolved_at: null,
       };
