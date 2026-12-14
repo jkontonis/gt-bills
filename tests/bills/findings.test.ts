@@ -627,9 +627,12 @@ describe("BD-7: rounding slack does not make a small GST-free line taxable", () 
     const b = saved(deriveBill(reading, deriveCtx("lines", { rules: learnt })));
     expect(b.lines.slice(0, 40).every((l) => l.amount_ex_cents === 5550 && l.gst_cents === 555 && l.tax_code === "NCG")).toBe(true);
     expect([b.lines[40].amount_ex_cents, b.lines[40].gst_cents, b.lines[40].tax_code]).toEqual([150, 0, "NCF"]);
-    // Changed in the repair of M-4: the remembered line codes the deposit GST-free, but the document does not mark it
-    // GST-free (the reader left every line unmarked), and a remembered line is only one person's earlier tick. So the
-    // reviewer is shown the line and its amount, as on the summary of the same document, and ticks it.
+    // Changed again in the second repair round (LINES-GSTFREE). The remembered line codes the deposit GST-free; the
+    // document does not mark it (the reader left every line unmarked), but a person coded that line GST-free on a bill
+    // they approved, and the checks are given the supplier's remembered lines as the review screen's are: nothing to
+    // ask. Asked without them, the deposit is GST-free only because the GST does not cover it, and the reviewer is shown
+    // the line and its amount, as on the summary of the same document.
+    expect(check(b, { supplierSettings: supplierSettings({ line_mode: "lines" }), rules: learnt })).toEqual([]);
     const issues = check(b);
     expect(codes(issues)).toEqual(["warning:gst_free_part_unexplained"]);
     expect(issues[0].message).toContain("Line 41 (Container deposit (GST-free)), $1.50, is treated as GST-free");

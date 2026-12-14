@@ -23,11 +23,11 @@ import { isCents } from "@/lib/money";
 import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPatch } from "@/lib/repo";
 import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
 import { deriveLines, figuresRead, summaryLinesAfterCorrection, type FiguresRead } from "./derive";
-import { billsToCheckAgainst } from "./duplicates";
+import { billsToCheckAgainst, reckonLandings } from "./duplicates";
 import { aliasFromBill, defaultsFromBill, rulesFromBill, type SupplierDefaults } from "./learn";
 import { duplicateInReckonIssue } from "./posting";
 import { matchSupplier, ownBusinessFrom } from "./supplierMatch";
-import { reckonDuplicateStands, tickKey, tickedCodes, unticked as untickedWarnings } from "./ticks";
+import { DUPLICATE_IN_APP, inAppDuplicateKey, reckonDuplicateStands, tickCode, tickKey, tickedCodes, unticked as untickedWarnings } from "./ticks";
 import { canApprove, likelyDuplicates, validateBill } from "./validate";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -130,12 +130,14 @@ async function mustGetBill(ctx: Ctx, id: string): Promise<BillWithLines> {
 /** Runs every check on the bill as it is stored right now. Nothing is remembered between calls. */
 async function check(ctx: Ctx, bill: BillWithLines) {
   const { repo } = ctx;
-  const [refData, settings, supplierSettings, others] = await Promise.all([
+  const [refData, settings, supplierSettings, others, rules] = await Promise.all([
     repo.getRefData({ includeInactive: true }), // inactive entries included, so "inactive" can be told from "unknown"
     repo.getSettings(),
     bill.supplier_list_id ? repo.getSupplierSettings(bill.supplier_list_id) : Promise.resolve(null),
     // the supplier's same-numbered and recent bills, so the same invoice under a reworked Ref No. is noticed too
     billsToCheckAgainst(ctx, bill),
+    // how a person coded this supplier's lines before, so a line coded GST-free that way is not put to them again
+    bill.supplier_list_id ? repo.listLineRules(bill.supplier_list_id) : Promise.resolve([]),
   ]);
   const issues = validateBill(bill, {
     refData,
@@ -144,6 +146,9 @@ async function check(ctx: Ctx, bill: BillWithLines) {
     duplicates: others,
     today: melbourneToday(ctx.now()),
     businessName: ownBusinessFrom(ctx.env).businessName ?? undefined,
+    rules,
+    // what is known of the supplier's bills in Reckon for another total, for the warning that Reckon may work the GST out
+    landings: await reckonLandings(ctx, bill, others),
   });
   // What the screen lists as "other documents like this one" is exactly what the warning is about, no more.
   const { exact, alike } = likelyDuplicates(bill, others);
@@ -666,10 +671,19 @@ async function approveSaved(ctx: Ctx, before: BillWithLines, saved: BillWithLine
   // possible duplicates still counts while the warning points at some of those and no others (lib/bills/ticks
   // inAppDuplicateKey), as it does when the bill is sent. (The save on the way here has cleared the ticks recorded.)
   const asked = (Array.isArray(body.acknowledged) ? body.acknowledged : []).filter((key): key is string => typeof key === "string");
-  const { issues } = await check(ctx, { ...bill, acknowledged_warnings: asked });
-  const present = new Set(issues.filter((i) => i.level === "warning").map(tickKey));
-  const ticked = Array.from(new Set(asked.filter((key) => present.has(key))));
-  if (!canApprove(issues, ticked)) throw new NotApprovable(issues, bill, ticked);
+  const checked = await check(ctx, { ...bill, acknowledged_warnings: asked });
+  const present = new Set(checked.issues.filter((i) => i.level === "warning").map(tickKey));
+  const given = Array.from(new Set(asked.filter((key) => present.has(key))));
+  if (!canApprove(checked.issues, given)) throw new NotApprovable(checked.issues, bill, given);
+
+  // A tick for "another document like this one" is recorded for the documents the warning points at now, and no
+  // others. The key sent may name more (the screen was loaded while a copy since thrown out was still there, or the
+  // request was made by hand); were that key kept, a document it names that is not a copy today would be passed
+  // without a word on the day its Ref No. is changed to this one. (Second repair round, R8-CRAFTED.)
+  const nowKey = inAppDuplicateKey(checked.duplicates.map((d) => d.id), []);
+  const recorded = (key: string) => (tickCode(key) === DUPLICATE_IN_APP ? nowKey : key);
+  const ticked = Array.from(new Set(given.map(recorded)));
+  const issues = checked.issues.map((i) => (i.code === DUPLICATE_IN_APP && i.key !== undefined && given.includes(i.key) ? { ...i, key: nowKey } : i));
 
   if (ticked.length) bill = await repo.saveBill(bill.id, bill.version, { acknowledged_warnings: ticked });
   const moved = await repo.transitionBill(bill.id, ["needs_review"], "approved", {

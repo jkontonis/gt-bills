@@ -49,7 +49,7 @@ const LINE_FIELDS = {
   amount: number("The line's own amount in dollars, from its amount column. Null when not shown."),
   amount_includes_gst: flag("Whether that printed line amount includes GST. Null when the document does not make it clear."),
   gst_amount: number("GST in dollars for this line, only when the document prints it for the line. Otherwise null."),
-  gst_treatment: choice(["taxable", "gst_free", "unknown"], "taxable: the document shows GST applies to the line. gst_free: the document marks it GST-free. unknown: the document does not say for this line."),
+  gst_treatment: choice(["taxable", "gst_free", "unknown"], "taxable: the document shows GST applies to the line. gst_free: the document marks it GST-free, or leaves it unmarked where the legend marks only the lines that carry GST. unknown: the document does not say for this line."),
 };
 
 const INVOICE_FIELDS = {

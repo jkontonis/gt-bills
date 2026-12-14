@@ -208,6 +208,73 @@ describe("M-4 through the routes: what a summary bill codes GST-free", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The second repair round (LINES-GSTFREE): a line-by-line supplier of whole birds (GST-free) and cartons (taxable)
+// whose invoices mark only the cartons. The birds are asked about once; from then on they are remembered as GST-free
+// and the weekly invoice, whatever its amounts, has nothing to tick. A balance brought forward is asked about each time.
+// ---------------------------------------------------------------------------------------------------------------------
+describe("LINES-GSTFREE through the routes: the weekly poultry invoice", () => {
+  const weekly = (invoiceNumber: string, birds: number, cartons: number, first = "Whole birds size 16") =>
+    hazeldene({
+      invoice_number: invoiceNumber,
+      subtotal_ex_gst: birds + cartons,
+      gst_total: cartons / 10,
+      total_inc_gst: birds + cartons + cartons / 10,
+      lines: [exLine({ description: first, amount: birds, amount_includes_gst: false }), exLine({ description: "Cartons 20kg", amount: cartons, amount_includes_gst: false, gst_treatment: "taxable" })],
+    });
+
+  it("asks about the birds on the first invoice only; the next weeks' go through with nothing to tick", async () => {
+    await codeHazeldene(h.world.repo, { line_mode: "lines" });
+    const first = await open(weekly("W-1", 4000, 200));
+    expect(money(first)).toEqual([
+      [400000, 0, "NCF"],
+      [20000, 2000, "NCG"],
+    ]);
+    expect(first.issues?.[0].message).toContain("Line 1 (Whole birds size 16), $4,000.00, is treated as GST-free because the GST ($20.00) only covers $200.00.");
+    await approvedOnlyOnceTicked(first, ["warning:gst_free_part_unexplained"]);
+
+    for (const [number, birds, cartons, description] of [
+      ["W-2", 3650.4, 310, "Whole birds size 16"],
+      ["W-3", 5120, 90, "WHOLE BIRDS SIZE 14"],
+    ] as const) {
+      const next = await open(weekly(number, birds, cartons, description));
+      expect(next.bill.lines.map((l) => l.tax_code), number).toEqual(["NCF", "NCG"]);
+      expect(next.issues, number).toEqual([]);
+      const yes = await approve(next.bill.id, next.bill.version, []);
+      expect(yes.status, number).toBe(200);
+    }
+  });
+
+  it("with the supplier's usual tax code set to GST-free, even the first invoice has nothing to tick", async () => {
+    await codeHazeldene(h.world.repo, { line_mode: "lines", default_tax_code: "NCF" });
+    const first = await open(weekly("W-D", 4000, 200));
+    expect(money(first)).toEqual([
+      [400000, 0, "NCF"],
+      [20000, 2000, "NCG"],
+    ]);
+    expect(first.issues).toEqual([]);
+  });
+
+  it("a balance brought forward ticked once is asked about again the next month", async () => {
+    await codeHazeldene(h.world.repo, { line_mode: "lines" });
+    const usage = exLine({ description: "Usage and supply", amount: 300, gst_treatment: "taxable", amount_includes_gst: false });
+    const month = (invoiceNumber: string, owing: number) =>
+      hazeldene({ invoice_number: invoiceNumber, subtotal_ex_gst: null, gst_total: 30, total_inc_gst: owing + 330, lines: [exLine({ description: "Balance brought forward", amount: owing }), usage] });
+    const october = await open(month("B-10", 500));
+    await approvedOnlyOnceTicked(october, ["warning:gst_free_part_unexplained"]);
+    // what that approval taught: the line is remembered, GST-free
+    expect((await h.world.repo.listLineRules(october.bill.supplier_list_id!)).some((r) => r.match_text === "balance brought forward" && r.tax_code === "NCF")).toBe(true);
+
+    const november = await open(month("B-11", 730));
+    expect(money(november)).toEqual([
+      [73000, 0, "NCF"],
+      [30000, 3000, "NCG"],
+    ]);
+    expect(november.issues?.[0].message).toContain("Line 1 (Balance brought forward), $730.00, is treated as GST-free because the GST ($30.00) only covers $300.00.");
+    await approvedOnlyOnceTicked(november, ["warning:gst_free_part_unexplained"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The repair round: the "Not read from the document" marks under the totals, on a bill as the page first shows it.
 // The page sends the bill without its reading (forTheBrowser); the marks used to be worked out from that reading and so
 // never showed until a save brought an API answer, and went again on the next refresh.

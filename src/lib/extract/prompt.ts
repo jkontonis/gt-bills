@@ -81,6 +81,7 @@ Australian GST is 10% of the price before GST (one eleventh of a price that incl
 - taxable: the document shows GST on the line. A GST amount or 10% in the line's GST or tax column, a tax code such as GST, G, S or 10%, or a mark (often an asterisk) that the legend says means "includes GST" or "taxable supply".
 - gst_free: the document shows there is no GST on the line. 0.00 or 0% in its GST column, a blank in that column beside lines that do carry GST, a tax code such as FRE, F, "GST Free", N-T, EXEMPT or 0%, or a mark that the legend says means GST-free.
 - Read the legend before deciding what a mark means. On some invoices the asterisk marks the taxable lines, on others the GST-free ones.
+- When the legend gives a mark only to the lines that carry GST (for example "* includes GST", "* taxable supply" or "T = taxable"), and some lines carry that mark, the legend is saying that the lines without it carry no GST: those lines are gst_free. This holds only for charge rows (section 7) and only when the legend says what the mark means; a mark with no legend decides nothing.
 - With no markings line by line, the totals can settle every line at once: a GST total printed as 0.00, or wording such as "no GST has been charged", makes every line gst_free; a GST total that is one tenth of the ex-GST subtotal (to within a few cents) makes every line taxable.
 - Otherwise unknown. Do not decide from what the goods are; "it is food, so it must be GST-free" is a guess.
 - gst_amount is filled only when the document prints a GST figure for that line.

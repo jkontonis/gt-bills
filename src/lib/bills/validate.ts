@@ -18,6 +18,7 @@ import { sameBusinessName } from "@/lib/text";
 import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierLineRule, SupplierSettings } from "@/lib/types";
 import { figuresRead, gstFreeLinesOnDocument, gstFreeOnDocument, readingBearsOut, readingMismatch, rememberedLine, type FiguresRead, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
+import { checkItems } from "./inReckon";
 import { DUPLICATE_IN_APP, inAppDuplicateKey, tickKey, warningKey } from "./ticks";
 
 /** What the errors are worked out from: the bill itself, the lists copied from Reckon and the settings. */
@@ -42,6 +43,24 @@ export interface ValidateContext extends BillCheckContext {
    * Left out, no line counts as coded that way.
    */
   rules?: readonly SupplierLineRule[];
+  /**
+   * What is known of the supplier's bills among `duplicates` that went into Reckon for a total other than their own
+   * (lib/bills/duplicates reckonLandings): it tells a difference the supplier's tax code could have made from one that
+   * has another cause (see landedDifferently). Left out, every such bill whose note is still open counts.
+   */
+  landings?: ReckonLandings;
+}
+
+/** See ValidateContext.landings. */
+export interface ReckonLandings {
+  /** The lines of those bills, by bill id: a difference their accounts' default tax codes explain is not the supplier's. */
+  lines: ReadonlyMap<string, readonly BillLine[]>;
+  /**
+   * When a person marked each of those bills "Checked in Reckon" on the note that Reckon had worked the GST out
+   * itself, by bill id (an ISO time). Such a bill, and any of the supplier's bills sent before it was checked, no
+   * longer count: staff have looked at the supplier in Reckon since.
+   */
+  checkedAt: ReadonlyMap<string, string>;
 }
 
 /** Reckon's limit for a bill's Ref No. (qbXML RefNumber). */
@@ -405,7 +424,7 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
 
   // --- lines ------------------------------------------------------------------------------------------------------
   let amountsOk = true;
-  const recalculated = recalculatedBy(lines, ctx, landedDifferently(bill, ctx.duplicates));
+  const recalculated = recalculatedBy(lines, ctx, landedDifferently(bill, ctx));
   if (lines.length === 0) {
     errors.push(error("no_lines", `This ${docWord} has no lines. Add at least one line.`));
   }
@@ -504,7 +523,7 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
                 : `If it does that here, this line will land in Reckon with GST of ${formatMoney(own.gst)}. The ${docWord}'s total (${formatMoney(billTotal)}) and GST (${formatMoney(billGst)}) stay the same.`;
           const stop = own.account
             ? "To stop this, remove the default tax code from that account in Reckon, then refresh the lists in Settings."
-            : "If the supplier has a tax code of its own in Reckon, removing it stops this.";
+            : "If the supplier has a tax code of its own in Reckon, that is the likely cause: whoever looks after Reckon can check the supplier there.";
           warnings.push(
             warning(
               "gst_override_may_be_ignored",
@@ -772,19 +791,69 @@ function recalculatedBy(
 }
 
 /**
- * The latest of the supplier's other bills that went into Reckon with a total other than the one sent: the evidence
- * that Reckon works the GST out again for this supplier (see recalculatedBy). `others` is what validateBill is given
- * as `duplicates`, which holds the supplier's recent bills. Null when there is none.
+ * The supplier's bills among `others` that went into Reckon for a total other than their own and still say so in an
+ * open note recorded because Reckon worked the GST out itself (`open`), and those whose note about that a person has
+ * marked "Checked in Reckon" (`checked`). Newest sent first. lib/bills/duplicates reckonLandings asks this to know
+ * what to look up; landedDifferently decides with what it found.
+ *
+ * Only a note that is exactly the one recorded for Reckon's own GST (inReckon checkItems "totals") counts as open:
+ * not a bill that went in on an earlier send before it was changed here (a send written off and made again: the
+ * difference is that change), and not a bill Reckon holds twice.
  */
-function landedDifferently(bill: Pick<Bill, "id" | "supplier_list_id">, others: readonly Bill[]): Bill | null {
-  if (!bill.supplier_list_id) return null;
-  let latest: Bill | null = null;
+export function reckonLandingCandidates(bill: Pick<Bill, "id" | "supplier_list_id">, others: readonly Bill[]): { open: Bill[]; checked: Bill[] } {
+  const open: Bill[] = [];
+  const checked: Bill[] = [];
+  if (!bill.supplier_list_id) return { open, checked };
   for (const b of others) {
     if (b.id === bill.id || b.supplier_list_id !== bill.supplier_list_id || b.status !== "posted") continue;
     if (!isCents(b.reckon_total_cents) || !isCents(b.total_cents) || b.reckon_total_cents === b.total_cents) continue;
-    if (latest === null || (b.posted_at ?? "") > (latest.posted_at ?? "")) latest = b;
+    if (typeof b.post_error !== "string" || b.post_error === "") checked.push(b);
+    else if (checkItems(b).some((item) => item.kind === "totals")) open.push(b);
   }
-  return latest;
+  const newestFirst = (a: Bill, b: Bill) => ((b.posted_at ?? "") > (a.posted_at ?? "") ? 1 : (b.posted_at ?? "") < (a.posted_at ?? "") ? -1 : 0);
+  return { open: open.sort(newestFirst), checked: checked.sort(newestFirst) };
+}
+
+/**
+ * The latest of the supplier's other bills that went into Reckon with a total other than the one sent, where the
+ * supplier's own tax code in Reckon is the likely cause: the evidence that Reckon works the GST out again for this
+ * supplier (see recalculatedBy). `ctx.duplicates` holds the supplier's recent bills. Null when there is none. A bill
+ * does not count:
+ *   * when it is not among reckonLandingCandidates' `open`: its difference came from a change made here after an
+ *     earlier send, or a person has marked it "Checked in Reckon";
+ *   * when the default tax codes of its lines' accounts explain the difference to the cent (`ctx.landings.lines`);
+ *   * when it was sent before a person last marked one of the supplier's such bills "Checked in Reckon"
+ *     (`ctx.landings.checkedAt`), not counting a bill whose difference its accounts explain.
+ */
+function landedDifferently(bill: Pick<Bill, "id" | "supplier_list_id">, ctx: ValidateContext): Bill | null {
+  const { open, checked } = reckonLandingCandidates(bill, ctx.duplicates);
+  const known = ctx.landings;
+  const byAccounts = (b: Bill) => {
+    const lines = known?.lines.get(b.id);
+    return lines !== undefined && explainedByAccounts(b, lines, ctx);
+  };
+  let lastChecked = "";
+  for (const b of checked) {
+    const at = known?.checkedAt.get(b.id);
+    if (at && at > lastChecked && !byAccounts(b)) lastChecked = at;
+  }
+  for (const b of open) {
+    if (lastChecked && (b.posted_at ?? "") <= lastChecked) continue;
+    if (byAccounts(b)) continue;
+    return b;
+  }
+  return null;
+}
+
+/**
+ * True when Reckon's total for a bill is exactly what the default tax codes of its lines' accounts make of it: Reckon
+ * worked the GST out on those lines (recalculatedBy, the account part) and nothing else changed. Amounts sent
+ * including GST keep their total, so there the accounts explain no difference in totals.
+ */
+function explainedByAccounts(b: Bill, lines: readonly BillLine[], ctx: BillCheckContext): boolean {
+  if (ctx.settings.amounts_mode === "gross" || !isCents(b.total_cents) || !isCents(b.reckon_total_cents)) return false;
+  const { shift } = recalculatedBy(lines, ctx, null);
+  return shift !== 0 && b.total_cents + shift === b.reckon_total_cents;
 }
 
 function documentFigures(bill: Bill): FiguresRead | null {
@@ -832,6 +901,31 @@ function gstFreeLinesNotMarked(
     else out.push(line);
   }
   return out;
+}
+
+/**
+ * Words that mark a line as money carried over from earlier invoices rather than something supplied on this one:
+ * "Balance brought forward", "Bal b/f", "Previous balance", "Overdue amount", "Arrears". Such a line does not belong
+ * on the bill at all, however it was coded before.
+ */
+const EARLIER_BALANCE =
+  /\b(?:balance|bal)\b.*(?:\b(?:brought|carried|forward|fwd|owing|outstanding|overdue|previous)\b|\b[bc]\/f\b)|\b(?:previous|prior|opening|overdue|outstanding|unpaid)\b.*\b(?:balance|invoices?|amount|account)\b|\barrears\b/i;
+
+/**
+ * True when a person stands behind a GST-free line's tax code, so that it is not GST-free only because the sums need
+ * it (see the lines-mode gst_free_part_unexplained above):
+ *   * this supplier's remembered line for its description, learnt from a line a person approved, has a GST-free code; or
+ *   * the supplier's usual tax code is GST-free (chosen on the supplier's page, or taught by an approved bill), which is
+ *     what a line the document says nothing about takes.
+ * Never for a line that reads as a balance carried over from an earlier invoice: that is what the warning is for.
+ */
+function codedGstFreeByAPerson(line: BillLine, bill: Bill, ctx: ValidateContext): boolean {
+  const description = typeof line.description === "string" ? line.description : "";
+  if (EARLIER_BALANCE.test(description)) return false;
+  const gstFree = (code: string | null | undefined) => !!code?.trim() && rateFor(code, ctx.refData.taxCodes) === 0;
+  const supplier = ctx.supplierSettings && ctx.supplierSettings.supplier_list_id === bill.supplier_list_id ? ctx.supplierSettings : null;
+  if (gstFree(supplier?.default_tax_code)) return true;
+  return gstFree(rememberedLine(ctx.rules ?? [], bill.supplier_list_id, description)?.tax_code);
 }
 
 /** "a", "a and b", "a; b and c" (with `between` as the separator before the last two). */

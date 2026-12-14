@@ -9,17 +9,25 @@
  * settings.reckon_uses_supplier_tax_code) and says what the bill would come to.
  */
 import { describe, expect, it } from "vitest";
-import { canApprove, validateBill, type ValidateContext } from "@/lib/bills/validate";
-import type { BillLine, BillWithLines, Issue } from "@/lib/types";
+import { EARLIER_SEND, heldTwiceMessage, totalMismatchMessage } from "@/lib/bills/inReckon";
+import { canApprove, validateBill, type ReckonLandings, type ValidateContext } from "@/lib/bills/validate";
+import type { Bill, BillLine, BillWithLines, Issue } from "@/lib/types";
 import { ACC_POULTRY, ACC_TAXED, ITEM_CARTON, TODAY, bill, billLine, readingOf, refData, settings, ticksFor } from "./helpers";
 
 const CODE = "gst_override_may_be_ignored";
 const bySupplier = settings({ reckon_uses_supplier_tax_code: true });
+/** A bill of the supplier in Reckon with Reckon's total, carrying the note the send left on it when the totals differ. */
+function landed(over: Partial<BillWithLines> & { total_cents: number; reckon_total_cents: number }): BillWithLines {
+  const b = bill({ status: "posted", invoice_number: over.ref_number ?? null, ...over });
+  return { ...b, post_error: over.post_error !== undefined ? over.post_error : totalMismatchMessage(b, b.reckon_total_cents!) };
+}
 /**
  * An earlier bill from the same supplier that went into Reckon for $110.01 when $110.00 was sent: what tells the app
  * that Reckon works this supplier's GST out again (changed in the repair of M-2: the setting alone no longer warns).
+ * Changed in the second repair round (R3-EVIDENCE): it carries the note the send left on it, which nobody has marked
+ * "Checked in Reckon" yet. A bill with no note open is no longer counted.
  */
-const landedOut = bill({ id: "earlier-bill", status: "posted", ref_number: "INV-0990", invoice_number: "INV-0990", total_cents: 11000, reckon_total_cents: 11001, posted_at: "2026-11-02T01:00:00.000Z" });
+const landedOut = landed({ id: "earlier-bill", ref_number: "INV-0990", invoice_number: "INV-0990", total_cents: 11000, reckon_total_cents: 11001, posted_at: "2026-11-02T01:00:00.000Z" });
 const onRecord: Partial<ValidateContext> = { settings: bySupplier, duplicates: [landedOut] };
 
 function check(b: BillWithLines, over: Partial<ValidateContext> = {}): Issue[] {
@@ -61,7 +69,9 @@ describe("M-2: a bill Reckon would land with a different total is warned about b
         "Reckon is set to use supplier tax codes, and for a supplier that has a tax code of its own it ignores the GST it is given and works it out itself. " +
         "That looks to be happening with this supplier: an earlier bill from them (Ref No. INV-0990) went into Reckon with a total of $110.01, not the $110.00 sent. " +
         "If it does that here, this bill will land in Reckon with a total of $11.06 and GST of $1.01, not the $11.05 and $1.00 shown here. " +
-        "If the supplier has a tax code of its own in Reckon, removing it stops this. " +
+        // changed in the second repair round (R3-EVIDENCE): an earlier bill's total says the supplier's tax code is the
+        // likely cause, not that it is the cause
+        "If the supplier has a tax code of its own in Reckon, that is the likely cause: whoever looks after Reckon can check the supplier there. " +
         "Or tick this to send it as it is: the app compares the total Reckon comes back with, and will ask you to check the bill in Reckon if it is different.",
     );
     // it has to be ticked: nobody sends this bill without having been told
@@ -169,7 +179,7 @@ describe("M-2: a bill Reckon would land with a different total is warned about b
     ];
     for (const [what, over] of others) expect(check(b, { settings: bySupplier, duplicates: [{ ...landedOut, ...over }] }), what).toEqual([]);
     // the latest one is named
-    const later = { ...landedOut, id: "later-bill", ref_number: "INV-0995", invoice_number: "INV-0995", total_cents: 22000, reckon_total_cents: 21999, posted_at: "2026-12-01T01:00:00.000Z" };
+    const later = landed({ id: "later-bill", ref_number: "INV-0995", invoice_number: "INV-0995", total_cents: 22000, reckon_total_cents: 21999, posted_at: "2026-12-01T01:00:00.000Z" });
     const issues = check(b, { settings: bySupplier, duplicates: [landedOut, later] });
     expect(issues[0].message).toContain("an earlier bill from them (Ref No. INV-0995) went into Reckon with a total of $219.99, not the $220.00 sent.");
   });
@@ -177,5 +187,75 @@ describe("M-2: a bill Reckon would land with a different total is warned about b
   it("leaves a GST that is plainly wrong for its tax code to the error that already stops the bill", () => {
     const issues = check(billOf([{ amount_ex_cents: 10000, gst_cents: 500 }]), onRecord);
     expect(issues.map((i) => `${i.level}:${i.code}`)).toEqual(["error:line_gst_mismatch"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Second repair round, R3-EVIDENCE: an earlier bill whose total in Reckon differs is evidence about the supplier only
+// when nothing else explains the difference and nobody has looked at it in Reckon since.
+describe("R3-EVIDENCE: which earlier bills count as evidence that Reckon works this supplier's GST out itself", () => {
+  const b = billOf([{ ...centMoved, account_list_id: ACC_POULTRY }]);
+  const noLandings: ReckonLandings = { lines: new Map(), checkedAt: new Map() };
+  const warnedAbout = (duplicates: Bill[], landings: ReckonLandings = noLandings) =>
+    check(b, { settings: bySupplier, duplicates, landings }).map((i) => /\(Ref No\. ([^)]*)\) went into Reckon/.exec(i.message)?.[1] ?? i.code);
+
+  it("the earlier bill as it was sent counts, with or without what was looked up about it", () => {
+    expect(warnedAbout([landedOut])).toEqual(["INV-0990"]);
+    expect(check(b, { settings: bySupplier, duplicates: [landedOut] }).map((i) => i.code)).toEqual([CODE]);
+  });
+
+  it("a bill that went in on an earlier send, before it was changed here, does not count: the change is the difference", () => {
+    const resent = landed({
+      id: "resent-bill",
+      ref_number: "INV-0991",
+      total_cents: 22000,
+      reckon_total_cents: 11000,
+      posted_at: "2026-11-05T01:00:00.000Z",
+      post_error: `This bill ${EARLIER_SEND}, before it was changed here, so it was not sent again. Open it in Reckon and make the same changes there, so that it matches this bill.`,
+    });
+    expect(warnedAbout([resent])).toEqual([]);
+    // nor one Reckon holds twice
+    const twice = landed({ id: "twice-bill", ref_number: "INV-0992", total_cents: 11000, reckon_total_cents: 22000, posted_at: "2026-11-06T01:00:00.000Z" });
+    expect(warnedAbout([{ ...twice, post_error: heldTwiceMessage(twice) }])).toEqual([]);
+    // an older bill whose note is still the totals one is found behind them
+    expect(warnedAbout([resent, landedOut])).toEqual(["INV-0990"]);
+  });
+
+  it("a difference the default tax codes of its accounts explain does not count: that is the account, not the supplier", () => {
+    // $10.05 + $1.00 on Packaging (default tax code NCG: Reckon makes the GST $1.01), and $89.95 + $9.00 on Poultry
+    const lines = [
+      billLine({ id: "e-0", position: 0, description: "Cartons", account_list_id: ACC_TAXED, amount_ex_cents: 1005, gst_cents: 100 }),
+      billLine({ id: "e-1", position: 1, description: "Whole birds", account_list_id: ACC_POULTRY, amount_ex_cents: 8995, gst_cents: 900 }),
+    ];
+    const byAccount: ReckonLandings = { lines: new Map([[landedOut.id, lines]]), checkedAt: new Map() };
+    expect(warnedAbout([landedOut], byAccount)).toEqual([]);
+    // a cent more than the account explains: the supplier is the likely cause again
+    const further = landed({ id: landedOut.id, ref_number: "INV-0990", total_cents: 11000, reckon_total_cents: 11002, posted_at: landedOut.posted_at });
+    expect(warnedAbout([further], byAccount)).toEqual(["INV-0990"]);
+    // the lines on an account with no default tax code explain nothing
+    const plain: ReckonLandings = { lines: new Map([[landedOut.id, lines.map((l) => ({ ...l, account_list_id: ACC_POULTRY }))]]), checkedAt: new Map() };
+    expect(warnedAbout([landedOut], plain)).toEqual(["INV-0990"]);
+    // amounts sent including GST keep their total: nothing there is explained by an account
+    const gross = check(b, { settings: settings({ amounts_mode: "gross", reckon_uses_supplier_tax_code: true }), duplicates: [landedOut], landings: byAccount });
+    expect(gross.map((i) => i.code)).toEqual([]);
+  });
+
+  it("a bill marked Checked in Reckon does not count, nor any sent before it was checked; one sent after does", () => {
+    // INV-0993 went in for a different total and a person has since marked it "Checked in Reckon"
+    const checked = landed({ id: "checked-bill", ref_number: "INV-0993", total_cents: 5500, reckon_total_cents: 5501, posted_at: "2026-11-20T01:00:00.000Z", post_error: null });
+    const checkedOn = (at: string): ReckonLandings => ({ lines: new Map(), checkedAt: new Map([[checked.id, at]]) });
+    expect(warnedAbout([checked])).toEqual([]);
+    expect(warnedAbout([checked], checkedOn("2026-11-25T03:00:00.000Z"))).toEqual([]);
+    // the older bill's note is still open, but it was sent before the supplier was looked at in Reckon
+    expect(warnedAbout([checked, landedOut], checkedOn("2026-11-25T03:00:00.000Z"))).toEqual([]);
+    // without the record of the check it counts as before
+    expect(warnedAbout([checked, landedOut])).toEqual(["INV-0990"]);
+    // a bill that went in after the check, for a different total, counts again
+    const after = landed({ id: "after-bill", ref_number: "INV-0996", total_cents: 3300, reckon_total_cents: 3301, posted_at: "2026-11-26T01:00:00.000Z" });
+    expect(warnedAbout([after, checked, landedOut], checkedOn("2026-11-25T03:00:00.000Z"))).toEqual(["INV-0996"]);
+    // a check of a bill whose difference its accounts explain says nothing about the supplier
+    const accountLines = [billLine({ id: "c-0", position: 0, account_list_id: ACC_TAXED, amount_ex_cents: 1005, gst_cents: 100 }), billLine({ id: "c-1", position: 1, account_list_id: ACC_POULTRY, amount_ex_cents: 4000, gst_cents: 395 })];
+    const explained: ReckonLandings = { lines: new Map([[checked.id, accountLines]]), checkedAt: new Map([[checked.id, "2026-11-25T03:00:00.000Z"]]) };
+    expect(warnedAbout([checked, landedOut], explained)).toEqual(["INV-0990"]);
   });
 });
