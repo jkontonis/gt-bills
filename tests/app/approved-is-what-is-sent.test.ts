@@ -16,7 +16,7 @@ import { needsAdmin, notSentQuestion, reckonCheckNote } from "@/lib/bills/inReck
 import { postBills, sentFingerprint, UNCONFIRMED_MESSAGE } from "@/lib/bills/posting";
 import { LOOKUP_ERROR_NEEDS_ADMIN_MS, needsAdminMessage, reconcileBill } from "@/lib/bills/reconcile";
 import { approveBill, billAnswer, discardBill, NotApprovable, saveBillEdits } from "@/lib/bills/service";
-import { tickedCodes } from "@/lib/bills/ticks";
+import { fingerprint, tickedCodes } from "@/lib/bills/ticks";
 import * as client from "@/lib/reckon/client";
 import { BillNotEditableError } from "@/lib/repo";
 import { ReckonCallError } from "@/lib/reckon/session";
@@ -526,7 +526,7 @@ describe("M-3: a tick for 'already in the app' is for the other bills the review
 
   it("approving again keeps the tick for the bills that are left, without asking again", async () => {
     const w = await world();
-    await toCheck(w, { ref_number: "INV-SCAN3", invoice_date: "2026-11-01" });
+    const first = await toCheck(w, { ref_number: "INV-SCAN3", invoice_date: "2026-11-01" });
     const scan = await toCheck(w, { ref_number: "INV-SCAN3" });
     const bill = await toCheck(w, { ref_number: "INV-SCAN3" });
     const shownIssues = (await approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: [] }, w.staff.id).catch((e: unknown) => e)) as NotApprovable;
@@ -536,7 +536,10 @@ describe("M-3: a tick for 'already in the app' is for the other bills the review
     const approved = await approveBill(w.ctx, bill.id, { version: shownIssues.bill.version, patch: {}, acknowledged: [tick] }, w.staff.id);
 
     expect(approved.bill.status).toBe("approved");
-    expect(approved.bill.acknowledged_warnings).toEqual([tick]);
+    // Changed in the second repair round (R8-CRAFTED): the tick is recorded for the bill that is still a copy, not
+    // with the one thrown out as well, so a bill named in a tick is never passed later without being a copy now
+    expect(tick).toBe(`duplicate_in_app#${[first.id, scan.id].map(fingerprint).sort().join(".")}`);
+    expect(approved.bill.acknowledged_warnings).toEqual([`duplicate_in_app#${fingerprint(first.id)}`]);
     expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("posted");
   });
 
