@@ -101,9 +101,14 @@ describe("WARNING_WORDS", () => {
   });
 
   it("covers the warning for a bill Reckon already seems to have", () => {
-    const held = duplicateInReckonIssue({ status: "post_failed", post_error: "Reckon already has a bill from this supplier with Ref No. 1, so this bill was not sent. If it really is a separate bill, open it, tick the duplicate warning and send it again." });
+    const message = "Reckon already has a bill from this supplier with Ref No. 1, so this bill was not sent. If it really is a separate bill, open it, tick the duplicate warning and send it again.";
+    const about = { supplier_list_id: "S-1", ref_number: "1", doc_type: "bill" as const };
+    const held = duplicateInReckonIssue({ status: "post_failed", ...about, reckon_duplicate: { ...about, txn_ids: ["T-1"], message } });
     expect(held).not.toBeNull();
+    expect(held).toMatchObject({ level: "warning", message });
     expect(WARNING_WORDS[held!.code]).toBeTruthy();
+    // the sentence on its own is no longer what makes the warning: it is the hold recorded on the bill
+    expect(duplicateInReckonIssue({ status: "post_failed", ...about, reckon_duplicate: null })).toBeNull();
   });
 });
 

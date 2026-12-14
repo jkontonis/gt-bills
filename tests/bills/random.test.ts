@@ -14,7 +14,7 @@ import { mappedTotal, toBillAddInput, toVendorCreditAddInput } from "@/lib/bills
 import { canApprove, validateBill } from "@/lib/bills/validate";
 import type { ExtractedInvoice, ExtractedLine } from "@/lib/extract/types";
 import type { BillWithLines, LineMode, NewBillLine } from "@/lib/types";
-import { ACC_FREIGHT, ACC_POULTRY, SUP, TODAY, dollars, exLine, invoice, refData, rng, rule, saved, settings, supplierSettings } from "./helpers";
+import { ACC_FREIGHT, ACC_POULTRY, SUP, TODAY, dollars, exLine, invoice, refData, rng, rule, saved, settings, supplierSettings, ticksFor } from "./helpers";
 
 type Rng = ReturnType<typeof rng>;
 type Mix = "taxable" | "free" | "mixed";
@@ -31,6 +31,8 @@ interface Generated {
   printed: number[];
   taxable: boolean[];
   taxableEx: number; // sum of the taxable lines excluding GST, when amounts are printed excluding GST
+  /** The one of the three totals the reader did not find, if any. */
+  hide: "subtotal" | "gst" | "total" | null;
 }
 
 const round = (n: number, d: number) => {
@@ -93,7 +95,7 @@ function generate(r: Rng, opts: { markTreatment?: boolean } = {}): Generated {
   );
 
   // one of the three totals is sometimes not printed
-  const hide = r.chance(0.25) ? r.pick(["subtotal", "gst", "total"]) : null;
+  const hide: Generated["hide"] = r.chance(0.25) ? r.pick(["subtotal", "gst", "total"] as const) : null;
   const inv = invoice({
     kind: credit ? "credit_note" : "invoice",
     invoice_number: `R${r.int(1000, 999999)}`,
@@ -102,7 +104,7 @@ function generate(r: Rng, opts: { markTreatment?: boolean } = {}): Generated {
     total_inc_gst: hide === "total" ? null : dollars(sign * total),
     lines,
   });
-  return { inv, mix, credit, inclusive, total, gst, printed, taxable, taxableEx: sum(ex.filter((_, i) => taxable[i])) };
+  return { inv, mix, credit, inclusive, total, gst, printed, taxable, taxableEx: sum(ex.filter((_, i) => taxable[i])), hide };
 }
 
 function ctx(mode: LineMode, over: Partial<DeriveContext> = {}): DeriveContext {
@@ -123,13 +125,41 @@ const validateCtx = () => ({ refData: refData(), settings: settings(), supplierS
 const lineSum = (lines: Array<Pick<NewBillLine, "amount_ex_cents" | "gst_cents">>) => sum(lines.map((l) => l.amount_ex_cents + l.gst_cents));
 const gstSum = (lines: Array<Pick<NewBillLine, "gst_cents">>) => sum(lines.map((l) => l.gst_cents));
 
-/** The checks every derived bill must pass, whatever the mode. */
-function checkBill(g: Generated, bill: BillWithLines, label: string) {
-  // the header is the document's, as positive amounts
+/**
+ * A document whose GST the reader did not find (M-1). Nothing is made up for it: the bill carries no GST figure, and
+ * whatever the lines then come to, it never goes through without a person. Either something still has to be decided
+ * (a line the document does not mark has no tax code), or GST worked out from the document's own markings is put to
+ * the reviewer as not read from the document. Only a document that carries no GST at all can be clean.
+ */
+function checkGstNotRead(g: Generated, bill: BillWithLines, label: string) {
+  expect(bill.gst_cents, label).toBeNull();
+  const issues = validateBill(bill, validateCtx());
+  const blocked = issues.some((i) => i.level === "error");
+  if (gstSum(bill.lines) !== 0) {
+    expect(blocked || issues.some((i) => i.code === "gst_not_on_document"), `${label}: ${issues.map((i) => i.code).join(", ")}`).toBe(true);
+    expect(canApprove(issues, []), label).toBe(false);
+  } else if (!blocked) {
+    expect(g.gst, label).toBe(0);
+  }
+  if (g.gst !== 0) expect(canApprove(issues, []), label).toBe(false);
+}
+
+/**
+ * The checks every derived bill must pass, whatever the mode. Answers false for a document whose GST was not read:
+ * its lines are not settled by the app, so the checks that follow in each test do not apply to it.
+ */
+function checkBill(g: Generated, bill: BillWithLines, label: string): boolean {
+  // The header is the document's, as positive amounts. Changed for M-1: a GST or a subtotal the reader did not find
+  // used to be worked out from the other two figures; now it stays empty. A total that was not found is still the
+  // subtotal plus the GST, and is marked as worked out (below).
   expect(bill.doc_type, label).toBe(g.credit ? "credit" : "bill");
   expect(bill.total_cents, label).toBe(g.total);
-  expect(bill.gst_cents, label).toBe(g.gst);
-  expect(bill.subtotal_cents, label).toBe(g.total - g.gst);
+  expect(bill.gst_cents, label).toBe(g.hide === "gst" ? null : g.gst);
+  expect(bill.subtotal_cents, label).toBe(g.hide === "subtotal" ? null : g.total - g.gst);
+  if (g.hide === "gst") {
+    checkGstNotRead(g, bill, label);
+    return false;
+  }
 
   // the invariant
   expect(lineSum(bill.lines), label).toBe(g.total);
@@ -140,10 +170,12 @@ function checkBill(g: Generated, bill: BillWithLines, label: string) {
     expect(l.account_list_id, label).toBe(ACC_POULTRY);
   }
 
-  // it passes validation as it stands (it is already coded to the supplier's account), with nothing to tick off
+  // it passes validation as it stands (it is already coded to the supplier's account), with nothing to tick off,
+  // except that a total the app worked out has to be confirmed against the document
   const issues = validateBill(bill, validateCtx());
-  expect(issues, `${label}: ${issues.map((i) => i.message).join(" | ")}`).toEqual([]);
-  expect(canApprove(issues, []), label).toBe(true);
+  expect(issues.map((i) => i.code), `${label}: ${issues.map((i) => i.message).join(" | ")}`).toEqual(g.hide === "total" ? ["total_not_read"] : []);
+  expect(canApprove(issues, []), label).toBe(g.hide !== "total");
+  expect(canApprove(issues, ticksFor(issues, "total_not_read")), label).toBe(true);
 
   // and maps to Reckon inputs whose total is the bill total, in both amount modes
   for (const amounts_mode of ["net", "gross"] as const) {
@@ -166,6 +198,7 @@ function checkBill(g: Generated, bill: BillWithLines, label: string) {
     // GST is stated for every line that can carry it and for no other
     all.forEach((l) => expect(l.taxAmount !== undefined, label).toBe(rateFor(l.taxCode, refData().taxCodes)! > 0));
   }
+  return true;
 }
 
 describe("randomised: deriveBill in lines mode", () => {
@@ -178,10 +211,11 @@ describe("randomised: deriveBill in lines mode", () => {
       const derived = deriveBill(g.inv, ctx("lines"));
       expect(derived.bill.line_mode, label).toBe("lines");
       const bill = saved(derived);
-      checkBill(g, bill, label);
-
-      // one bill line per invoice line, each keeping its printed amount and its own tax treatment
+      // one bill line per invoice line, whatever was read of the totals
       expect(bill.lines, label).toHaveLength(g.printed.length);
+      if (!checkBill(g, bill, label)) continue;
+
+      // each line keeping its printed amount and its own tax treatment
       bill.lines.forEach((l, i) => {
         expect(l.position, label).toBe(i);
         expect(l.tax_code, label).toBe(g.taxable[i] ? "NCG" : "NCF");
@@ -215,7 +249,8 @@ describe("randomised: deriveBill in summary mode", () => {
       const derived = deriveBill(g.inv, ctx("summary"));
       expect(derived.bill.line_mode, label).toBe("summary");
       const bill = saved(derived);
-      checkBill(g, bill, label);
+      expect(bill.lines.length, label).toBeLessThanOrEqual(2);
+      if (!checkBill(g, bill, label)) continue;
 
       const codes = bill.lines.map((l) => l.tax_code);
       if (g.gst === 0) {
@@ -239,6 +274,7 @@ describe("randomised: deriveBill in summary mode", () => {
 
   it("300 invoices with no lines read at all: built from the totals alone", () => {
     const r = rng(3003);
+    let splits = 0;
     for (let n = 0; n < 300; n++) {
       const g = generate(r);
       const label = `totals-only case ${n}`;
@@ -246,14 +282,25 @@ describe("randomised: deriveBill in summary mode", () => {
       const bill = saved(derived);
       // without lines the sign of a credit note's lines is unknown, but the header still settles everything needed
       expect(lineSum(bill.lines), label).toBe(g.total);
+      const issues = validateBill(bill, validateCtx());
+      if (g.hide === "gst") {
+        // (M-1) no GST read and no lines to go by: the whole total sits on one line with no tax code, for a person to decide
+        expect(bill.lines.map((l) => [l.gst_cents, l.tax_code]), label).toEqual([[0, null]]);
+        expect(issues.filter((i) => i.level === "error").map((i) => i.code), label).toEqual(["line_no_tax_code"]);
+        continue;
+      }
       expect(gstSum(bill.lines), label).toBe(g.gst);
       expect(bill.lines.length, label).toBeLessThanOrEqual(2);
-      const issues = validateBill(bill, validateCtx());
       expect(issues.filter((i) => i.level === "error"), `${label}: ${issues.map((i) => i.message).join(" | ")}`).toEqual([]);
+      // (M-4) a part coded GST-free with no lines read to say so is always put to the reviewer
+      const split = bill.lines.length === 2;
+      expect(issues.some((i) => i.code === "gst_free_part_unexplained"), label).toBe(split);
+      if (split) splits++;
       const opts = { settings: settings(), refData: refData(), marker: "GTB-7K2M9QXA", requestId: "r1" };
       const input = g.credit ? toVendorCreditAddInput(bill, opts) : toBillAddInput(bill, opts);
       expect(mappedTotal(input), label).toBe(g.total);
     }
+    expect(splits).toBeGreaterThan(50);
   });
 });
 
@@ -268,8 +315,11 @@ describe("randomised: switching mode on a stored bill", () => {
       // the reading as the database hands it back
       const stored = JSON.parse(JSON.stringify(derived.bill.extraction)) as ExtractedInvoice;
       const lines = deriveLines(stored, other, ctx(start));
-      expect(lineSum(lines), `switch case ${n}`).toBe(g.total);
-      expect(gstSum(lines), `switch case ${n}`).toBe(g.gst);
+      // (M-1) with no GST read the lines are not settled by the app, so there is no sum to hold them to
+      if (g.hide !== "gst") {
+        expect(lineSum(lines), `switch case ${n}`).toBe(g.total);
+        expect(gstSum(lines), `switch case ${n}`).toBe(g.gst);
+      }
       // and switching back gives exactly what was there before
       expect(deriveLines(stored, start, ctx(start)), `switch case ${n}`).toEqual(derived.lines);
     }
@@ -281,6 +331,7 @@ describe("randomised: mixed invoices the document does not mark, settled by what
     const r = rng(5005);
     let settledByRules = 0;
     let leftOpen = 0;
+    let notRead = 0;
     for (let n = 0; n < 300; n++) {
       let g = generate(r, { markTreatment: false });
       while (g.mix !== "mixed") g = generate(r, { markTreatment: false });
@@ -299,6 +350,17 @@ describe("randomised: mixed invoices the document does not mark, settled by what
       const rules = [rule({ match_text: "packaging line", account_list_id: ACC_FREIGHT, tax_code: "NCG" }), rule({ match_text: "poultry line", account_list_id: ACC_POULTRY, tax_code: "NCF" })];
       const derived = deriveBill(g.inv, ctx("lines", { rules }));
       const bill = saved(derived);
+      if (g.hide === "gst") {
+        // (M-1) With no GST read there is nothing to test what was learnt against, so no tax code is taken from it
+        // (the accounts still are). This used to settle, against a GST made up from the other two totals.
+        bill.lines.forEach((l, i) => {
+          expect([l.tax_code, l.gst_cents], label).toEqual([null, 0]);
+          expect(l.account_list_id, label).toBe(g.taxable[i] ? ACC_FREIGHT : ACC_POULTRY);
+        });
+        expect(validateBill(bill, validateCtx()).some((i) => i.code === "line_no_tax_code"), label).toBe(true);
+        notRead++;
+        continue;
+      }
       expect(lineSum(bill.lines), label).toBe(g.total);
       expect(gstSum(bill.lines), label).toBe(g.gst);
       bill.lines.forEach((l, i) => {
@@ -308,7 +370,8 @@ describe("randomised: mixed invoices the document does not mark, settled by what
       expect(validateBill(bill, validateCtx()).filter((i) => i.level === "error"), label).toEqual([]);
       settledByRules++;
     }
-    expect(settledByRules).toBe(300);
+    expect(settledByRules + notRead).toBe(300);
+    expect(notRead).toBeGreaterThan(10);
     expect(leftOpen).toBeGreaterThan(280);
   });
 });

@@ -18,7 +18,8 @@
  *
  * Ticks against warnings live on this screen only. The server records them when the bill is approved and at no other
  * time (every save clears the stored ones), so they are never part of a save and never make the bill "unsaved". When
- * the checks are worked out again, a tick stays only while its warning still reads exactly as it did.
+ * the checks are worked out again, a tick stays only while its warning is still exactly the one that was ticked: a
+ * tick is kept as the warning's key (Issue.key), and the server honours it only for the warning with that key.
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -32,7 +33,7 @@ import { afterRecheck, isInFlight } from "@/lib/status";
 import type { BillStatus, BillWithLines, Issue, LineMode, ReckonSupplier, ReckonTaxCode, SupplierSettings } from "@/lib/types";
 import {
   balanceOf, blankLine, cleanText, draftFromBill, firstLineWithoutAmount, headerPatch, linesChanged, MAX_REF_LENGTH, sameAsSent, sameContent,
-  sameLine, sameLines, summaryLinesFollowing, tickedCodes, ticksThatStand, toNewLines, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
+  sameLine, sameLines, summaryLinesFollowing, ticksThatStand, ticksToSend, toNewLines, warningsToConfirm, withEveryGstSettled, withGstSettled, withLineChange, withTypedGst,
   type Balance, type BillDraft, type DraftField, type LineChange, type LineDraft, type SummaryAnchor,
 } from "./editorModel";
 import { FIELD_ID, focusById, lineFieldId, targetIdFor } from "./focus";
@@ -54,7 +55,10 @@ interface State {
   /** The version of the bill the current `issues` were worked out for (the saved one, or a draft sent for approval). */
   checked: BillDraft;
   issues: Issue[];
-  /** Warning codes the person has ticked. Codes for warnings that are not there any more are ignored when approving. */
+  /**
+   * The warnings the person has ticked, each by its key (Issue.key: the warning exactly as it was shown). A tick for a
+   * warning that is not there any more, or has changed, is dropped when the checks are worked out again.
+   */
   acknowledged: string[];
   busy: Busy | null;
   /** Someone else changed the bill underneath unsaved work. Nothing more is sent until the person reloads. */
@@ -85,7 +89,7 @@ type Action =
   | { type: "removeLine"; key: string }
   | { type: "putLinesBack" }
   | { type: "forgetEarlierLines" }
-  | { type: "tick"; code: string; on: boolean }
+  | { type: "tick"; key: string; on: boolean }
   | { type: "busy"; busy: Busy | null }
   | { type: "choosing"; id: string | null }
   | { type: "stale" }
@@ -188,9 +192,9 @@ function reducer(state: State, action: Action): State {
       return state.earlier ? { ...state, earlier: null } : state;
 
     case "tick": {
-      const has = state.acknowledged.includes(action.code);
+      const has = state.acknowledged.includes(action.key);
       if (has === action.on) return state;
-      return { ...state, acknowledged: action.on ? [...state.acknowledged, action.code] : state.acknowledged.filter((c) => c !== action.code) };
+      return { ...state, acknowledged: action.on ? [...state.acknowledged, action.key] : state.acknowledged.filter((k) => k !== action.key) };
     }
 
     case "busy":
@@ -205,7 +209,7 @@ function reducer(state: State, action: Action): State {
     case "loaded": {
       // asked for by the person (a reload, a rebuild of the lines): whatever was on screen is replaced
       const fresh = start(action.detail);
-      const stillTicked = action.detail.bill.id === state.detail.bill.id ? ticksThatStand(state.acknowledged, state.issues, fresh.issues) : [];
+      const stillTicked = action.detail.bill.id === state.detail.bill.id ? ticksThatStand(state.acknowledged, fresh.issues) : [];
       return { ...fresh, acknowledged: Array.from(new Set([...fresh.acknowledged, ...stillTicked])), busy: state.busy, earlier: action.earlier ?? null };
     }
 
@@ -225,7 +229,7 @@ function reducer(state: State, action: Action): State {
         checked: fresh,
         draft,
         issues: action.issues,
-        acknowledged: ticksThatStand(state.acknowledged, state.issues, action.issues),
+        acknowledged: ticksThatStand(state.acknowledged, action.issues),
         stale: false,
         earlier: action.keepLines ? state.earlier : null,
         anchor: null,
@@ -234,7 +238,7 @@ function reducer(state: State, action: Action): State {
 
     case "refused":
       // approval was refused: these checks are for what was sent with it
-      return { ...state, issues: action.issues, checked: action.sent, acknowledged: ticksThatStand(state.acknowledged, state.issues, action.issues) };
+      return { ...state, issues: action.issues, checked: action.sent, acknowledged: ticksThatStand(state.acknowledged, action.issues) };
 
     case "afterRefusal": {
       const bill = action.bill;
@@ -265,7 +269,7 @@ function reducer(state: State, action: Action): State {
       // the same saved bill: take what surrounds it (history, duplicates, a fresh link to the document)
       if (state.checked !== state.base) return { ...state, detail: next };
       const issues = next.issues ?? [];
-      return { ...state, detail: next, issues, acknowledged: ticksThatStand(state.acknowledged, state.issues, issues) };
+      return { ...state, detail: next, issues, acknowledged: ticksThatStand(state.acknowledged, issues) };
     }
   }
 }
@@ -298,6 +302,7 @@ export interface BillEditor {
   issues: Issue[];
   errors: Issue[];
   warnings: Issue[];
+  /** The keys of the warnings that are ticked (Issue.key: a tick is for one warning as it was shown). */
   ticked: ReadonlySet<string>;
   /** Keys of the lines the checks were worked out for, in order: Issue.line counts along these. */
   checkedLineKeys: readonly string[];
@@ -328,7 +333,8 @@ export interface BillEditor {
   leaveLineGst: (key: string) => void;
   addLine: () => string;
   removeLine: (key: string) => void;
-  tick: (code: string, on: boolean) => void;
+  /** Ticks or unticks one warning, named by its key (lib/bills/ticks tickKey). */
+  tick: (key: string, on: boolean) => void;
   focusIssue: (issue: Issue) => void;
 
   save: () => Promise<void>;
@@ -512,7 +518,8 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
     if (!checksOutOfDate && errors.length > 0) {
       return stop(errors.length === 1 ? "Fix the item under Must fix first." : `Fix the ${errors.length} items under Must fix first.`, FIELD_ID.checks);
     }
-    const unticked = new Set(warnings.filter((w) => !ticked.has(w.code)).map((w) => w.code)).size;
+    // every warning needs its own tick, for the warning as it now reads
+    const unticked = warningsToConfirm(warnings, ticked).length;
     if (unticked > 0) return stop(unticked === 1 ? "Tick the item under Please confirm first." : `Tick the ${unticked} items under Please confirm first.`, FIELD_ID.checks);
     return null;
   }, [canEdit, state.stale, draft, balance, checksOutOfDate, errors, warnings, ticked]);
@@ -527,7 +534,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
   const typeLineGst = useCallback((key: string, cents: number | null) => dispatch({ type: "lineGst", key, cents }), []);
   const leaveLineGst = useCallback((key: string) => dispatch({ type: "lineGstLeft", key, taxCodes }), [taxCodes]);
   const removeLine = useCallback((key: string) => dispatch({ type: "removeLine", key }), []);
-  const tick = useCallback((code: string, on: boolean) => dispatch({ type: "tick", code, on }), []);
+  const tick = useCallback((key: string, on: boolean) => dispatch({ type: "tick", key, on }), []);
   const putLinesBack = useCallback(() => dispatch({ type: "putLinesBack" }), []);
   const forgetEarlierLines = useCallback(() => dispatch({ type: "forgetEarlierLines" }), []);
 
@@ -589,7 +596,9 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
         if (linesChanged(s.draft, s.base)) body.lines = toNewLines(s.draft.lines);
         const res = await api<SaveBillResponse>(`/api/bills/${id}`, { method: "PUT", body });
         dispatch({ type: "saved", bill: res.bill, issues: res.issues ?? [], sent: s.draft });
-        toast({ kind: "ok", text: "Saved." });
+        // a bill Reckon did not take goes back to be checked when it is changed: say so, because "Send again" will not send it now
+        const backToCheck = s.detail.bill.status === "post_failed" && res.bill.status === "needs_review";
+        toast(backToCheck ? { kind: "info", text: "Saved. This bill is back in the list to be checked: approve it again before it can be sent to Reckon." } : { kind: "ok", text: "Saved." });
         saved = true;
       } catch (e) {
         fail(e);
@@ -620,7 +629,7 @@ export function useBillEditor({ first, fromServer, stamp }: EditorOptions): Bill
       return;
     }
     await run(thenNext ? "approve-next" : "approve", async () => {
-      const body: ApproveBody = { version: s.detail.bill.version, patch: headerPatch(s.draft, s.base), acknowledged: tickedCodes(s.acknowledged, s.issues) };
+      const body: ApproveBody = { version: s.detail.bill.version, patch: headerPatch(s.draft, s.base), acknowledged: ticksToSend(s.acknowledged, s.issues) };
       if (linesChanged(s.draft, s.base)) body.lines = toNewLines(s.draft.lines);
       try {
         const res = await api<SaveBillResponse | undefined>(`/api/bills/${id}/approve`, { method: "POST", body });

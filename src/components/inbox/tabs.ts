@@ -7,7 +7,8 @@
  *
  *   check       To check                needs_review
  *   send        Ready to send           approved
- *   problems    Sending and problems    post_failed, post_unknown, posting
+ *   problems    Sending and problems    post_failed, post_unknown, posting, and bills that are in Reckon (posted) but
+ *                                       still need checking there: see inboxTabCount and Repo.listPostedToCheck
  *   done        In Reckon               posted
  *   discarded   Discarded               discarded
  *
@@ -49,6 +50,20 @@ export function countForInboxTab(counts: Partial<Record<BillStatus, number>> | n
   return tab.statuses.reduce((sum, s) => sum + (counts[s] ?? 0), 0);
 }
 
+/**
+ * The number on a tab. "Sending and problems" also counts the bills that are in Reckon but still need checking there
+ * (lib/bills/inReckon): they are "posted", so the counts by status alone would never show them.
+ */
+export function inboxTabCount(counts: Partial<Record<BillStatus, number>> | null | undefined, tab: InboxTab, toCheckInReckon = 0): number {
+  const extra = tab.id === "problems" && Number.isFinite(toCheckInReckon) ? Math.max(0, Math.trunc(toCheckInReckon)) : 0;
+  return countForInboxTab(counts, tab) + extra;
+}
+
+/** True when a tab holds something a person has to act on: a bill that was not sent, or one in Reckon that needs checking there. */
+export function inboxTabNeedsAttention(counts: Partial<Record<BillStatus, number>> | null | undefined, tab: InboxTab, toCheckInReckon = 0): boolean {
+  return tab.id === "problems" && ((counts?.post_failed ?? 0) > 0 || toCheckInReckon > 0);
+}
+
 /** The address of a tab, with a search when there is one. The default tab has the clean address. */
 export function inboxTabHref(id: InboxTabId, search = ""): string {
   const q = new URLSearchParams();
@@ -66,7 +81,7 @@ export type InboxBill = Pick<
   BillListItem,
   | "id" | "doc_type" | "status"
   | "supplier_list_id" | "supplier_name" | "supplier_name_printed"
-  | "invoice_number" | "ref_number" | "invoice_date" | "total_cents"
+  | "invoice_number" | "ref_number" | "invoice_date" | "total_cents" | "reckon_total_cents"
   | "posted_at" | "post_error" | "discard_reason" | "created_at" | "updated_at"
 >;
 
@@ -75,6 +90,7 @@ export function toInboxBill(b: BillListItem): InboxBill {
     id: b.id, doc_type: b.doc_type, status: b.status,
     supplier_list_id: b.supplier_list_id, supplier_name: b.supplier_name, supplier_name_printed: b.supplier_name_printed,
     invoice_number: b.invoice_number, ref_number: b.ref_number, invoice_date: b.invoice_date, total_cents: b.total_cents,
+    reckon_total_cents: b.reckon_total_cents,
     posted_at: b.posted_at, post_error: b.post_error, discard_reason: b.discard_reason, created_at: b.created_at, updated_at: b.updated_at,
   };
 }

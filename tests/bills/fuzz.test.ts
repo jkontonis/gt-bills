@@ -104,10 +104,10 @@ describe("randomised: readings that do not add up", () => {
         approvable++;
         expect(sum(bill.lines.map((l) => l.amount_ex_cents + l.gst_cents)), label).toBe(bill.total_cents);
         if (bill.gst_cents !== null) expect(sum(bill.lines.map((l) => l.gst_cents)), label).toBe(bill.gst_cents);
-        expect(canApprove(issues, issues.map((i) => i.code)), label).toBe(true);
+        expect(canApprove(issues, issues.map((i) => i.key ?? i.code)), label).toBe(true);
         expect(mappedTotal(map()), label).toBe(bill.total_cents);
       } else {
-        expect(canApprove(issues, issues.map((i) => i.code)), label).toBe(false);
+        expect(canApprove(issues, issues.map((i) => i.key ?? i.code)), label).toBe(false);
         // and the last check before Reckon either refuses it in plain words or agrees with the total; it never guesses
         try {
           expect(mappedTotal(map()), label).toBe(bill.total_cents);

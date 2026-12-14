@@ -402,8 +402,11 @@ describe("PreferencesQuery and CompanyQuery", () => {
   });
 
   it("reports whether tax-inclusive amounts are allowed, and the default tax codes", () => {
-    expect(toTaxPreferences(send(newCompany(), [preferencesQueryRq("p")])[0])).toEqual({ usesTaxInclusiveAmounts: true, defaultTaxableCode: "GST", defaultNonTaxableCode: "FRE" });
+    expect(toTaxPreferences(send(newCompany(), [preferencesQueryRq("p")])[0])).toEqual({ usesTaxInclusiveAmounts: true, usesVendorTaxCode: false, defaultTaxableCode: "GST", defaultNonTaxableCode: "FRE" });
     const net = newCompany({ preferences: { allowTaxInclusiveAmounts: false, defaultTaxableCode: "NCG", defaultNonTaxableCode: "NCF" } });
-    expect(toTaxPreferences(send(net, [preferencesQueryRq("p")])[0])).toEqual({ usesTaxInclusiveAmounts: false, defaultTaxableCode: "NCG", defaultNonTaxableCode: "NCF" });
+    expect(toTaxPreferences(send(net, [preferencesQueryRq("p")])[0])).toEqual({ usesTaxInclusiveAmounts: false, usesVendorTaxCode: false, defaultTaxableCode: "NCG", defaultNonTaxableCode: "NCF" });
+    // a supplier with a default tax code: the company file is taking tax codes from its suppliers
+    const bySupplier = newCompany({ vendors: [...DEFAULT_SEED.vendors, { name: "Defaulted Supplier", defaultTaxCode: "NCG" }] });
+    expect(toTaxPreferences(send(bySupplier, [preferencesQueryRq("p")])[0]).usesVendorTaxCode).toBe(true);
   });
 });

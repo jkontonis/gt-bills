@@ -67,11 +67,13 @@ export type BillSystemPatch = Partial<
     Bill,
     | "approved_by"
     | "approved_at"
+    | "approved_version"
     | "posted_by"
     | "posted_at"
     | "reckon_txn_id"
     | "reckon_total_cents"
     | "post_error"
+    | "reckon_duplicate"
     | "discard_reason"
   >
 >;
@@ -113,16 +115,44 @@ export interface Repo {
   listBills(filter?: BillFilter): Promise<BillListItem[]>;
   countBillsByStatus(): Promise<Record<BillStatus, number>>;
   /**
+   * Bills that are in Reckon but still have something recorded against them for a person to check there: status
+   * posted with a post_error (Reckon's total differs from the bill's, Reckon holds it twice, it went in before it was
+   * changed here). `count` is how many there are; `bills` is the most recently sent of them, up to `limit` (default
+   * 200), without the AI's reading (extraction is null). A bill stays in this list until someone marks it as checked
+   * (clearPostedNote), however long ago it was sent.
+   */
+  listPostedToCheck(opts?: { limit?: number }): Promise<{ count: number; bills: BillListItem[] }>;
+  /**
+   * Marks what is recorded against a posted bill as dealt with: clears post_error, in one step, only while the bill
+   * is posted and its post_error is exactly `seen` (the words the person was shown). Returns the bill, or null when
+   * it is not posted or says something else by now, so a note nobody has read is never cleared.
+   */
+  clearPostedNote(id: string, seen: string): Promise<Bill | null>;
+  /**
    * Saves a reviewer's edits (and, when given, replaces all the lines) in one step, bumping `version`.
    * Throws StaleVersionError when `expectedVersion` is not the stored version. Only allowed while the bill is
    * needs_review, approved or post_failed; throws otherwise.
+   *
+   * An approval never outlives a change: in the same step the bill goes (back) to needs_review and who approved it,
+   * when, and the version approved are cleared. So a bill that was approved, or that Reckon did not take, and is then
+   * saved, has to be approved again as it now stands before it can be sent.
    */
   saveBill(id: string, expectedVersion: number, patch: BillPatch, lines?: NewBillLine[]): Promise<BillWithLines>;
   /**
    * Atomic compare-and-set on status: moves the bill from one of `from` to `to`, applying `patch`, and returns it;
-   * returns null when the bill was not in `from`. This is the only way status changes.
+   * returns null when the bill was not in `from`. Apart from saveBill (back to needs_review) and claimBill (into
+   * posting), this is the only way status changes.
+   * A bill can only be in "posting" while the version approved is the version it has; a move that would break that
+   * is refused with a RepoInputError (the database's bills_sending_as_approved constraint).
    */
   transitionBill(id: string, from: BillStatus[], to: BillStatus, patch?: BillSystemPatch): Promise<Bill | null>;
+  /**
+   * Claims a bill for sending, atomically: approved or post_failed -> posting with post_error cleared, and only when
+   * the bill is approved exactly as it stands (`approved_version` equals `version`). Returns the bill, or null when
+   * it was not claimed: someone else has it, it is in another status, or it was changed after it was approved.
+   * This is how a send starts; whoever gets null sends nothing.
+   */
+  claimBill(id: string): Promise<Bill | null>;
   /** Other bills (any status except discarded) for the same supplier and Ref No. (case-insensitive, trimmed). */
   findBillsBySupplierRef(supplierListId: string, refNumber: string, excludeBillId?: string): Promise<Bill[]>;
   /**
@@ -136,7 +166,11 @@ export interface Repo {
   listSupplierBillsSince(supplierListId: string, sinceDate: string, opts?: { excludeBillId?: string; limit?: number }): Promise<Bill[]>;
 
   // --- sending to Reckon ----------------------------------------------------------------------------------------------
-  createAttempt(a: Omit<PostAttempt, "id" | "started_at" | "resolved_at">): Promise<PostAttempt>;
+  /** Records a send attempt. `sent_supplier_list_id`, `sent_ref_number` and `sent_doc_type` say what the bill was sent as. */
+  createAttempt(
+    a: Omit<PostAttempt, "id" | "started_at" | "resolved_at" | "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type"> &
+      Partial<Pick<PostAttempt, "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type">>,
+  ): Promise<PostAttempt>;
   updateAttempt(
     id: string,
     patch: Partial<Pick<PostAttempt, "outcome" | "request_id" | "http_status" | "status_code" | "status_message" | "txn_id" | "resolved_at">>,

@@ -6,6 +6,7 @@
 import { randomUUID } from "node:crypto";
 import type { Ctx } from "@/lib/app/ctx";
 import { encryptSecret } from "@/lib/crypto";
+import { approveBill, NotApprovable } from "@/lib/bills/service";
 import { sendOnce } from "@/lib/reckon/client";
 import { FakeCompanyFile, type FakeCompanyOptions, type FakeCompanySeedInput, type FakeTxn } from "@/lib/reckon/mock/company";
 import { startMockReckon, type MockBehaviour, type MockCall, type MockReckon } from "@/lib/reckon/mock/server";
@@ -277,6 +278,7 @@ export async function approvedBill(w: World, over: BillOver = {}): Promise<BillW
     acknowledged_warnings: [],
     approved_by: w.staff.id,
     approved_at: w.ctx.now().toISOString(),
+    approved_version: 1, // approved as it stands: a new bill is at version 1
     posted_by: null,
     posted_at: null,
     reckon_txn_id: null,
@@ -290,6 +292,29 @@ export async function approvedBill(w: World, over: BillOver = {}): Promise<BillW
 }
 
 /** The bill as it stands now. */
+/**
+ * "Approve it again", as the review screen does it for a bill that came back: the bill is opened, every warning it
+ * carries is ticked (each by its own key, as shown) except the kinds named, and Approve is pressed. Edits can be
+ * sent with it. Answers with the bill, and with the kinds of warning or error that stopped it when it was not approved.
+ */
+export async function approveAgain(
+  w: World,
+  billId: string,
+  opts: { leaveUnticked?: string[]; patch?: Partial<NewBill>; lines?: NewBillLine[]; by?: string } = {},
+): Promise<{ bill: BillWithLines; stoppedBy: string[] }> {
+  const by = opts.by ?? w.staff.id;
+  const first = await approveBill(w.ctx, billId, { version: (await fresh(w, billId)).version, patch: opts.patch ?? {}, lines: opts.lines, acknowledged: [] }, by).catch((e: unknown) => e);
+  if (!(first instanceof NotApprovable)) {
+    if (first instanceof Error) throw first;
+    return { bill: (first as { bill: BillWithLines }).bill, stoppedBy: [] };
+  }
+  const ticks = first.issues.filter((i) => i.level === "warning" && !(opts.leaveUnticked ?? []).includes(i.code)).map((i) => i.key ?? i.code);
+  const second = await approveBill(w.ctx, billId, { version: (await fresh(w, billId)).version, patch: {}, acknowledged: ticks }, by).catch((e: unknown) => e);
+  if (second instanceof NotApprovable) return { bill: await fresh(w, billId), stoppedBy: second.issues.filter((i) => !ticks.includes(i.key ?? i.code)).map((i) => i.code) };
+  if (second instanceof Error) throw second;
+  return { bill: (second as { bill: BillWithLines }).bill, stoppedBy: [] };
+}
+
 export async function fresh(w: World, billId: string): Promise<BillWithLines> {
   const bill = await w.repo.getBill(billId);
   if (!bill) throw new Error(`Bill ${billId} is gone.`);

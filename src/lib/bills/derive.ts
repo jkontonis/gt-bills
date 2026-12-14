@@ -657,8 +657,25 @@ export function readingBearsOut(inv: unknown, figures: ReadingFigures, ctx: Pick
   return held !== null && held.mismatch === null;
 }
 
-/** The reading's lines held against the figures: null when there is nothing to compare, otherwise how they disagree (or that they do not). */
-function holdAgainst(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): { mismatch: ReadingMismatch | null } | null {
+/**
+ * How much of a bill, excluding GST, the document itself says is GST-free: the amounts of the invoice lines the reader
+ * saw marked GST-free (or with a GST of zero printed against them), when the reading's lines bear the bill's total and
+ * GST out. Zero when they do not, and zero when there are no lines to ask.
+ *
+ * Validation holds the GST-free part of a summary bill against this. A summary is split by its GST: whatever the GST
+ * does not cover lands on a GST-free line, and a balance brought forward or a misread figure lands there just the
+ * same as eggs would. Only the document saying "this is GST-free" tells them apart. A line the document does not mark
+ * counts for nothing here, even where calling it GST-free is what makes the sums work: that is this app's assumption,
+ * not the document's word. As with readingMismatch, the supplier's default tax code and remembered lines are left out.
+ */
+export function gstFreeOnDocument(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): Cents {
+  const held = linesAgainst(inv, figures, ctx);
+  if (held === null || !held.lines.reconciled) return 0;
+  return sum(held.lines.ex.filter((_, i) => held.lines.raw[i].treatment === "gst_free"));
+}
+
+/** The reading's lines worked out against a bill's own total and GST, knowing nothing about the supplier. Null: nothing to work out. */
+function linesAgainst(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): { lines: Reading; total: Cents; gst: Cents | null } | null {
   if (!inv || typeof inv !== "object" || Array.isArray(inv)) return null;
   const reading = inv as ExtractedInvoice;
   const total = believable(figures.totalCents);
@@ -669,7 +686,14 @@ function holdAgainst(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLine
   const header: Header = { docType: read.docType, lineSign: read.lineSign, total, gst, subtotal: gst === null ? null : total - gst };
   const c = coding({ supplierListId: null, supplierSettings: null, rules: [], refData: ctx.refData, settings: ctx.settings });
   const lines = readLines(reading, header, c);
-  if (!lines.raw.length) return null;
+  return lines.raw.length ? { lines, total, gst } : null;
+}
+
+/** The reading's lines held against the figures: null when there is nothing to compare, otherwise how they disagree (or that they do not). */
+function holdAgainst(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): { mismatch: ReadingMismatch | null } | null {
+  const held = linesAgainst(inv, figures, ctx);
+  if (held === null) return null;
+  const { lines, total, gst } = held;
   if (lines.reconciled) return { mismatch: null };
 
   if (lines.raw.some((l) => l.treatment === "unknown")) {

@@ -16,7 +16,8 @@ const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v
  * The inbox, at "/": where invoices arrive and where staff see what needs doing.
  *
  * This page reads the address (?tab= for the open tab, ?q= for the search on In Reckon and Discarded), fetches that
- * tab's bills, the count for every tab, and the files that have not become bills, and hands them to InboxScreen
+ * tab's bills, the count for every tab, the bills in Reckon that still need checking there, and the files that have
+ * not become bills, and hands them to InboxScreen
  * (components/inbox). The screen never fetches the lists itself: after any change it calls router.refresh() and this
  * runs again.
  */
@@ -34,6 +35,9 @@ export default async function InboxPage({ searchParams }: { searchParams: Promis
     // one more than is shown, to know whether there are more
     repo.listBills({ status: tab.statuses, search: search || undefined, limit: BILL_LIST_LIMIT + 1 }),
     repo.listDocuments({ status: ATTENTION_DOCUMENT_STATUSES, limit: ATTENTION_LIST_LIMIT }),
+    // In Reckon, but not as they should be (Reckon's total differs from the bill's, say). They are "posted", so
+    // neither the counts by status nor the newest 200 under In Reckon would bring them to anyone's notice.
+    repo.listPostedToCheck({ limit: BILL_LIST_LIMIT }),
   ]);
   loading.catch(() => {}); // a failure is reported by the await below, not as an unhandled rejection while the check runs
 
@@ -41,10 +45,12 @@ export default async function InboxPage({ searchParams }: { searchParams: Promis
   if (!email) redirect("/login");
   if (!staff || !staff.active) redirect("/not-staff");
 
-  const [counts, found, documents] = await loading;
+  const [counts, found, documents, postedToCheck] = await loading;
   const hasMore = found.length > BILL_LIST_LIMIT;
   // only the fields a list needs go to the browser (a full row carries the AI's whole reading of the document)
   const bills = orderBills(tab.id, (hasMore ? found.slice(0, BILL_LIST_LIMIT) : found).map(toInboxBill));
 
-  return <InboxScreen tabId={tab.id} bills={bills} hasMore={hasMore} counts={counts} documents={documents} search={search} />;
+  const toCheck = { count: postedToCheck.count, bills: postedToCheck.bills.map(toInboxBill) };
+
+  return <InboxScreen tabId={tab.id} bills={bills} hasMore={hasMore} counts={counts} documents={documents} search={search} toCheck={toCheck} />;
 }

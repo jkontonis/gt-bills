@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { tickCode, warningKey } from "@/lib/bills/ticks";
 import { canApprove, validateBill, type ValidateContext } from "@/lib/bills/validate";
 import type { Bill, BillWithLines, Issue } from "@/lib/types";
-import { ABN_B, ACC_AP, ACC_FREIGHT, ACC_OLD, ACC_POULTRY, ACC_TAXED, CLASS_OLD, CLASS_PLANT, ITEM_CARTON, ITEM_OLD, TODAY, bill, billLine, invoice, refData, settings, supplierSettings } from "./helpers";
+import { ABN_B, ACC_AP, ACC_FREIGHT, ACC_OLD, ACC_POULTRY, ACC_TAXED, CLASS_OLD, CLASS_PLANT, ITEM_CARTON, ITEM_OLD, TODAY, bill, billLine, readingOf, refData, settings, supplierSettings } from "./helpers";
 
 function ctx(over: Partial<ValidateContext> = {}): ValidateContext {
   return { refData: refData(), settings: settings(), supplierSettings: supplierSettings(), duplicates: [], today: TODAY, businessName: "G&T Chickens Pty Ltd", ...over };
@@ -230,10 +231,10 @@ describe("validateBill: errors", () => {
   });
 
   it("currency_not_aud", () => {
-    const i = only(bill({ extraction: invoice({ currency: "usd" }) }), "currency_not_aud");
+    const i = only(bill({ extraction: readingOf({ currency: "usd" }) }), "currency_not_aud");
     expect(i.level).toBe("error");
     expect(i.message).toContain("USD");
-    for (const fine of ["AUD", "aud", "A$", null]) expect(validateBill(bill({ extraction: invoice({ currency: fine }) }), ctx())).toEqual([]);
+    for (const fine of ["AUD", "aud", "A$", null]) expect(validateBill(bill({ extraction: readingOf({ currency: fine }) }), ctx())).toEqual([]);
   });
 
   it("ap_account_unknown, ap_account_inactive, ap_account_wrong_type", () => {
@@ -302,7 +303,7 @@ describe("validateBill: warnings", () => {
     expect(i.level).toBe("warning");
     expect(i.message).toContain("51 824 753 557");
     // an ABN that could not even be read as 11 digits is on the reading, not the bill
-    const short = only(bill({ supplier_abn_printed: null, extraction: invoice({ supplier_abn: "51 824 753" }) }), "abn_invalid");
+    const short = only(bill({ supplier_abn_printed: null, extraction: readingOf({ supplier_abn: "51 824 753" }) }), "abn_invalid");
     expect(short.message).toContain("51 824 753");
   });
 
@@ -317,10 +318,10 @@ describe("validateBill: warnings", () => {
   });
 
   it("gst_without_abn: GST is claimed but no ABN is printed", () => {
-    const i = only(bill({ supplier_abn_printed: null, extraction: invoice({ supplier_abn: null }) }), "gst_without_abn");
+    const i = only(bill({ supplier_abn_printed: null, extraction: readingOf({ supplier_abn: null }) }), "gst_without_abn");
     expect(i.level).toBe("warning");
     // no GST claimed: no warning
-    const free = bill({ supplier_abn_printed: null, extraction: invoice({ supplier_abn: null }), subtotal_cents: 11000, gst_cents: 0, lines: [billLine({ amount_ex_cents: 11000, gst_cents: 0, tax_code: "NCF" })] });
+    const free = bill({ supplier_abn_printed: null, extraction: readingOf({ supplier_abn: null }), subtotal_cents: 11000, gst_cents: 0, lines: [billLine({ amount_ex_cents: 11000, gst_cents: 0, tax_code: "NCF" })] });
     expect(validateBill(free, ctx())).toEqual([]);
   });
 
@@ -362,15 +363,15 @@ describe("validateBill: warnings", () => {
   });
 
   it("addressed_to_other: the document is clearly addressed to someone else", () => {
-    const i = only(bill({ extraction: invoice({ bill_to_name: "Joe's Kebabs Pty Ltd" }) }), "addressed_to_other");
+    const i = only(bill({ extraction: readingOf({ bill_to_name: "Joe's Kebabs Pty Ltd" }) }), "addressed_to_other");
     expect(i.level).toBe("warning");
     expect(i.message).toContain("Joe's Kebabs Pty Ltd");
     expect(i.message).toContain("G&T Chickens Pty Ltd");
     for (const fine of ["G & T CHICKENS", "GT Chickens", "G&T Chickens (Flemington)", "G and T Chickens P/L", null]) {
-      expect(validateBill(bill({ extraction: invoice({ bill_to_name: fine }) }), ctx()), String(fine)).toEqual([]);
+      expect(validateBill(bill({ extraction: readingOf({ bill_to_name: fine }) }), ctx()), String(fine)).toEqual([]);
     }
     // with no business name to compare against, nothing is said
-    expect(validateBill(bill({ extraction: invoice({ bill_to_name: "Joe's Kebabs" }) }), ctx({ businessName: undefined }))).toEqual([]);
+    expect(validateBill(bill({ extraction: readingOf({ bill_to_name: "Joe's Kebabs" }) }), ctx({ businessName: undefined }))).toEqual([]);
   });
 
   it("line_zero_amount", () => {
@@ -426,23 +427,68 @@ describe("canApprove", () => {
   const w2: Issue = { code: "line_zero_amount", level: "warning", message: "x", line: 1 };
   const w2b: Issue = { code: "line_zero_amount", level: "warning", message: "x", line: 2 };
 
-  it("needs no errors and every warning code ticked off", () => {
+  it("needs no errors and every warning ticked off", () => {
+    // (a warning built by hand has no key of its own; its code stands in for one)
     expect(canApprove([], [])).toBe(true);
     expect(canApprove([e], [])).toBe(false);
     expect(canApprove([e], ["total_mismatch"])).toBe(false); // an error cannot be ticked away
     expect(canApprove([w1], [])).toBe(false);
     expect(canApprove([w1], ["reader_note"])).toBe(true);
     expect(canApprove([w1, w2], ["reader_note"])).toBe(false);
-    expect(canApprove([w1, w2, w2b], ["line_zero_amount", "reader_note"])).toBe(true); // one tick covers the code
     expect(canApprove([w1, e], ["reader_note"])).toBe(false);
     expect(canApprove([w1], ["reader_note", "something_else"])).toBe(true);
+  });
+
+  it("takes a tick only for the warning it was given for, never for another with the same code", () => {
+    const first: Issue = { ...w2, key: warningKey(w2, "line 1") };
+    const second: Issue = { ...w2b, key: warningKey(w2b, "line 2") };
+    expect(first.key).not.toBe(second.key);
+    expect(canApprove([first, second], [first.key!])).toBe(false); // one tick does not cover the code
+    expect(canApprove([first, second], ["line_zero_amount"])).toBe(false); // nor does the bare code
+    expect(canApprove([first, second], [first.key!, second.key!])).toBe(true);
+    // the same warning read again has the same key; one that reads differently has another
+    expect(warningKey({ code: "x", message: "One thing.", field: "f" })).toBe(warningKey({ code: "x", message: "One thing.", field: "f" }));
+    expect(warningKey({ code: "x", message: "One thing.", field: "f" })).not.toBe(warningKey({ code: "x", message: "Another thing.", field: "f" }));
+    expect(tickCode(first.key!)).toBe("line_zero_amount");
   });
 
   it("works with a real bill end to end", () => {
     const b = bill({ reader_note: "Faint print.", confidence: "low" });
     const issues = validateBill(b, ctx());
+    const key = (code: string) => issues.find((i) => i.code === code)!.key!;
+    expect(issues.filter((i) => i.level === "warning").every((i) => typeof i.key === "string" && i.key.startsWith(`${i.code}#`))).toBe(true);
     expect(canApprove(issues, b.acknowledged_warnings)).toBe(false);
-    expect(canApprove(issues, ["reader_note"])).toBe(false);
-    expect(canApprove(issues, ["reader_note", "low_confidence"])).toBe(true);
+    expect(canApprove(issues, [key("reader_note")])).toBe(false);
+    expect(canApprove(issues, ["reader_note", "low_confidence"])).toBe(false); // the codes alone are not ticks
+    expect(canApprove(issues, [key("reader_note"), key("low_confidence")])).toBe(true);
+    // a tick for the note as it read does not cover a note that reads differently
+    const changed = validateBill({ ...b, reader_note: "Second page missing." }, ctx());
+    expect(canApprove(changed, [key("reader_note"), key("low_confidence")])).toBe(false);
+  });
+
+  it("ties a tick for a possible duplicate to the other bills it was about, not to how they stand today", () => {
+    const b = bill();
+    const other = bill({ id: "bill-2", status: "approved" });
+    const first = validateBill(b, { ...ctx(), duplicates: [other] });
+    const tick = first.find((i) => i.code === "duplicate_in_app")!.key!;
+    // the other bill moving on (approved -> in Reckon) changes the sentence, not what the warning is about
+    const later = validateBill(b, { ...ctx(), duplicates: [{ ...other, status: "posted", reckon_txn_id: "T-1", posted_at: "2026-12-10T00:00:00Z" }] });
+    expect(later.find((i) => i.code === "duplicate_in_app")!.message).not.toBe(first.find((i) => i.code === "duplicate_in_app")!.message);
+    expect(canApprove(later, [tick])).toBe(true);
+    // a second duplicate turning up, or a different one, is a different warning: the old tick does not cover it
+    const more = validateBill(b, { ...ctx(), duplicates: [other, bill({ id: "bill-3" })] });
+    expect(canApprove(more, [tick])).toBe(false);
+    const another = validateBill(b, { ...ctx(), duplicates: [bill({ id: "bill-4" })] });
+    expect(canApprove(another, [tick])).toBe(false);
+  });
+
+  it("does not make yesterday's tick for an old invoice date stale this morning", () => {
+    const b = bill({ invoice_date: "2026-01-05" });
+    const today = validateBill(b, { ...ctx(), today: "2026-12-14" });
+    const tomorrow = validateBill(b, { ...ctx(), today: "2026-12-15" });
+    const tick = today.find((i) => i.code === "invoice_date_old")!.key!;
+    expect(tomorrow.find((i) => i.code === "invoice_date_old")!.message).not.toBe(today.find((i) => i.code === "invoice_date_old")!.message);
+    expect(tomorrow.find((i) => i.code === "invoice_date_old")!.key).toBe(tick);
+    expect(validateBill({ ...b, invoice_date: "2026-01-06" }, { ...ctx(), today: "2026-12-14" }).find((i) => i.code === "invoice_date_old")!.key).not.toBe(tick);
   });
 });

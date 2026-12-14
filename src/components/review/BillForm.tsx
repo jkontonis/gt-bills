@@ -4,11 +4,17 @@
  * The top of the bill: what kind of document it is, who it is from, its numbers and dates, and the totals exactly as
  * they are printed. Every box writes straight into the editor's draft (editor.setField); nothing here saves.
  *
+ * The three totals are the document's own. A box whose figure the reader did not find says so underneath, whether it
+ * is empty, was typed in, or (the total only) was added up by the app: a figure that is not on the document is never
+ * shown as if it had been read from it.
+ *
  * A box is outlined in red when the server's last check found something wrong with it and it has not been changed
  * since. The moment it is edited the outline goes: it comes back, if it still applies, with the next save.
  */
+import { useMemo } from "react";
 import DateField from "@/components/ui/DateField";
 import MoneyInput from "@/components/ui/MoneyInput";
+import { figuresRead } from "@/lib/bills/derive";
 import { MAX_REF_LENGTH, cleanText, type DraftField } from "./editorModel";
 import { FIELD_ID } from "./focus";
 import SupplierPicker from "./SupplierPicker";
@@ -31,6 +37,25 @@ export default function BillForm({ editor, disabled, onAddSupplier }: {
   const printedNumber = bill.invoice_number?.trim() || null;
   const printedDiffers = !!printedNumber && printedNumber !== cleanText(draft.ref_number);
   const credit = draft.doc_type === "credit";
+
+  // what the reader itself found on the document (null: this bill was not made from a reading)
+  const read = useMemo(() => {
+    try {
+      return figuresRead(bill.extraction);
+    } catch {
+      return null;
+    }
+  }, [bill.extraction]);
+  /** The note under a total's box when the reader did not find that figure on the document. */
+  const notRead = (found: number | null | undefined, inBox: number | null): string | null => {
+    if (!read || found !== null) return null;
+    return inBox === null ? "None read from the document" : "Not read from the document";
+  };
+  const subtotalNote = notRead(read?.subtotalCents, draft.subtotal_cents);
+  // GST printed against the lines is GST on the document, even with no GST total
+  const gstNote = read?.gstOnLines ? null : notRead(read?.gstCents, draft.gst_cents);
+  const addedUp = !!read && read.totalCents === null && read.subtotalCents !== null && read.gstCents !== null && draft.total_cents === read.subtotalCents + read.gstCents;
+  const totalNote = addedUp ? "Not read from the document: the subtotal plus the GST" : notRead(read?.totalCents, draft.total_cents);
 
   return (
     <section className="card p-4" aria-label="Bill details">
@@ -122,17 +147,26 @@ export default function BillForm({ editor, disabled, onAddSupplier }: {
           <div>
             <label className="label" htmlFor={FIELD_ID.subtotal}>Subtotal <span className="hidden sm:inline">before GST</span></label>
             <MoneyInput id={FIELD_ID.subtotal} value={draft.subtotal_cents} onChange={(c) => editor.setField("subtotal_cents", c)} allowNegative={false} invalid={bad("subtotal_cents")} disabled={disabled} />
+            <NotRead note={subtotalNote} filled={draft.subtotal_cents !== null} />
           </div>
           <div>
             <label className="label" htmlFor={FIELD_ID.gst}>GST</label>
             <MoneyInput id={FIELD_ID.gst} value={draft.gst_cents} onChange={(c) => editor.setField("gst_cents", c)} allowNegative={false} invalid={bad("gst_cents")} disabled={disabled} />
+            <NotRead note={gstNote} filled={draft.gst_cents !== null} />
           </div>
           <div>
             <label className="label" htmlFor={FIELD_ID.total}>Total <span className="hidden sm:inline">including GST</span></label>
             <MoneyInput id={FIELD_ID.total} value={draft.total_cents} onChange={(c) => editor.setField("total_cents", c)} allowNegative={false} invalid={bad("total_cents")} disabled={disabled} />
+            <NotRead note={totalNote} filled={draft.total_cents !== null} />
           </div>
         </div>
       </div>
     </section>
   );
+}
+
+/** Under a total's box: the reader did not find this figure. Stands out when the box holds a figure all the same. */
+function NotRead({ note, filled }: { note: string | null; filled: boolean }) {
+  if (!note) return null;
+  return <p className={`text-xs mt-1 leading-snug ${filled ? "text-warn font-semibold" : "text-muted"}`}>{note}</p>;
 }

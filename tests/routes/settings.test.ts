@@ -385,7 +385,8 @@ describe("POST /api/cron", () => {
     expect(response.status).toBe(200);
     expect(await read(response)).toEqual({ job: "tick", tick: TICKED });
     expect(h.order).toEqual(["tick"]);
-    expect(h.tick).toHaveBeenCalledWith(h.world.ctx);
+    // the housekeeping is told when this request must be finished: 270 of the 300 seconds the route is allowed
+    expect(h.tick).toHaveBeenCalledWith(h.world.ctx, { deadline: new Date(h.world.ctx.now().getTime() + 270_000) });
   });
 
   it("runs the housekeeping and then copies the lists for the job 'sync'", async () => {
@@ -393,7 +394,26 @@ describe("POST /api/cron", () => {
     expect(response.status).toBe(200);
     expect(await read(response)).toEqual({ job: "sync", tick: TICKED, sync: SYNCED });
     expect(h.order).toEqual(["tick", "sync"]);
-    expect(h.syncReferenceData).toHaveBeenCalledWith(h.world.ctx);
+    // X-2: one deadline for both. The refresh is planned against what the housekeeping left of the request's
+    // 270 seconds, not against a fresh 270 of its own (which would run past the 300 the route is allowed).
+    const started = h.world.ctx.now().getTime();
+    const [, tickOpts] = h.tick.mock.calls[0] as [unknown, { deadline: Date }];
+    const [syncCtx, syncOpts] = h.syncReferenceData.mock.calls[0] as [unknown, { deadline: Date }];
+    expect(syncCtx).toBe(h.world.ctx);
+    expect(tickOpts.deadline).toBeInstanceOf(Date);
+    expect(syncOpts.deadline).toBe(tickOpts.deadline);
+    expect(tickOpts.deadline.getTime()).toBe(started + 270_000);
+  });
+
+  it("gives the refresh the same deadline however long the housekeeping took", async () => {
+    const started = h.world.ctx.now().getTime();
+    h.tick.mockImplementation(async () => {
+      h.world.tick(200_000); // the housekeeping used 200 seconds
+      return TICKED;
+    });
+    await cron({ job: "sync" });
+    const [, syncOpts] = h.syncReferenceData.mock.calls[0] as [unknown, { deadline: Date }];
+    expect(syncOpts.deadline.getTime()).toBe(started + 270_000);
   });
 
   it("lets nobody in without the secret, signed in or not", async () => {

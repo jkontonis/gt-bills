@@ -40,7 +40,7 @@ const olderThan = (iso: string | null, ms: number, nowMs: number) => iso !== nul
 // 1 and 2: answers Reckon was still working on
 // ---------------------------------------------------------------------------------------------------------------------
 /** Collects the pending request recorded on the connection row. A finished list refresh is applied; others are dropped. */
-async function collectConnectionRequest(ctx: Ctx, conn: ReckonConnection): Promise<void> {
+async function collectConnectionRequest(ctx: Ctx, conn: ReckonConnection, deadline: Date): Promise<void> {
   const { repo } = ctx;
   const requestId = conn.pending_request_id;
   if (!requestId) return;
@@ -53,7 +53,7 @@ async function collectConnectionRequest(ctx: Ctx, conn: ReckonConnection): Promi
       ...(isSync && syncError ? { last_sync_error: syncError } : {}),
     });
 
-  const { outcome, responses } = await pollQbxml(ctx, "poll", requestId);
+  const { outcome, responses } = await pollQbxml(ctx, "poll", requestId, undefined, { deadline });
   const hopeless = olderThan(conn.pending_request_started_at, PENDING_HOPELESS_MS, ctx.now().getTime());
 
   if (outcome.kind === "complete" && responses) {
@@ -84,7 +84,7 @@ async function collectConnectionRequest(ctx: Ctx, conn: ReckonConnection): Promi
 }
 
 /** Collects the answer to one request document of bills. Returns how many bills changed status. */
-async function collectSend(ctx: Ctx, requestId: string | null, attempts: PostAttempt[]): Promise<number> {
+async function collectSend(ctx: Ctx, requestId: string | null, attempts: PostAttempt[], deadline: Date): Promise<number> {
   const { repo } = ctx;
   const batchId = attempts[0].batch_id;
   let changed = 0;
@@ -103,7 +103,7 @@ async function collectSend(ctx: Ctx, requestId: string | null, attempts: PostAtt
     await toUnknown("Reckon gave no reference number to collect the answer with.", null);
     return changed;
   }
-  const { outcome, responses } = await pollQbxml(ctx, "poll", requestId, batchId);
+  const { outcome, responses } = await pollQbxml(ctx, "poll", requestId, batchId, { deadline });
   const hopeless = attempts.every((a) => olderThan(a.started_at, PENDING_HOPELESS_MS, ctx.now().getTime()));
 
   if (outcome.kind === "complete" && responses) return applyPostResponses(ctx, batchId, responses, outcome.httpStatus);
@@ -129,7 +129,7 @@ async function collectSend(ctx: Ctx, requestId: string | null, attempts: PostAtt
   return changed;
 }
 
-async function collect(ctx: Ctx): Promise<number> {
+async function collect(ctx: Ctx, deadline: Date): Promise<number> {
   const { repo } = ctx;
   const before = await repo.getConnection();
   if (!before.pending_request_id && (await repo.listAttemptsByOutcome(["pending"])).length === 0) return 0;
@@ -139,14 +139,14 @@ async function collect(ctx: Ctx): Promise<number> {
   try {
     let changed = 0;
     const conn = await repo.getConnection();
-    if (conn.pending_request_id) await collectConnectionRequest(ctx, conn);
+    if (conn.pending_request_id) await collectConnectionRequest(ctx, conn, deadline);
 
     const groups = new Map<string, PostAttempt[]>();
     for (const attempt of await repo.listAttemptsByOutcome(["pending"])) {
       const groupKey = `${attempt.batch_id}\u0000${attempt.request_id ?? ""}`;
       groups.set(groupKey, [...(groups.get(groupKey) ?? []), attempt]);
     }
-    for (const attempts of groups.values()) changed += await collectSend(ctx, attempts[0].request_id, attempts);
+    for (const attempts of groups.values()) changed += await collectSend(ctx, attempts[0].request_id, attempts, deadline);
     return changed;
   } finally {
     await repo.releaseLock("collect", owner).catch(() => undefined);
@@ -213,8 +213,15 @@ async function releaseStuckDocuments(ctx: Ctx): Promise<number> {
 // ---------------------------------------------------------------------------------------------------------------------
 // The tick
 // ---------------------------------------------------------------------------------------------------------------------
-export async function tick(ctx: Ctx): Promise<TickResponse> {
-  const deadline = new Date(ctx.now().getTime() + FUNCTION_BUDGET_MS);
+/**
+ * `opts.deadline` is when the server function running this must be finished. Every call to Reckon made from here is
+ * planned against it (never given longer than the time left less ten seconds, never started with too little left).
+ * It defaults to FUNCTION_BUDGET_MS from now, which is right for a route that does nothing else and is allowed 300
+ * seconds (`maxDuration`); a route that goes on to do more work with Reckon afterwards (the scheduled refresh of
+ * the lists) passes the one deadline it shares with that work.
+ */
+export async function tick(ctx: Ctx, opts: { deadline?: Date } = {}): Promise<TickResponse> {
+  const deadline = opts.deadline ?? new Date(ctx.now().getTime() + FUNCTION_BUDGET_MS);
   let changed = 0;
   /** One step failing (Reckon not connected, Reckon down) must not stop the others. */
   const step = async (what: string, work: () => Promise<number>): Promise<void> => {
@@ -225,7 +232,7 @@ export async function tick(ctx: Ctx): Promise<TickResponse> {
     }
   };
 
-  await step("collecting answers from Reckon", () => collect(ctx));
+  await step("collecting answers from Reckon", () => collect(ctx, deadline));
   await step("checking unconfirmed sends against Reckon", () => reconcileOutstanding(ctx, { deadline }));
   await step("releasing bills left locked for sending", () => releaseAbandonedBills(ctx));
   await step("releasing documents left being read", () => releaseStuckDocuments(ctx));

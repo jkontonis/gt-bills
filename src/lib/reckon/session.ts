@@ -35,6 +35,8 @@ export const FUNCTION_BUDGET_MS = 270_000;
 export const CALL_MARGIN_MS = 10_000;
 /** Nothing is sent to Reckon with less than this left. */
 export const MIN_TIME_TO_SEND_MS = 60_000;
+/** An answer is not asked for (which changes nothing in Reckon) unless the call can be given at least this long. */
+export const MIN_TIME_TO_ASK_MS = 5_000;
 /** How long the "reckon" lock is held for when nobody lets go of it (a killed server): a little over one function's life. */
 export const RECKON_LOCK_SECONDS = 330;
 /** A "sending" attempt older than this was left behind by a server that was stopped mid-send. */
@@ -108,6 +110,7 @@ const SECRETS_KEY_MESSAGE =
 const UNREADABLE_SECRET_MESSAGE =
   "The app could not read its saved Reckon sign-in details. Ask whoever looks after the app to check its SECRETS_KEY setting. If that key has changed, an admin needs to connect to Reckon again and re-enter the company file password in Settings.";
 const OUT_OF_TIME_MESSAGE = "There was not enough time left to send this to Reckon safely, so nothing was sent. Try again.";
+const OUT_OF_TIME_TO_ASK_MESSAGE = "There was not enough time left to ask Reckon for its answer this time. It will be asked again shortly.";
 const INVALID_DOCUMENT_MESSAGE =
   "The app put together a request that Reckon would not accept, so nothing was sent. This is a fault in the app rather than anything you did. Contact support (whoever looks after the app) and tell them which bill it was.";
 const UNREADABLE_ANSWER_MESSAGE =
@@ -806,17 +809,25 @@ export async function runQbxml(ctx: Ctx, purpose: SubmitPurpose, requests: XmlNo
  * `outcome.kind`: complete (with `responses`), pending (ask again later), rejected (the original document was never
  * processed), or unknown (the check itself got nowhere: the original request is still an open question; see
  * isRequestGone for the case where Reckon no longer knows the RequestId).
- * Throws ReckonNotReadyError when there is no usable sign-in to ask with.
+ * Throws ReckonNotReadyError when there is no usable sign-in to ask with, or (code "busy") when `opts.deadline` is
+ * given and too little of the server function's life is left to wait for the answer: like every call to Reckon, the
+ * question is given no longer than the time left less CALL_MARGIN_MS.
  */
-export async function pollQbxml(ctx: Ctx, purpose: ReckonPurpose, requestId: string, batchId?: string): Promise<RunResult> {
+export async function pollQbxml(ctx: Ctx, purpose: ReckonPurpose, requestId: string, batchId?: string, opts: { deadline?: Date } = {}): Promise<RunResult> {
   const cfg = requireConfig(ctx);
   requireRefreshToken(await ctx.repo.getConnection());
   let token = await getAccessToken(ctx);
   const secrets = [token, cfg.subscriptionKey, cfg.clientSecret];
 
   const ask = async (accessToken: string): Promise<{ outcome: RahOutcome; durationMs: number }> => {
+    let timeoutMs = POLL_TIMEOUT_MS;
+    if (opts.deadline) {
+      const allowed = timeLeft(ctx, opts.deadline.getTime()) - CALL_MARGIN_MS;
+      if (allowed < MIN_TIME_TO_ASK_MS) throw new ReckonNotReadyError("busy", OUT_OF_TIME_TO_ASK_MESSAGE);
+      timeoutMs = Math.min(POLL_TIMEOUT_MS, allowed);
+    }
     const started = Date.now();
-    const outcome = cleanOutcome(await pollRequest(cfg, accessToken, requestId, { ...httpOpts(ctx), timeoutMs: POLL_TIMEOUT_MS }));
+    const outcome = cleanOutcome(await pollRequest(cfg, accessToken, requestId, { ...httpOpts(ctx), timeoutMs }));
     return { outcome, durationMs: Date.now() - started };
   };
   const entry = (asked: { outcome: RahOutcome; durationMs: number }, error?: string | null) => {

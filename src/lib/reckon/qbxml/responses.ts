@@ -508,16 +508,19 @@ export function toClasses(rs: QbxmlResponse): ClassRet[] {
  * reports for the AU edition; it is null when the company file does not send it. Which of Reckon's two tax settings
  * the flag follows ("Allow tax inclusive (gross) prices and costs to be entered", or showing figures gross) is not
  * said anywhere in Reckon's documents: the first is assumed, and is one of the things to check on the first live test.
+ * `usesVendorTaxCode` is SalesTaxPreferences/IsUsingVendorTaxCode: with it on, Reckon takes a bill line's tax code
+ * from the supplier and works the GST out itself, whatever GST amount is sent (see lib/bills/validate).
  */
 export function toTaxPreferences(rs: QbxmlResponse): TaxPreferencesRet {
   expectResponse(rs, ["PreferencesQueryRs"], "toTaxPreferences");
   const ret = rs.rets.find((r) => r.name === "PreferencesRet");
   if (!ret) throw new QbxmlParseError(`The PreferencesQueryRs holds no preferences (status ${rs.statusCode}: ${rs.statusMessage ?? "no message"}).`);
   const tax = sub(ret.value, "SalesTaxPreferences", "PreferencesRet");
-  if (!tax) return { usesTaxInclusiveAmounts: null, defaultTaxableCode: null, defaultNonTaxableCode: null };
+  if (!tax) return { usesTaxInclusiveAmounts: null, usesVendorTaxCode: null, defaultTaxableCode: null, defaultNonTaxableCode: null };
   const where = "SalesTaxPreferences";
   return {
     usesTaxInclusiveAmounts: bool(tax, "IsUsingAmountsIncludeTax", where),
+    usesVendorTaxCode: bool(tax, "IsUsingVendorTaxCode", where),
     defaultTaxableCode: refName(tax, "DefaultTaxableSalesTaxCodeRef", where),
     defaultNonTaxableCode: refName(tax, "DefaultNonTaxableSalesTaxCodeRef", where),
   };

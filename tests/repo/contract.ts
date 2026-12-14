@@ -37,19 +37,19 @@ const DOCUMENT_KEYS = [
   "source_from", "source_ref", "status", "storage_path", "uploaded_by",
 ];
 const BILL_KEYS = [
-  "acknowledged_warnings", "approved_at", "approved_by", "bank_account_printed", "bank_bsb_printed", "confidence", "created_at",
-  "created_by", "discard_reason", "doc_type", "document_id", "due_date", "extraction", "gst_cents", "id", "invoice_date",
+  "acknowledged_warnings", "approved_at", "approved_by", "approved_version", "bank_account_printed", "bank_bsb_printed", "confidence",
+  "created_at", "created_by", "discard_reason", "doc_type", "document_id", "due_date", "extraction", "gst_cents", "id", "invoice_date",
   "invoice_number", "line_mode", "memo", "page_from", "page_to", "po_number", "post_error", "posted_at", "posted_by",
-  "reader_note", "reckon_total_cents", "reckon_txn_id", "ref_number", "status", "subtotal_cents", "supplier_abn_printed",
-  "supplier_list_id", "supplier_name_printed", "total_cents", "updated_at", "version",
+  "reader_note", "reckon_duplicate", "reckon_total_cents", "reckon_txn_id", "ref_number", "status", "subtotal_cents",
+  "supplier_abn_printed", "supplier_list_id", "supplier_name_printed", "total_cents", "updated_at", "version",
 ];
 const LINE_KEYS = [
   "account_list_id", "amount_ex_cents", "bill_id", "class_list_id", "description", "gst_cents", "id", "item_list_id", "position",
   "quantity", "target", "tax_code", "unit_price",
 ];
 const ATTEMPT_KEYS = [
-  "batch_id", "bill_id", "http_status", "id", "marker", "outcome", "request_id", "resolved_at", "started_at", "started_by",
-  "status_code", "status_message", "txn_id",
+  "batch_id", "bill_id", "http_status", "id", "marker", "outcome", "request_id", "resolved_at", "sent_doc_type", "sent_ref_number",
+  "sent_supplier_list_id", "started_at", "started_by", "status_code", "status_message", "txn_id",
 ];
 const LOG_KEYS = ["batch_id", "created_at", "duration_ms", "error", "http_status", "id", "purpose", "request_id", "request_xml", "response_xml"];
 const CONNECTION_KEYS = [
@@ -420,6 +420,8 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
           acknowledged_warnings: ["total_mismatch", "new_bank_details"],
           approved_by: null,
           approved_at: null,
+          approved_version: null,
+          reckon_duplicate: null,
           posted_by: null,
           posted_at: null,
           reckon_txn_id: null,
@@ -764,20 +766,46 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(["from A", "from B"]).toContain(stored?.memo);
       });
 
-      it("can be saved while needs_review, approved or post_failed", async () => {
+      it("can be saved while needs_review, approved or post_failed, and a save always leaves the bill to be checked with no approval on it", async () => {
         const bill = await seedBill();
         expect((await repo.saveBill(bill.id, 1, { memo: "while needs_review" })).version).toBe(2);
-        await repo.transitionBill(bill.id, ["needs_review"], "approved");
-        expect((await repo.saveBill(bill.id, 2, { memo: "while approved" })).version).toBe(3);
-        await repo.transitionBill(bill.id, ["approved"], "posting");
+
+        // approved, then changed: what was approved is no longer what the bill says, so the approval goes with the save
+        const approval = { approved_at: "2026-12-14T02:00:00Z", approved_version: 2 };
+        expect(await repo.transitionBill(bill.id, ["needs_review"], "approved", approval)).toMatchObject({ status: "approved", approved_version: 2 });
+        const changed = await repo.saveBill(bill.id, 2, { memo: "while approved" });
+        expect(changed).toMatchObject({ version: 3, status: "needs_review", approved_by: null, approved_at: null, approved_version: null, memo: "while approved" });
+        expect(await repo.getBill(bill.id)).toEqual(changed);
+        // ... and it cannot be sent as it is: there is nothing to claim, and no other way into "posting"
+        expect(await repo.claimBill(bill.id)).toBeNull();
+        expect(await repo.transitionBill(bill.id, ["approved", "post_failed"], "posting")).toBeNull();
+
+        // approved again, sent, not taken by Reckon, then changed: the same, whatever Reckon's reason was
+        await repo.transitionBill(bill.id, ["needs_review"], "approved", { ...approval, approved_version: 3 });
+        expect(await repo.claimBill(bill.id)).toMatchObject({ status: "posting", version: 3, approved_version: 3 });
         await repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: "Reckon said no." });
         const saved = await repo.saveBill(bill.id, 3, { memo: "while post_failed" });
-        expect(saved).toMatchObject({ version: 4, status: "post_failed", post_error: "Reckon said no.", memo: "while post_failed" });
+        expect(saved).toMatchObject({ version: 4, status: "needs_review", approved_by: null, approved_at: null, approved_version: null, post_error: "Reckon said no.", memo: "while post_failed" });
+        expect(await repo.claimBill(bill.id)).toBeNull();
+        expect(await repo.transitionBill(bill.id, ["approved", "post_failed"], "posting")).toBeNull();
+        expect((await repo.getBill(bill.id))?.status).toBe("needs_review");
+
+        // a save with nothing in it is still a save: the version moves, so the approval cannot stand
+        await repo.transitionBill(bill.id, ["needs_review"], "approved", { ...approval, approved_version: 4 });
+        expect(await repo.saveBill(bill.id, 4, {})).toMatchObject({ version: 5, status: "needs_review", approved_version: null });
+      });
+
+      it("never lets a save choose the status or the approval for itself", async () => {
+        const bill = await seedBill();
+        const sneaky = { memo: "edited", status: "approved", approved_version: 2, approved_at: "2026-12-14T02:00:00Z", reckon_duplicate: null };
+        const saved = await repo.saveBill(bill.id, 1, sneaky as never);
+        expect(saved).toMatchObject({ memo: "edited", status: "needs_review", approved_version: null, approved_at: null, version: 2 });
+        expect(await repo.claimBill(bill.id)).toBeNull();
       });
 
       it("refuses a save in any other status with BillNotEditableError and changes nothing", async () => {
         const cases: { status: BillStatus; extra?: Partial<NewBill> }[] = [
-          { status: "posting" },
+          { status: "posting", extra: { approved_version: 1 } },
           { status: "post_unknown" },
           { status: "posted", extra: { reckon_txn_id: "TXN-1" } },
           { status: "discarded" },
@@ -842,15 +870,15 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
     describe("bills: status changes", () => {
       it("moves a bill and applies the system's fields, without touching the version or anything else", async () => {
         const bill = await repo.createBill(newBill({ memo: "as checked", total_cents: 11000 }), [newLine(0)]);
-        const approved = await repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "2026-12-14T02:03:04.000Z" });
+        const approved = await repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "2026-12-14T02:03:04.000Z", approved_version: 1 });
         expect(approved).not.toBeNull();
         expect(sortedKeys(approved as object)).toEqual(BILL_KEYS);
-        expect(approved).toMatchObject({ id: bill.id, status: "approved", version: 1, memo: "as checked", total_cents: 11000, approved_by: null });
+        expect(approved).toMatchObject({ id: bill.id, status: "approved", version: 1, approved_version: 1, memo: "as checked", total_cents: 11000, approved_by: null });
         expect(moment(approved?.approved_at ?? null)).toBe(Date.parse("2026-12-14T02:03:04.000Z"));
         expect(moment(approved?.updated_at ?? null)).toBeGreaterThanOrEqual(moment(bill.updated_at));
 
-        const posting = await repo.transitionBill(bill.id, ["approved"], "posting");
-        expect(posting).toMatchObject({ status: "posting", version: 1 });
+        const posting = await repo.claimBill(bill.id);
+        expect(posting).toMatchObject({ status: "posting", version: 1, approved_version: 1 });
         expect(moment(posting?.approved_at ?? null)).toBe(Date.parse("2026-12-14T02:03:04.000Z"));
 
         const posted = await repo.transitionBill(bill.id, ["posting", "post_unknown"], "posted", { posted_at: "2026-12-14T02:10:00Z", reckon_txn_id: "1A2B-1700000000", reckon_total_cents: 11000, post_error: null });
@@ -889,7 +917,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
       });
 
       it("refuses to mark a bill posted without Reckon's transaction id", async () => {
-        const bill = await repo.createBill(newBill({ status: "posting" }), []);
+        const bill = await repo.createBill(newBill({ status: "posting", approved_version: 1 }), []);
         await expect(repo.transitionBill(bill.id, ["posting"], "posted")).rejects.toThrow();
         await expect(repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "" })).rejects.toThrow();
         expect((await repo.getBill(bill.id))?.status).toBe("posting");
@@ -906,7 +934,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
           expect(failure).toBeInstanceOf(RepoInputError);
           expect((failure as RepoInputError).message).toBe(WORDS);
         };
-        const bill = await repo.createBill(newBill({ status: "posting" }), []);
+        const bill = await repo.createBill(newBill({ status: "posting", approved_version: 1 }), []);
 
         // nothing said about the id, an empty one, none, and other fields without it
         await refused(repo.transitionBill(bill.id, ["posting"], "posted"));
@@ -989,15 +1017,110 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
       });
 
       it("lets exactly one of two concurrent senders take a bill", async () => {
-        const bill = await repo.createBill(newBill({ status: "approved" }), [newLine(0)]);
-        const results = await Promise.all([repo.transitionBill(bill.id, ["approved"], "posting"), repo.transitionBill(bill.id, ["approved"], "posting")]);
+        const bill = await repo.createBill(newBill({ status: "approved", approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }), [newLine(0)]);
+        const results = await Promise.all([repo.claimBill(bill.id), repo.claimBill(bill.id), repo.claimBill(bill.id)]);
         expect(results.filter((r) => r !== null)).toHaveLength(1);
         expect(results.find((r) => r !== null)).toMatchObject({ id: bill.id, status: "posting" });
         expect((await repo.getBill(bill.id))?.status).toBe("posting");
+
+        // (the plain status change is held to the same rule when it is used for this)
+        const other = await repo.createBill(newBill({ status: "approved", approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }), []);
+        const moved = await Promise.all([repo.transitionBill(other.id, ["approved"], "posting"), repo.transitionBill(other.id, ["approved"], "posting")]);
+        expect(moved.filter((r) => r !== null)).toHaveLength(1);
+      });
+
+      it("claims a bill for sending only when it is approved exactly as it now stands", async () => {
+        const approval = { approved_at: "2026-12-14T02:00:00Z", approved_version: 1 };
+
+        // approved as it stands: claimed, with the last failure's message cleared and nothing else touched
+        const ready = await repo.createBill(newBill({ status: "approved", memo: "as checked", post_error: "An older note", ...approval }), [newLine(0)]);
+        const claimed = await repo.claimBill(ready.id);
+        expect(claimed).not.toBeNull();
+        expect(sortedKeys(claimed as object)).toEqual(BILL_KEYS);
+        expect(claimed).toMatchObject({ id: ready.id, status: "posting", version: 1, approved_version: 1, post_error: null, memo: "as checked" });
+        expect(moment(claimed?.approved_at ?? null)).toBe(Date.parse("2026-12-14T02:00:00Z"));
+        // ... once
+        expect(await repo.claimBill(ready.id)).toBeNull();
+
+        // not sent, untouched since: it can be sent again as approved
+        await repo.transitionBill(ready.id, ["posting"], "post_failed", { post_error: "Reckon was not answering." });
+        expect(await repo.claimBill(ready.id)).toMatchObject({ status: "posting", post_error: null });
+
+        // never approved, an approval for an older version, an approval with no time on it: none can be claimed
+        const never = await repo.createBill(newBill({ status: "approved" }), []);
+        const failedNever = await repo.createBill(newBill({ status: "post_failed", post_error: "No." }), []);
+        const noTime = await repo.createBill(newBill({ status: "approved", approved_version: 1 }), []);
+        const older = await repo.createBill(newBill({ status: "needs_review" }), []);
+        await repo.saveBill(older.id, 1, { memo: "v2" });
+        await repo.transitionBill(older.id, ["needs_review"], "approved", { approved_at: "2026-12-14T02:00:00Z", approved_version: 1 });
+        for (const b of [never, failedNever, noTime, older]) {
+          const before = await repo.getBill(b.id);
+          expect(await repo.claimBill(b.id)).toBeNull();
+          expect(await repo.getBill(b.id)).toEqual(before);
+        }
+
+        // every status but approved and post_failed is left alone, as is a bill that is not there
+        for (const status of ALL_STATUSES.filter((s) => s !== "approved" && s !== "post_failed")) {
+          const b = await repo.createBill(newBill({ status, ...approval, reckon_txn_id: status === "posted" ? "T-1" : null }), []);
+          expect(await repo.claimBill(b.id), status).toBeNull();
+          expect((await repo.getBill(b.id))?.status).toBe(status);
+        }
+        expect(await repo.claimBill(MISSING)).toBeNull();
+        expect(await repo.claimBill("not-an-id")).toBeNull();
+      });
+
+      it("refuses any other way of putting a bill into 'posting' that is not approved as it stands, in the same words from every Repo", async () => {
+        const WORDS = "A bill cannot be sent to Reckon unless it is approved exactly as it now stands.";
+        const refused = async (attempt: Promise<unknown>) => {
+          const failure = await attempt.then(
+            () => null,
+            (e: unknown) => e,
+          );
+          expect(failure).toBeInstanceOf(RepoInputError);
+          expect((failure as RepoInputError).message).toBe(WORDS);
+        };
+        // by a status change: no approval at all, and an approval for another version
+        const never = await repo.createBill(newBill({ status: "approved" }), []);
+        await refused(repo.transitionBill(never.id, ["approved"], "posting"));
+        await refused(repo.transitionBill(never.id, ["approved"], "posting", { approved_version: 2 }));
+        expect(await repo.getBill(never.id)).toEqual(never);
+        const failed = await repo.createBill(newBill({ status: "post_failed", post_error: "No." }), []);
+        await refused(repo.transitionBill(failed.id, ["approved", "post_failed"], "posting", { post_error: null }));
+        expect(await repo.getBill(failed.id)).toEqual(failed);
+        // by taking the approval off a bill that is on its way
+        const sending = await repo.createBill(newBill({ status: "posting", approved_version: 1 }), []);
+        await refused(repo.transitionBill(sending.id, ["posting"], "posting", { approved_version: null }));
+        expect(await repo.getBill(sending.id)).toEqual(sending);
+        // by creating one there
+        await refused(repo.createBill(newBill({ status: "posting" }), []));
+        await refused(repo.createBill(newBill({ status: "posting", approved_version: 2 }), []));
+        // the approval's version is a whole number from 1
+        for (const bad of [0, -1, 1.5, "1"]) {
+          await expect(repo.transitionBill(never.id, ["approved"], "approved", { approved_version: bad as never }), String(bad)).rejects.toBeInstanceOf(RepoInputError);
+        }
+      });
+
+      it("keeps what Reckon already has under the bill's Ref No. exactly as it was recorded, and clears it when told to", async () => {
+        const bill = await repo.createBill(newBill({ status: "approved", approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }), []);
+        const hold = { supplier_list_id: "S-1", ref_number: "INV-1001", doc_type: "bill" as const, txn_ids: ["1A2B-1700000000", "1A2C-1700000001"], message: "Reckon already has a bill from this supplier with this Ref No." };
+        await repo.claimBill(bill.id);
+        const held = await repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: hold.message, reckon_duplicate: hold });
+        expect(held).toMatchObject({ status: "post_failed", post_error: hold.message });
+        expect(held?.reckon_duplicate).toEqual(hold);
+        expect((await repo.getBill(bill.id))?.reckon_duplicate).toEqual(hold);
+        expect((await repo.listBills()).find((b) => b.id === bill.id)?.reckon_duplicate).toEqual(hold);
+        // a save leaves it for the caller to judge (the service clears it when the supplier, Ref No. or type changed)
+        expect((await repo.saveBill(bill.id, 1, { memo: "looked at" })).reckon_duplicate).toEqual(hold);
+        expect((await repo.transitionBill(bill.id, ["needs_review"], "needs_review", { reckon_duplicate: null }))?.reckon_duplicate).toBeNull();
+
+        for (const bad of ["held", 7, [], { ref_number: "X" }, { ...hold, txn_ids: "T-1" }, { ...hold, txn_ids: [1] }, { ...hold, doc_type: "invoice" }, { ...hold, supplier_list_id: null }]) {
+          await expect(repo.transitionBill(bill.id, ["needs_review"], "needs_review", { reckon_duplicate: bad as never }), JSON.stringify(bad)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        expect((await repo.getBill(bill.id))?.reckon_duplicate).toBeNull();
       });
 
       it("lets exactly one of many concurrent status changes win, whatever they are racing to do", async () => {
-        const bill = await repo.createBill(newBill({ status: "approved" }), []);
+        const bill = await repo.createBill(newBill({ status: "approved", approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }), []);
         const racers = Array.from({ length: 12 }, (_, i) =>
           i % 3 === 0
             ? repo.transitionBill(bill.id, ["approved"], "needs_review")
@@ -1016,7 +1139,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
       it("can walk a bill through every status", async () => {
         const bill = await repo.createBill(newBill(), []);
         const steps: [BillStatus[], BillStatus, Record<string, unknown>?][] = [
-          [["needs_review"], "approved"],
+          [["needs_review"], "approved", { approved_at: "2026-12-14T02:00:00Z", approved_version: 1 }],
           [["approved"], "posting"],
           [["posting"], "post_unknown", { post_error: "No answer from Reckon yet." }],
           [["post_unknown"], "post_failed", { post_error: "Not found in Reckon." }],
@@ -1161,6 +1284,104 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
     });
 
     // ---------------------------------------------------------------------------------------------------------------
+    describe("bills: in Reckon, with something still to check there", () => {
+      const DIFFERS = "This bill is in Reckon, but the totals differ: Reckon has $110.01 and this bill is for $110.00. Open it in Reckon and check the GST on each line.";
+      const TWICE = "Reckon holds this bill twice (Ref No. A-2). Open the supplier in Reckon and delete one of the two.";
+      const posted = (overrides: Partial<NewBill>) => newBill({ status: "posted", reckon_txn_id: unique("T"), posted_at: "2026-12-10T01:00:00Z", ...overrides });
+
+      it("counts and lists posted bills that have something recorded against them, most recently sent first", async () => {
+        await repo.syncSuppliers([supplier("S-1", "Acme Packaging Pty Ltd")], true);
+        const doc = await repo.createDocument(newDoc({ file_name: "acme-1.pdf" }));
+        expect(await repo.listPostedToCheck()).toEqual({ count: 0, bills: [] });
+
+        const reading = { supplier_name: "Acme Packaging", lines: [] };
+        const older = await repo.createBill(
+          posted({ document_id: doc.id, supplier_list_id: "S-1", supplier_name_printed: "ACME", ref_number: "A-1", total_cents: 11000, reckon_total_cents: 11001, post_error: DIFFERS, posted_at: "2026-12-10T01:00:00Z", extraction: reading }),
+          [newLine(0)],
+        );
+        const newer = await repo.createBill(posted({ supplier_list_id: "S-9", supplier_name_printed: "Zed Transport", ref_number: "A-2", post_error: TWICE, posted_at: "2026-12-12T01:00:00Z" }), []);
+        // none of these is waiting for anyone: in Reckon with nothing against it, or not in Reckon at all
+        await repo.createBill(posted({ ref_number: "A-3", post_error: null, posted_at: "2026-12-13T01:00:00Z" }), []);
+        await repo.createBill(posted({ ref_number: "A-7", post_error: "", posted_at: "2026-12-13T02:00:00Z" }), []); // (an empty note says nothing)
+        await repo.createBill(newBill({ status: "post_failed", ref_number: "A-4", post_error: "Reckon would not create this bill." }), []);
+        await repo.createBill(newBill({ status: "post_unknown", ref_number: "A-5", post_error: "No answer from Reckon yet." }), []);
+        await repo.createBill(newBill({ status: "needs_review", ref_number: "A-6" }), []);
+
+        const found = await repo.listPostedToCheck();
+        expect(found.count).toBe(2);
+        expect(ids(found.bills)).toEqual([newer.id, older.id]);
+        expect(sortedKeys(found.bills[1])).toEqual([...BILL_KEYS, "document_file_name", "supplier_name"].sort());
+        // the name in Reckon when the supplier is matched, the printed name otherwise; and never the AI's reading
+        expect(found.bills[1]).toMatchObject({ supplier_name: "Acme Packaging Pty Ltd", document_file_name: "acme-1.pdf", total_cents: 11000, reckon_total_cents: 11001, post_error: DIFFERS, status: "posted", extraction: null });
+        expect(found.bills[0]).toMatchObject({ supplier_name: "Zed Transport", document_file_name: null, post_error: TWICE, extraction: null });
+        expect((await repo.getBill(older.id))?.extraction).toEqual(reading);
+        const { lines, ...stored } = older;
+        expect(lines).toHaveLength(1);
+        expect(found.bills[1]).toEqual({ ...stored, extraction: null, supplier_name: "Acme Packaging Pty Ltd", document_file_name: "acme-1.pdf" });
+      });
+
+      it("counts them all, however few are listed", async () => {
+        const made: string[] = [];
+        for (let day = 1; day <= 5; day++) {
+          made.push((await repo.createBill(posted({ ref_number: `B-${day}`, post_error: DIFFERS, posted_at: `2026-12-0${day}T01:00:00Z` }), [])).id);
+        }
+        const newestFirst = [...made].reverse();
+        expect(await repo.listPostedToCheck({ limit: 0 })).toEqual({ count: 5, bills: [] });
+        const two = await repo.listPostedToCheck({ limit: 2 });
+        expect(two.count).toBe(5);
+        expect(ids(two.bills)).toEqual(newestFirst.slice(0, 2));
+        expect(ids((await repo.listPostedToCheck({})).bills)).toEqual(newestFirst);
+        expect(ids((await repo.listPostedToCheck({ limit: 50 })).bills)).toEqual(newestFirst);
+        await expect(repo.listPostedToCheck({ limit: "2" } as never)).rejects.toBeInstanceOf(RepoInputError);
+      });
+
+      it("follows a bill: listed from the moment something is recorded against it until it is marked as checked", async () => {
+        const bill = await repo.createBill(newBill({ status: "posting", approved_at: "2026-12-14T02:00:00Z", approved_version: 1, ref_number: "C-1", total_cents: 11000 }), []);
+        expect((await repo.listPostedToCheck()).count).toBe(0);
+        await repo.transitionBill(bill.id, ["posting"], "posted", { reckon_txn_id: "T-77", reckon_total_cents: 11001, posted_at: "2026-12-14T03:00:00Z", post_error: DIFFERS });
+        expect(ids((await repo.listPostedToCheck()).bills)).toEqual([bill.id]);
+
+        const cleared = await repo.clearPostedNote(bill.id, DIFFERS);
+        expect(cleared).toMatchObject({ id: bill.id, status: "posted", post_error: null, reckon_txn_id: "T-77", reckon_total_cents: 11001, total_cents: 11000, version: 1 });
+        expect(await repo.getBill(bill.id)).toMatchObject({ status: "posted", post_error: null, reckon_total_cents: 11001 });
+        expect(await repo.listPostedToCheck()).toEqual({ count: 0, bills: [] });
+        // and back again when something new is recorded
+        await repo.transitionBill(bill.id, ["posted"], "posted", { post_error: TWICE });
+        expect((await repo.listPostedToCheck()).count).toBe(1);
+      });
+
+      it("clears only the words the person was shown: a note that has changed since, or was never there, is left alone", async () => {
+        const bill = await repo.createBill(posted({ ref_number: "D-1", post_error: DIFFERS }), []);
+        const plain = await repo.createBill(posted({ ref_number: "D-2", post_error: null }), []);
+        const failed = await repo.createBill(newBill({ status: "post_failed", ref_number: "D-3", post_error: DIFFERS }), []);
+
+        // something else was recorded after the person opened the bill
+        await repo.transitionBill(bill.id, ["posted"], "posted", { post_error: `${DIFFERS} ${TWICE}` });
+        expect(await repo.clearPostedNote(bill.id, DIFFERS)).toBeNull();
+        expect((await repo.getBill(bill.id))?.post_error).toBe(`${DIFFERS} ${TWICE}`);
+        expect(await repo.clearPostedNote(bill.id, "")).toBeNull();
+        expect(await repo.clearPostedNote(bill.id, DIFFERS.toUpperCase())).toBeNull();
+        // a bill that is not in Reckon keeps its reason: this is not a way to wipe why a send failed
+        expect(await repo.clearPostedNote(failed.id, DIFFERS)).toBeNull();
+        expect(await repo.getBill(failed.id)).toMatchObject({ status: "post_failed", post_error: DIFFERS });
+        expect(await repo.clearPostedNote(plain.id, DIFFERS)).toBeNull();
+        expect(await repo.clearPostedNote(MISSING, DIFFERS)).toBeNull();
+        expect(await repo.clearPostedNote("not-an-id", DIFFERS)).toBeNull();
+        expect((await repo.listPostedToCheck()).count).toBe(1);
+
+        // the words as they now stand, punctuation and all
+        expect(await repo.clearPostedNote(bill.id.toUpperCase(), `${DIFFERS} ${TWICE}`)).toMatchObject({ id: bill.id, post_error: null });
+        expect((await repo.listPostedToCheck()).count).toBe(0);
+      });
+
+      it("lets exactly one of two people marking the same bill as checked do it", async () => {
+        const bill = await repo.createBill(posted({ ref_number: "E-1", post_error: DIFFERS }), []);
+        const results = await Promise.all([repo.clearPostedNote(bill.id, DIFFERS), repo.clearPostedNote(bill.id, DIFFERS), repo.clearPostedNote(bill.id, DIFFERS)]);
+        expect(results.filter((r) => r !== null)).toHaveLength(1);
+      });
+    });
+
+    // ---------------------------------------------------------------------------------------------------------------
     describe("bills: one supplier's recent bills, for the looser duplicate check", () => {
       it("lists the supplier's bills dated on or after the day asked for, and those with no date, newest first", async () => {
         const old = await repo.createBill(newBill({ supplier_list_id: "S-1", invoice_date: "2025-11-01", ref_number: "OLD-1" }), []);
@@ -1252,7 +1473,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         const attempt = await repo.createAttempt(newAttempt(bill.id, { batch_id: "batch-7", marker: "GTB-7K2M9QXA" }));
         expect(sortedKeys(attempt)).toEqual(ATTEMPT_KEYS);
         expect(attempt.id).toMatch(UUID);
-        expect(attempt).toMatchObject({ bill_id: bill.id, batch_id: "batch-7", marker: "GTB-7K2M9QXA", outcome: "sending", request_id: null, http_status: null, status_code: null, status_message: null, txn_id: null, started_by: null, resolved_at: null });
+        expect(attempt).toMatchObject({ bill_id: bill.id, batch_id: "batch-7", marker: "GTB-7K2M9QXA", outcome: "sending", request_id: null, http_status: null, status_code: null, status_message: null, txn_id: null, started_by: null, resolved_at: null, sent_supplier_list_id: null, sent_ref_number: null, sent_doc_type: null });
         expectRecent(attempt.started_at);
 
         const pending = await repo.updateAttempt(attempt.id, { outcome: "pending", request_id: "req-123", http_status: 202 });
@@ -1265,6 +1486,19 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
 
         expect(await repo.updateAttempt(attempt.id, {})).toEqual(done);
         expect(await repo.listAttempts(bill.id)).toEqual([done]);
+      });
+
+      it("keeps the supplier, Ref No. and type a bill was sent under, so it can be looked for in Reckon after the bill is changed", async () => {
+        const bill = await repo.createBill(newBill(), []);
+        const sent = await repo.createAttempt({ ...newAttempt(bill.id), sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit" });
+        expect(sent).toMatchObject({ sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit" });
+        // an update of the outcome leaves them as they were
+        const later = await repo.updateAttempt(sent.id, { outcome: "unknown" });
+        expect(later).toMatchObject({ outcome: "unknown", sent_supplier_list_id: "80000001-1700000000", sent_ref_number: "INV-1001", sent_doc_type: "credit" });
+        expect(await repo.listAttempts(bill.id)).toEqual([later]);
+        expect((await repo.listAttemptsByOutcome(["unknown"])).find((a) => a.id === sent.id)).toEqual(later);
+        await expect(repo.createAttempt({ ...newAttempt(bill.id), sent_doc_type: "invoice" as never })).rejects.toBeInstanceOf(RepoInputError);
+        await expect(repo.createAttempt({ ...newAttempt(bill.id), sent_ref_number: 7 as never })).rejects.toBeInstanceOf(RepoInputError);
       });
 
       it("refuses an attempt that cannot be stored, or for a bill that does not exist", async () => {
@@ -1577,19 +1811,34 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
     // ---------------------------------------------------------------------------------------------------------------
     describe("settings and the Reckon connection", () => {
       it("starts with the default settings", async () => {
-        expect(await repo.getSettings()).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 65 });
+        expect(await repo.getSettings()).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 65, reckon_uses_supplier_tax_code: null });
       });
 
       it("saves only the settings that are given", async () => {
         const saved = await repo.saveSettings({ amounts_mode: "gross", unknown_grace_minutes: 90, ap_account_list_id: "A-20" });
-        expect(saved).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "gross", ap_account_list_id: "A-20", unknown_grace_minutes: 90 });
+        expect(saved).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "gross", ap_account_list_id: "A-20", unknown_grace_minutes: 90, reckon_uses_supplier_tax_code: null });
         expect(await repo.getSettings()).toEqual(saved);
         const again = await repo.saveSettings({ gst_tax_code: "GST", ap_account_list_id: null, amounts_mode: undefined });
-        expect(again).toEqual({ gst_tax_code: "GST", gst_free_tax_code: "NCF", amounts_mode: "gross", ap_account_list_id: null, unknown_grace_minutes: 90 });
+        expect(again).toEqual({ gst_tax_code: "GST", gst_free_tax_code: "NCF", amounts_mode: "gross", ap_account_list_id: null, unknown_grace_minutes: 90, reckon_uses_supplier_tax_code: null });
         expect(await repo.saveSettings({})).toEqual(again);
         expect(await repo.saveSettings({ unknown_grace_minutes: 0 })).toMatchObject({ unknown_grace_minutes: 0 });
         // a stray key is not a setting
         expect(await repo.saveSettings({ id: 2, secret: "x" } as never)).toEqual({ ...again, unknown_grace_minutes: 0 });
+      });
+
+      it("keeps what Reckon said about taking tax codes from its suppliers: yes, no, or not known", async () => {
+        // copied from Reckon with the lists (lib/reckon/sync); the check that warns before a send reads it from here
+        expect((await repo.getSettings()).reckon_uses_supplier_tax_code).toBeNull();
+        expect((await repo.saveSettings({ reckon_uses_supplier_tax_code: true })).reckon_uses_supplier_tax_code).toBe(true);
+        expect((await repo.getSettings()).reckon_uses_supplier_tax_code).toBe(true);
+        // another setting being saved leaves it alone
+        expect((await repo.saveSettings({ unknown_grace_minutes: 70 })).reckon_uses_supplier_tax_code).toBe(true);
+        expect((await repo.saveSettings({ reckon_uses_supplier_tax_code: false })).reckon_uses_supplier_tax_code).toBe(false);
+        expect((await repo.saveSettings({ reckon_uses_supplier_tax_code: null })).reckon_uses_supplier_tax_code).toBeNull();
+        for (const wrong of ["yes", 1, "true"]) {
+          await expect(repo.saveSettings({ reckon_uses_supplier_tax_code: wrong } as never)).rejects.toBeInstanceOf(RepoInputError);
+        }
+        expect((await repo.getSettings()).reckon_uses_supplier_tax_code).toBeNull();
       });
 
       it("refuses settings that cannot be stored", async () => {
@@ -1605,7 +1854,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         for (const patch of bad) {
           await expect(repo.saveSettings({ gst_tax_code: "XXX", ...patch } as never)).rejects.toBeInstanceOf(RepoInputError);
         }
-        expect(await repo.getSettings()).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 65 });
+        expect(await repo.getSettings()).toEqual({ gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 65, reckon_uses_supplier_tax_code: null });
       });
 
       it("starts with an empty connection", async () => {
@@ -1851,6 +2100,8 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(approved).toMatchObject({ approved_by: staffId, created_by: staffId, posted_by: null });
         const attempt = await repo.createAttempt(newAttempt(bill.id, { started_by: staffId.toUpperCase() }));
         expect(attempt.started_by).toBe(staffId);
+        // a change after approval takes the approver's name off with the approval
+        expect(await repo.saveBill(bill.id, 1, { memo: "changed after approval" })).toMatchObject({ status: "needs_review", approved_by: null, approved_at: null, created_by: staffId });
       });
     });
 

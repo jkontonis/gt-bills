@@ -15,11 +15,12 @@ import BillsTable from "./BillsTable";
 import DropArea from "./DropArea";
 import { count } from "./format";
 import ProblemsPanel from "./ProblemsPanel";
+import ReckonChecksPanel from "./ReckonChecksPanel";
 import SearchBox from "./SearchBox";
 import SendPanel from "./SendPanel";
 import SendStatus from "./SendStatus";
 import { onSendSettled, takeUnseenSendChanges } from "./sendStore";
-import { BILL_LIST_LIMIT, DEFAULT_INBOX_TAB, INBOX_TABS, countForInboxTab, inboxTab, type InboxBill, type InboxTabId } from "./tabs";
+import { BILL_LIST_LIMIT, DEFAULT_INBOX_TAB, INBOX_TABS, inboxTab, inboxTabCount, inboxTabHref, inboxTabNeedsAttention, type InboxBill, type InboxTabId } from "./tabs";
 import UploadList from "./UploadList";
 import UploadProvider from "./UploadProvider";
 import { onUploadsSettled, takeUnseenUploadChanges } from "./uploadStore";
@@ -36,6 +37,12 @@ export interface InboxScreenProps {
   documents: DocumentRow[];
   /** The search the server applied (In Reckon and Discarded only). */
   search: string;
+  /**
+   * Bills that are in Reckon but still need a person to check them there (Reckon's total is not the bill's, say):
+   * how many there are, and the most recently sent of them. They are counted on "Sending and problems" and listed
+   * there, whichever tab `bills` is for.
+   */
+  toCheck: { count: number; bills: InboxBill[] };
 }
 
 /**
@@ -44,6 +51,7 @@ export interface InboxScreenProps {
  *   SendStatus        the send to Reckon in progress, then its outcome
  *   UploadList        the files added in this browser tab, each with its progress
  *   AttentionFiles    files (from anyone) that did not become bills
+ *   a red notice      when a bill is in Reckon but needs checking there (on every tab, until it is marked as checked)
  *   Tabs              To check, Ready to send, Sending and problems, In Reckon, Discarded, each with its count
  *   the open tab      a list of bills; Ready to send adds tick boxes and the send button
  *
@@ -51,7 +59,7 @@ export interface InboxScreenProps {
  * itself: after anything changes (a file is read, bills are sent, a file is removed) it calls router.refresh() and
  * the server sends fresh props. Tabs and the search live in the address bar, so they survive that.
  */
-export default function InboxScreen({ tabId, bills, hasMore, counts, documents, search }: InboxScreenProps) {
+export default function InboxScreen({ tabId, bills, hasMore, counts, documents, search, toCheck }: InboxScreenProps) {
   const router = useRouter();
   const staff = useStaff();
   const { refData, isEmpty } = useRefData();
@@ -104,6 +112,18 @@ export default function InboxScreen({ tabId, bills, hasMore, counts, documents, 
         )}
 
         <SendStatus />
+        {toCheck.count > 0 && tab.id !== "problems" && (
+          // On every other tab: a bill the app only later found to be wrong in Reckon never passes through SendStatus.
+          <Banner
+            kind="danger"
+            title={`${count(toCheck.count, "bill")} in Reckon ${toCheck.count === 1 ? "needs" : "need"} checking there`}
+            action={<Link href={inboxTabHref("problems")} className="btn btn-sm text-[15px] font-normal">See Sending and problems</Link>}
+          >
+            Reckon created {toCheck.count === 1 ? "it" : "them"}, but not as {toCheck.count === 1 ? "it was" : "they were"} sent: most often Reckon&apos;s total is not the
+            total on the supplier&apos;s invoice. {toCheck.count === 1 ? "It stays" : "They stay"} listed under Sending and problems until someone has checked{" "}
+            {toCheck.count === 1 ? "it" : "them"} in Reckon and marked {toCheck.count === 1 ? "it" : "them"} as checked.
+          </Banner>
+        )}
         <UploadList />
         <AttentionFiles documents={documents} />
 
@@ -115,8 +135,8 @@ export default function InboxScreen({ tabId, bills, hasMore, counts, documents, 
             tabs={INBOX_TABS.map((t) => ({
               id: t.id,
               label: t.label,
-              count: countForInboxTab(counts, t),
-              attention: t.id === "problems" && (counts.post_failed ?? 0) > 0,
+              count: inboxTabCount(counts, t, toCheck.count),
+              attention: inboxTabNeedsAttention(counts, t, toCheck.count),
             }))}
           />
 
@@ -128,7 +148,13 @@ export default function InboxScreen({ tabId, bills, hasMore, counts, documents, 
 
           {tab.id === "send" && <SendPanel bills={bills} notSent={counts.post_failed ?? 0} toCheck={counts.needs_review ?? 0} />}
 
-          {tab.id === "problems" && <ProblemsPanel bills={bills} />}
+          {tab.id === "problems" && (
+            <>
+              <ReckonChecksPanel bills={toCheck.bills} count={toCheck.count} />
+              {/* with nothing sending and nothing failed, "nothing has gone wrong" is only true when nothing needs checking either */}
+              {(bills.length > 0 || toCheck.count === 0) && <ProblemsPanel bills={bills} />}
+            </>
+          )}
 
           {(tab.id === "done" || tab.id === "discarded") && (
             <>

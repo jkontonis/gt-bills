@@ -99,20 +99,44 @@ export interface Bill {
   confidence: "high" | "medium" | "low" | null;
   bank_bsb_printed: string | null; // payment details printed on the document, digits only
   bank_account_printed: string | null;
-  acknowledged_warnings: string[]; // warning codes the reviewer has ticked off
+  /**
+   * The warnings the reviewer ticked off, each recorded as the warning's key (lib/bills/ticks): its code, then "#" and a
+   * fingerprint of what the warning was about when it was ticked. A tick counts only for that same warning.
+   */
+  acknowledged_warnings: string[];
 
   approved_by: string | null; // staff.id
   approved_at: string | null;
+  /**
+   * The `version` the bill had when it was approved. A bill may only be sent while this is still its version: any
+   * save moves the version on (and takes the approval back), so what goes to Reckon is what a person approved.
+   */
+  approved_version: number | null;
   posted_by: string | null;
   posted_at: string | null;
   reckon_txn_id: string | null;
   reckon_total_cents: Cents | null; // the total Reckon reported back for the created bill
   post_error: string | null; // plain-language reason for post_failed / post_unknown
+  /** Set when a send was held back because Reckon already has a bill with this supplier and Ref No.; null otherwise. */
+  reckon_duplicate: ReckonDuplicate | null;
   discard_reason: string | null;
 
   created_by: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * What a send was held back for: Reckon already had a transaction with the bill's supplier and Ref No. Kept on the
+ * bill so the warning the reviewer ticks ("this really is a separate bill") is about exactly these transactions, and
+ * stops counting when the bill's supplier, Ref No. or type changes or Reckon shows something else.
+ */
+export interface ReckonDuplicate {
+  supplier_list_id: string; // the supplier the bill had when it was held back
+  ref_number: string; // its Ref No. then, as compared (trimmed, lower case)
+  doc_type: BillDocType;
+  txn_ids: string[]; // Reckon's TxnIDs of the transactions found, sorted
+  message: string; // the sentence shown to staff
 }
 
 export type LineTarget = "account" | "item";
@@ -134,7 +158,9 @@ export interface BillLine {
   class_list_id: string | null;
 }
 
-export type NewBill = Omit<Bill, "id" | "version" | "created_at" | "updated_at">;
+/** A bill to create. The approval record and the Reckon hold may be left out: a new bill normally has neither. */
+export type NewBill = Omit<Bill, "id" | "version" | "created_at" | "updated_at" | "approved_version" | "reckon_duplicate"> &
+  Partial<Pick<Bill, "approved_version" | "reckon_duplicate">>;
 export type NewBillLine = Omit<BillLine, "id" | "bill_id">;
 export interface BillWithLines extends Bill {
   lines: BillLine[];
@@ -168,6 +194,13 @@ export interface PostAttempt {
   status_message: string | null;
   txn_id: string | null;
   started_by: string | null; // staff.id
+  /**
+   * What the bill was sent as: its supplier, Ref No. and type at that moment. A bill changed after a send that was
+   * written off can still be looked for in Reckon under what it was sent as. Null on attempts from before this was kept.
+   */
+  sent_supplier_list_id: string | null;
+  sent_ref_number: string | null;
+  sent_doc_type: BillDocType | null;
   started_at: string;
   resolved_at: string | null;
 }
@@ -293,6 +326,12 @@ export interface AppSettings {
   amounts_mode: "net" | "gross"; // how amounts are sent to Reckon; net (excluding GST) is the safe default
   ap_account_list_id: string | null; // Accounts Payable account to use; null lets Reckon pick its default
   unknown_grace_minutes: number; // how long a send may stay unconfirmed before "not found in Reckon" means it failed
+  /**
+   * Reckon's own "use supplier tax code" preference, copied with the lists (never set by staff). When true, Reckon
+   * takes a bill line's tax code from the supplier and works the GST out itself, ignoring the GST amount it is sent,
+   * so a bill whose GST is not Reckon's own sum can land with a different total. null until Reckon has said.
+   */
+  reckon_uses_supplier_tax_code: boolean | null;
 }
 
 /**
@@ -365,4 +404,9 @@ export interface Issue {
   message: string; // plain language, complete sentence
   line?: number; // BillLine.position when it is about one line
   field?: string; // Bill field name when it is about one field
+  /**
+   * On a warning: what a tick against it is recorded as (lib/bills/ticks). The code, then "#" and a fingerprint of
+   * what this warning is about, so a tick given for one warning is never taken for another with the same code.
+   */
+  key?: string;
 }

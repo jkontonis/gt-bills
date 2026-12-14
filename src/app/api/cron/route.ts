@@ -11,6 +11,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { ApiFailure, cronBody, handle, readBody } from "@/lib/api/server";
 import type { SyncResponse, TickResponse } from "@/lib/api/types";
 import { serverCtx } from "@/lib/app/ctx";
+import { FUNCTION_BUDGET_MS } from "@/lib/reckon/session";
 import { syncReferenceData } from "@/lib/reckon/sync";
 import { tick } from "@/lib/tick";
 
@@ -32,7 +33,10 @@ export const POST = handle(async (request) => {
   if (!hasCronSecret(request)) throw new ApiFailure(401, "This address is for the app's scheduled jobs only.", "unauthorised");
   const { job } = await readBody(request, cronBody);
   const ctx = serverCtx();
-  const ticked = await tick(ctx);
+  // One deadline for everything this request does with Reckon: the housekeeping and the refresh of the lists share
+  // the function's 300 seconds, so the refresh is planned against what the housekeeping left, not a fresh 270.
+  const deadline = new Date(ctx.now().getTime() + FUNCTION_BUDGET_MS);
+  const ticked = await tick(ctx, { deadline });
   if (job === "tick") return { job, tick: ticked } satisfies CronResponse;
-  return { job, tick: ticked, sync: await syncReferenceData(ctx) } satisfies CronResponse;
+  return { job, tick: ticked, sync: await syncReferenceData(ctx, { deadline }) } satisfies CronResponse;
 });

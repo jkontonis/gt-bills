@@ -9,6 +9,7 @@ import type { ExtractedInvoice } from "@/lib/extract/types";
 import { readDocumentIntoBills, registerDocument } from "@/lib/intake";
 import { BillNotEditableError, StaleVersionError } from "@/lib/repo";
 import type { BillStatus, BillWithLines, NewBillLine } from "@/lib/types";
+import { ticksFor } from "../bills/helpers";
 import { ACC_FREIGHT, ACC_POULTRY, ACC_TAXED, SUP, bytes, codeHazeldene, exLine, fakeReader, hazeldene, world, type TestWorld } from "./helpers";
 
 let w: TestWorld;
@@ -69,9 +70,11 @@ async function putIn(bill: BillWithLines, status: BillStatus): Promise<void> {
   const step = async (from: BillStatus, to: BillStatus, patch = {}) => expect(await w.repo.transitionBill(bill.id, [from], to, patch)).not.toBeNull();
   if (status === "needs_review") return;
   if (status === "discarded") return step("needs_review", "discarded");
-  await step("needs_review", "approved", { approved_by: w.staff.id, approved_at: w.ctx.now().toISOString() });
+  const version = (await w.repo.getBill(bill.id))!.version;
+  await step("needs_review", "approved", { approved_by: w.staff.id, approved_at: w.ctx.now().toISOString(), approved_version: version });
   if (status === "approved") return;
-  await step("approved", "posting");
+  // (the only way a send starts: the Repo claims a bill that is approved exactly as it stands)
+  expect(await w.repo.claimBill(bill.id)).not.toBeNull();
   if (status === "posting") return;
   if (status === "posted") return step("posting", "posted", { reckon_txn_id: "1A2B-1700000000" });
   if (status === "post_unknown") return step("posting", "post_unknown", { post_error: "Reckon has not confirmed this bill yet." });
@@ -274,11 +277,44 @@ describe("saveBillEdits", () => {
     expect(await w.repo.getBill(bill.id)).toEqual(approved);
   });
 
-  it("lets a bill Reckon did not take be corrected, and keeps it where it is", async () => {
+  it("puts a bill Reckon did not take back to be checked when it is corrected: nobody has approved it as it now stands", async () => {
     const bill = await cleanBill();
     await putIn(bill, "post_failed");
     const saved = await saveBillEdits(w.ctx, bill.id, { version: bill.version, patch: { ref_number: "INV-FIXED" } }, w.staff.id);
-    expect(saved.bill).toMatchObject({ status: "post_failed", ref_number: "INV-FIXED" });
+    // Reckon's reason stays on the bill so the reviewer can still read why it came back
+    expect(saved.bill).toMatchObject({ status: "needs_review", ref_number: "INV-FIXED", approved_by: null, approved_at: null, approved_version: null, post_error: "Reckon did not take this bill." });
+    expect(await w.repo.getBill(bill.id)).toEqual(saved.bill);
+    // ... and it cannot be picked up for sending until someone approves it again
+    expect(await w.repo.claimBill(bill.id)).toBeNull();
+    expect(await events(bill.id)).toEqual(["read", "unapproved", "edited"]);
+    expect((await w.repo.listEvents(bill.id)).find((e) => e.type === "unapproved")).toMatchObject({
+      actor_id: w.staff.id,
+      detail: "Changed after Reckon did not take it, so it is back in the list to be checked. It has to be approved again before it can be sent.",
+    });
+  });
+
+  it("does the same whatever was changed on the failed bill: the total, the supplier, a line, or nothing at all", async () => {
+    const changes: Array<(b: BillWithLines) => { patch: object; lines?: NewBillLine[] }> = [
+      () => ({ patch: { total_cents: 99900 } }),
+      () => ({ patch: { supplier_list_id: null } }),
+      (b) => ({ patch: {}, lines: asNew(b).map((l) => ({ ...l, account_list_id: ACC_FREIGHT })) }),
+      () => ({ patch: { memo: "a note for Reckon" } }),
+      () => ({ patch: {} }),
+    ];
+    for (const change of changes) {
+      const bill = await cleanBill();
+      await putIn(bill, "post_failed");
+      const saved = await saveBillEdits(w.ctx, bill.id, { version: bill.version, ...change(bill) }, w.staff.id);
+      expect(saved.bill).toMatchObject({ status: "needs_review", approved_version: null, approved_by: null });
+      expect(await w.repo.claimBill(bill.id)).toBeNull();
+    }
+  });
+
+  it("leaves a bill Reckon did not take ready to send again for as long as nobody changes it", async () => {
+    const bill = await cleanBill();
+    await putIn(bill, "post_failed");
+    expect(await w.repo.getBill(bill.id)).toMatchObject({ status: "post_failed", approved_version: bill.version, version: bill.version });
+    expect(await w.repo.claimBill(bill.id)).toMatchObject({ status: "posting" });
   });
 
   it.each([
@@ -425,25 +461,77 @@ describe("approveBill", () => {
     expect(none.issues.map((i) => i.code).sort()).toEqual(["low_confidence", "reader_note"]);
     expect(none.message).toBe("This bill cannot be approved yet. Tick each of the 2 warnings to show it has been checked, then approve again.");
 
-    const one = await notApprovable(approveBill(w.ctx, bill.id, { version: none.bill.version, patch: {}, acknowledged: ["reader_note"] }, w.staff.id));
+    // (a tick is sent as the key of the warning the reviewer was shown: see lib/bills/ticks)
+    const one = await notApprovable(approveBill(w.ctx, bill.id, { version: none.bill.version, patch: {}, acknowledged: ticksFor(none.issues, "reader_note") }, w.staff.id));
     expect(one.message).toBe("This bill cannot be approved yet. Tick the warning to show it has been checked, then approve again.");
     expect((await w.repo.getBill(bill.id))!).toMatchObject({ status: "needs_review", acknowledged_warnings: [] });
 
-    const yes = await approveBill(w.ctx, bill.id, { version: one.bill.version, patch: {}, acknowledged: ["reader_note", "low_confidence"] }, w.staff.id);
+    const both = [...ticksFor(one.issues, "reader_note"), ...ticksFor(one.issues, "low_confidence")];
+    expect(both).toHaveLength(2);
+    const yes = await approveBill(w.ctx, bill.id, { version: one.bill.version, patch: {}, acknowledged: both }, w.staff.id);
     expect(yes.bill.status).toBe("approved");
-    expect(yes.bill.acknowledged_warnings.sort()).toEqual(["low_confidence", "reader_note"]);
+    expect(yes.bill.acknowledged_warnings.slice().sort()).toEqual(both.slice().sort());
     expect((await lastEvent(bill.id)).detail).toBe("Ticked as checked: reader's note, reader not confident.");
+  });
+
+  it("does not take the name of a kind of warning as a tick: a tick is for the warning as it was shown", async () => {
+    const bill = await cleanBill({ note: "The total is handwritten." });
+    const shown = (await getBillDetail(w.ctx, w.store, bill.id))!.issues;
+    const [key] = ticksFor(shown, "reader_note");
+    expect(key).toMatch(/^reader_note#/);
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: ["reader_note"] }, w.staff.id));
+    expect(no.issues.map((i) => i.code)).toEqual(["reader_note"]);
+    expect(no.acknowledged).toEqual([]);
+    expect((await w.repo.getBill(bill.id))!.status).toBe("needs_review");
+  });
+
+  it("does not let a tick outlive the warning it was given for: after the Ref No. is changed, the duplicate warning is a new one", async () => {
+    // two other bills from the same supplier: one shares Ref No. A, the other Ref No. B
+    const [otherA, otherB] = await readIn([hazeldene({ invoice_number: "DUP-A" }), hazeldene({ invoice_number: "DUP-B" })]);
+    const bill = await cleanBill({ invoice_number: "DUP-A" });
+    const shown = (await getBillDetail(w.ctx, w.store, bill.id))!.issues;
+    const dupA = shown.find((i) => i.code === "duplicate_in_app")!;
+    expect(dupA.message).toContain("DUP-A");
+    const tick = ticksFor(shown, "duplicate_in_app");
+    expect(tick).toHaveLength(1);
+
+    // the reviewer ticked the warning about DUP-A, then the Ref No. is changed in the same approval to DUP-B:
+    // the bill now carries a different duplicate warning, which nobody has looked at
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: { ref_number: "DUP-B" }, acknowledged: tick }, w.staff.id));
+    const dupB = no.issues.find((i) => i.code === "duplicate_in_app")!;
+    expect(dupB.message).toContain("DUP-B");
+    expect(dupB.key).not.toBe(dupA.key);
+    expect(no.acknowledged).toEqual([]);
+    expect(await w.repo.getBill(bill.id)).toMatchObject({ status: "needs_review", ref_number: "DUP-B", acknowledged_warnings: [] });
+
+    // ticking the warning as it now reads is what approves it
+    const yes = await approveBill(w.ctx, bill.id, { version: no.bill.version, patch: {}, acknowledged: ticksFor(no.issues, "duplicate_in_app") }, w.staff.id);
+    expect(yes.bill).toMatchObject({ status: "approved", acknowledged_warnings: [dupB.key] });
+    expect([otherA.id, otherB.id]).toHaveLength(2);
+  });
+
+  it("does not let a tick for one duplicate cover a second one that has turned up since the screen was loaded", async () => {
+    await readIn([hazeldene({ invoice_number: "DUP-C" })]);
+    const bill = await cleanBill({ invoice_number: "DUP-C" });
+    const shown = (await getBillDetail(w.ctx, w.store, bill.id))!.issues;
+    const tick = ticksFor(shown, "duplicate_in_app");
+    // another copy of the same invoice arrives before the reviewer presses Approve
+    await readIn([hazeldene({ invoice_number: "DUP-C" })]);
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: tick }, w.staff.id));
+    expect(no.issues.map((i) => i.code)).toContain("duplicate_in_app");
+    expect(no.acknowledged).toEqual([]);
   });
 
   it("records ticks only for warnings the bill really carries", async () => {
     const bill = await cleanBill({ note: "The total is handwritten." });
+    const [readerNote] = ticksFor((await getBillDetail(w.ctx, w.store, bill.id))!.issues, "reader_note");
     const answer = await approveBill(
       w.ctx,
       bill.id,
-      { version: bill.version, patch: {}, acknowledged: ["bank_details_changed", "reader_note", "reader_note", "duplicate_in_app", "made_up"] },
+      { version: bill.version, patch: {}, acknowledged: ["bank_details_changed", readerNote, readerNote, "duplicate_in_app", "made_up", "reader_note#made-up"] },
       w.staff.id,
     );
-    expect(answer.bill.acknowledged_warnings).toEqual(["reader_note"]);
+    expect(answer.bill.acknowledged_warnings).toEqual([readerNote]);
   });
 
   it("does not let a tick for one warning stand in for another", async () => {
@@ -497,25 +585,119 @@ describe("approveBill", () => {
     await putIn(bill, "post_failed");
     const answer = await approveBill(w.ctx, bill.id, { version: bill.version, patch: { ref_number: "INV-FIXED" }, acknowledged: [] }, w.staff.id);
     expect(answer.bill).toMatchObject({ status: "approved", post_error: null, ref_number: "INV-FIXED", approved_by: w.staff.id });
+    // the approval is for the bill as it now stands, so it can be sent
+    expect(answer.bill.approved_version).toBe(answer.bill.version);
+    expect(await events(bill.id)).toEqual(["read", "edited", "approved"]);
+    expect(await w.repo.claimBill(bill.id)).toMatchObject({ status: "posting", ref_number: "INV-FIXED" });
   });
+
+  it("does not leave a failed bill ready to send when 'Approve again' is turned down: the edits are saved, so it goes back to be checked", async () => {
+    const bill = await cleanBill();
+    await putIn(bill, "post_failed");
+    // the correction makes the bill wrong (a $5.00 total cannot carry $10.00 of GST), so the approval is refused
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: { total_cents: 5 }, acknowledged: [] }, w.staff.id));
+    expect(no.issues.some((i) => i.level === "error")).toBe(true);
+    const stored = (await w.repo.getBill(bill.id))!;
+    expect(stored).toMatchObject({ status: "needs_review", total_cents: 5, approved_by: null, approved_at: null, approved_version: null });
+    expect(no.bill).toEqual(stored);
+    // "Send again" from the Problems list has nothing to pick up
+    expect(await w.repo.claimBill(bill.id)).toBeNull();
+    expect(await lastEvent(bill.id)).toMatchObject({
+      type: "unapproved",
+      detail: "Reckon had not taken this bill, and it was not approved again as it now stands, so it is back in the list to be checked.",
+    });
+  });
+
+  it("records which version of the bill was approved, and an approval never survives a later save", async () => {
+    const bill = await cleanBill();
+    const approved = (await approveBill(w.ctx, bill.id, { version: bill.version, patch: { memo: "December birds" }, acknowledged: [] }, w.staff.id)).bill;
+    expect(approved.approved_version).toBe(approved.version);
+    const changed = (await saveBillEdits(w.ctx, bill.id, { version: approved.version, patch: { total_cents: 99900 } }, w.admin.id)).bill;
+    expect(changed).toMatchObject({ status: "needs_review", approved_version: null, approved_by: null, approved_at: null });
+    expect(await w.repo.claimBill(bill.id)).toBeNull();
+  });
+
+  /** Holds a bill the way the sending code does when Reckon already has its supplier and Ref No. */
+  async function heldAsDuplicate(bill: BillWithLines, txnIds = ["1A2B-1700000000"]): Promise<string> {
+    await putIn(bill, "posting");
+    const message = `Reckon already has a bill from this supplier with Ref No. ${bill.ref_number}, dated 03/12/2026 for $110.00, so this bill was not sent. If it really is a separate bill, open it, tick the duplicate warning and send it again.`;
+    const hold = { supplier_list_id: bill.supplier_list_id!, ref_number: bill.ref_number!, doc_type: bill.doc_type, txn_ids: txnIds, message };
+    await w.repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: message, reckon_duplicate: hold });
+    return message;
+  }
 
   it("lets a bill Reckon already seems to have be sent only once the reviewer has ticked that warning", async () => {
     const bill = await cleanBill();
-    await putIn(bill, "posting");
-    const held =
-      "Reckon already has a bill from this supplier with Ref No. INV-1, dated 03/12/2026 for $110.00, so this bill was not sent. If it really is a separate bill, open it, tick the duplicate warning and send it again.";
-    await w.repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: held });
+    const held = await heldAsDuplicate(bill);
 
     const detail = (await getBillDetail(w.ctx, w.store, bill.id))!;
-    expect(detail.issues).toEqual([{ code: "duplicate_in_reckon", level: "warning", message: held }]);
+    expect(detail.issues).toMatchObject([{ code: "duplicate_in_reckon", level: "warning", message: held }]);
+    const tick = ticksFor(detail.issues, "duplicate_in_reckon");
+    expect(tick).toHaveLength(1);
+    expect(tick[0]).toMatch(/^duplicate_in_reckon#/);
 
     const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: [] }, w.staff.id));
     expect(no.issues.map((i) => i.code)).toEqual(["duplicate_in_reckon"]);
-    expect((await w.repo.getBill(bill.id))!.status).toBe("post_failed");
+    // (the refused approval saved the bill, so it is back to be checked: nobody has approved it as it stands)
+    expect((await w.repo.getBill(bill.id))!.status).toBe("needs_review");
+    // a tick by the kind of warning alone is not a tick
+    const byKind = await notApprovable(approveBill(w.ctx, bill.id, { version: no.bill.version, patch: {}, acknowledged: ["duplicate_in_reckon"] }, w.staff.id));
+    expect(byKind.acknowledged).toEqual([]);
 
-    const yes = await approveBill(w.ctx, bill.id, { version: no.bill.version, patch: {}, acknowledged: ["duplicate_in_reckon"] }, w.staff.id);
-    expect(yes.bill).toMatchObject({ status: "approved", acknowledged_warnings: ["duplicate_in_reckon"], post_error: null });
+    const yes = await approveBill(w.ctx, bill.id, { version: byKind.bill.version, patch: {}, acknowledged: tick }, w.staff.id);
+    expect(yes.bill).toMatchObject({ status: "approved", acknowledged_warnings: tick, post_error: null });
+    expect(yes.bill.approved_version).toBe(yes.bill.version);
     expect((await lastEvent(bill.id)).detail).toBe("Ticked as checked: same Ref No. already in Reckon.");
+  });
+
+  it("drops the 'already in Reckon' hold, its warning and its sentence once the Ref No. it was about has been corrected", async () => {
+    const bill = await cleanBill();
+    const held = await heldAsDuplicate(bill);
+    const saved = await saveBillEdits(w.ctx, bill.id, { version: bill.version, patch: { ref_number: "INV-CORRECTED" } }, w.staff.id);
+    // the hold was about the old Ref No.: neither it nor its sentence describes this bill any more
+    expect(saved.bill).toMatchObject({ status: "needs_review", ref_number: "INV-CORRECTED", reckon_duplicate: null, post_error: null });
+    expect(saved.issues.map((i) => i.code)).not.toContain("duplicate_in_reckon");
+    expect(JSON.stringify(saved)).not.toContain(held);
+    // so it can be approved without a tick that would have been about another bill
+    const yes = await approveBill(w.ctx, bill.id, { version: saved.bill.version, patch: {}, acknowledged: [] }, w.staff.id);
+    expect(yes.bill).toMatchObject({ status: "approved", acknowledged_warnings: [], reckon_duplicate: null });
+  });
+
+  it("keeps the hold when what was changed is not what Reckon matched on, and drops it when the supplier or the kind of document changes", async () => {
+    const kept = await cleanBill();
+    const held = await heldAsDuplicate(kept);
+    const memo = await saveBillEdits(w.ctx, kept.id, { version: kept.version, patch: { memo: "checked with the supplier" } }, w.staff.id);
+    expect(memo.bill.reckon_duplicate).toMatchObject({ ref_number: kept.ref_number, message: held });
+    expect(memo.issues.map((i) => i.code)).toContain("duplicate_in_reckon");
+    // (the Ref No. is compared the way Reckon compares it: case and the spaces around it do not make it another bill)
+    const spaced = await saveBillEdits(w.ctx, kept.id, { version: memo.bill.version, patch: { ref_number: ` ${kept.ref_number!.toLowerCase()} ` } }, w.staff.id);
+    expect(spaced.issues.map((i) => i.code)).toContain("duplicate_in_reckon");
+
+    const credit = await cleanBill();
+    await heldAsDuplicate(credit);
+    const asCredit = await saveBillEdits(w.ctx, credit.id, { version: credit.version, patch: { doc_type: "credit" } }, w.staff.id);
+    expect(asCredit.bill.reckon_duplicate).toBeNull();
+    expect(asCredit.issues.map((i) => i.code)).not.toContain("duplicate_in_reckon");
+
+    const moved = await cleanBill();
+    await heldAsDuplicate(moved);
+    const noSupplier = await saveBillEdits(w.ctx, moved.id, { version: moved.version, patch: { supplier_list_id: null } }, w.staff.id);
+    expect(noSupplier.bill.reckon_duplicate).toBeNull();
+  });
+
+  it("does not take a tick for one 'already in Reckon' hold as a tick for another", async () => {
+    const bill = await cleanBill();
+    await heldAsDuplicate(bill, ["1A2B-1700000000"]);
+    const first = ticksFor((await getBillDetail(w.ctx, w.store, bill.id))!.issues, "duplicate_in_reckon");
+    // Reckon now holds a second bill under the same Ref No.: the hold is recorded again, and it is a different warning
+    const again = (await w.repo.getBill(bill.id))!;
+    await w.repo.transitionBill(bill.id, ["post_failed"], "post_failed", { reckon_duplicate: { ...again.reckon_duplicate!, txn_ids: ["1A2B-1700000000", "9Z9Z-1700000099"] } });
+    const second = ticksFor((await getBillDetail(w.ctx, w.store, bill.id))!.issues, "duplicate_in_reckon");
+    expect(second).toHaveLength(1);
+    expect(second).not.toEqual(first);
+    const no = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: {}, acknowledged: first }, w.staff.id));
+    expect(no.issues.map((i) => i.code)).toEqual(["duplicate_in_reckon"]);
+    expect(no.acknowledged).toEqual([]);
   });
 
   it("does not take a tick for 'already in Reckon' on a bill Reckon never held back", async () => {
@@ -574,7 +756,10 @@ describe("approveBill", () => {
       const bill = await cleanBill({ supplier_name: "HCF Poultry Trading", supplier_abn: null });
       expect(bill.supplier_list_id).toBeNull();
       const lines = asNew(bill).map((l) => ({ ...l, account_list_id: ACC_POULTRY }));
-      await approveBill(w.ctx, bill.id, { version: bill.version, patch: { supplier_list_id: SUP }, lines, acknowledged: ["gst_without_abn"] }, w.staff.id);
+      // (the warning only exists once the supplier is chosen, so the first approval shows it and the second ticks it)
+      const shown = await notApprovable(approveBill(w.ctx, bill.id, { version: bill.version, patch: { supplier_list_id: SUP }, lines, acknowledged: [] }, w.staff.id));
+      expect(shown.issues.map((i) => i.code)).toEqual(["gst_without_abn"]);
+      await approveBill(w.ctx, bill.id, { version: shown.bill.version, patch: {}, acknowledged: ticksFor(shown.issues, "gst_without_abn") }, w.staff.id);
       expect(await w.repo.listAliases()).toMatchObject([{ alias: "hcf poultry trading", supplier_list_id: SUP, abn: null }]);
 
       // the next document printed with that name goes straight to the supplier
@@ -598,7 +783,7 @@ describe("approveBill", () => {
       expect(no.issues.map((i) => i.code)).toEqual(["bank_details_changed"]);
       expect(await w.repo.getSupplierSettings(SUP)).toMatchObject({ bank_bsb: "063000", bank_account: "12345678" });
 
-      await approveBill(w.ctx, bill.id, { version: no.bill.version, patch: {}, acknowledged: ["bank_details_changed"] }, w.staff.id);
+      await approveBill(w.ctx, bill.id, { version: no.bill.version, patch: {}, acknowledged: ticksFor(no.issues, "bank_details_changed") }, w.staff.id);
       expect(await w.repo.getSupplierSettings(SUP)).toMatchObject({ bank_bsb: "033111", bank_account: "99998888" });
       expect((await lastEvent(bill.id)).detail).toBe("The supplier's bank details were changed to the ones on this document (BSB 033-111, account 99998888).");
     });

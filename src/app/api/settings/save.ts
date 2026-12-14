@@ -87,6 +87,7 @@ export async function saveAppSettings(ctx: Ctx, body: Partial<AppSettings>, staf
     amounts_mode: "how amounts are sent",
     ap_account_list_id: "Accounts Payable account",
     unknown_grace_minutes: "time to wait for Reckon to confirm a bill",
+    reckon_uses_supplier_tax_code: "Reckon's supplier tax code setting", // copied from Reckon with the lists; never in a patch from staff
   };
   const changed = (Object.keys(patch) as Array<keyof AppSettings>).filter((key) => patch[key] !== current[key]);
   if (changed.length === 0) return current;

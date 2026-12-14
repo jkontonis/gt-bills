@@ -39,6 +39,7 @@ import {
   BILL_STATUSES,
   SAVEABLE_STATUSES,
   checkPostedHasTxn,
+  checkSendingAsApproved,
   checkedAccounts,
   checkedAlias,
   checkedAttemptPatch,
@@ -111,6 +112,7 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   amounts_mode: "net",
   ap_account_list_id: null,
   unknown_grace_minutes: 65,
+  reckon_uses_supplier_tax_code: null,
 });
 
 /** A staff member to push onto `_state.staff` in a test. */
@@ -313,6 +315,8 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
         id,
         version: 1,
         ...b,
+        approved_version: b.approved_version ?? null,
+        reckon_duplicate: b.reckon_duplicate ?? null,
         approved_at: stamp(b.approved_at),
         posted_at: stamp(b.posted_at),
         created_at: createdAt,
@@ -359,6 +363,33 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       return counts;
     },
 
+    async listPostedToCheck(opts) {
+      const limit = pageNumber(opts?.limit, 200, "limit");
+      const toCheck = [...state.bills.values()]
+        .filter((b) => b.status === "posted" && b.post_error !== null && b.post_error !== "")
+        .sort(newestFirst((b) => b.posted_at ?? "1970-01-01T00:00:00Z"));
+      return {
+        count: toCheck.length,
+        bills: toCheck.slice(0, limit).map(
+          (b): BillListItem => ({
+            ...copy(b),
+            extraction: null,
+            supplier_name: (b.supplier_list_id === null ? undefined : state.suppliers.get(b.supplier_list_id)?.name) ?? b.supplier_name_printed,
+            document_file_name: b.document_id === null ? null : (state.documents.get(b.document_id)?.file_name ?? null),
+          }),
+        ),
+      };
+    },
+
+    async clearPostedNote(id, seen) {
+      // As the database does it: one step, and only while the bill still says exactly what the person was shown.
+      const row = state.bills.get(key(id));
+      if (!row || row.status !== "posted" || typeof seen !== "string" || seen === "" || row.post_error !== seen) return null;
+      const next: Bill = { ...row, post_error: null, updated_at: now() };
+      state.bills.set(row.id, next);
+      return copy(next);
+    },
+
     async saveBill(id, expectedVersion, patch, lines) {
       const p = checkedBillPatch(patch);
       const ls = lines === undefined || lines === null ? null : checkedLines(lines);
@@ -367,7 +398,8 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       // Same order as save_bill: someone else's save is reported before "it can no longer be changed".
       if (row.version !== expectedVersion) throw new StaleVersionError();
       if (!SAVEABLE_STATUSES.includes(row.status)) throw new BillNotEditableError(row.status);
-      const next: Bill = { ...row, ...p, version: row.version + 1, updated_at: now() };
+      // As save_bill: an approval never outlives a change. The bill goes (back) to be checked in the same step.
+      const next: Bill = { ...row, ...p, version: row.version + 1, status: "needs_review", approved_by: null, approved_at: null, approved_version: null, updated_at: now() };
       state.bills.set(row.id, next);
       if (ls) state.lines.set(row.id, makeLines(row.id, ls));
       return withLines(next);
@@ -385,6 +417,17 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       if (p.approved_at !== undefined) next.approved_at = stamp(p.approved_at);
       if (p.posted_at !== undefined) next.posted_at = stamp(p.posted_at);
       checkPostedHasTxn(next.status, next.reckon_txn_id);
+      checkSendingAsApproved(next.status, next.approved_version, next.version);
+      state.bills.set(row.id, next);
+      return copy(next);
+    },
+
+    async claimBill(id) {
+      // As claim_bill: one step, so of two callers exactly one gets the bill, and only a bill approved as it stands.
+      const row = state.bills.get(key(id));
+      if (!row || (row.status !== "approved" && row.status !== "post_failed")) return null;
+      if (row.approved_at === null || row.approved_version === null || row.approved_version !== row.version) return null;
+      const next: Bill = { ...row, status: "posting", post_error: null, updated_at: now() };
       state.bills.set(row.id, next);
       return copy(next);
     },
@@ -419,7 +462,15 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
     async createAttempt(attempt) {
       const a = checkedNewAttempt(attempt);
       if (!state.bills.has(a.bill_id)) throw new RepoDatabaseError("The send attempt points at a bill that does not exist.", "23503");
-      const row: PostAttempt = { id: newId(), ...a, started_at: now(), resolved_at: null };
+      const row: PostAttempt = {
+        id: newId(),
+        ...a,
+        sent_supplier_list_id: a.sent_supplier_list_id ?? null,
+        sent_ref_number: a.sent_ref_number ?? null,
+        sent_doc_type: a.sent_doc_type ?? null,
+        started_at: now(),
+        resolved_at: null,
+      };
       state.attempts.set(row.id, row);
       return copy(row);
     },

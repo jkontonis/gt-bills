@@ -79,7 +79,7 @@ export function refData(over: Partial<RefData> = {}): RefData {
 }
 
 export function settings(over: Partial<AppSettings> = {}): AppSettings {
-  return { gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 30, ...over };
+  return { gst_tax_code: "NCG", gst_free_tax_code: "NCF", amounts_mode: "net", ap_account_list_id: null, unknown_grace_minutes: 30, reckon_uses_supplier_tax_code: null, ...over };
 }
 
 export function supplierSettings(over: Partial<SupplierSettings> = {}): SupplierSettings {
@@ -158,7 +158,16 @@ export function billLine(over: Partial<BillLine> = {}): BillLine {
   };
 }
 
-/** A bill that passes every check as it stands: one taxable line of $100 + $10 GST. */
+/**
+ * The reading behind the default bill below: a document that prints $100.00 + $10.00 GST = $110.00. Validation holds a
+ * bill's figures against what the reader found (GST claimed that was not read from the document is put to the
+ * reviewer), so a test about something else needs a reading that shows the GST its bill claims.
+ */
+export function readingOf(over: Partial<ExtractedInvoice> = {}): ExtractedInvoice {
+  return invoice({ subtotal_ex_gst: 100, gst_total: 10, total_inc_gst: 110, ...over });
+}
+
+/** A bill that passes every check as it stands: one taxable line of $100 + $10 GST, read from a document that shows just that. */
 export function bill(over: Partial<BillWithLines> = {}): BillWithLines {
   return {
     id: "bill-1",
@@ -181,7 +190,7 @@ export function bill(over: Partial<BillWithLines> = {}): BillWithLines {
     line_mode: "lines",
     page_from: 1,
     page_to: 1,
-    extraction: invoice(),
+    extraction: readingOf(),
     reader_note: null,
     confidence: "high",
     bank_bsb_printed: null,
@@ -189,11 +198,13 @@ export function bill(over: Partial<BillWithLines> = {}): BillWithLines {
     acknowledged_warnings: [],
     approved_by: null,
     approved_at: null,
+    approved_version: null,
     posted_by: null,
     posted_at: null,
     reckon_txn_id: null,
     reckon_total_cents: null,
     post_error: null,
+    reckon_duplicate: null,
     discard_reason: null,
     created_by: null,
     created_at: SYNCED,
@@ -203,9 +214,14 @@ export function bill(over: Partial<BillWithLines> = {}): BillWithLines {
   };
 }
 
+/** What ticking the warnings with these codes is recorded as: each warning's own key (its code, for a warning that has none). */
+export function ticksFor(issues: ReadonlyArray<{ code: string; level: string; key?: string }>, ...codes: string[]): string[] {
+  return issues.filter((i) => i.level === "warning" && codes.includes(i.code)).map((i) => i.key ?? i.code);
+}
+
 /** Saves a derived draft the way the repo would: ids and a version added. */
 export function saved(derived: { bill: NewBill; lines: NewBillLine[] }, id = "bill-1"): BillWithLines {
-  const header: Bill = { ...derived.bill, id, version: 1, created_at: SYNCED, updated_at: SYNCED };
+  const header: Bill = { approved_version: null, reckon_duplicate: null, ...derived.bill, id, version: 1, created_at: SYNCED, updated_at: SYNCED };
   return { ...header, lines: derived.lines.map((l) => ({ ...l, id: `${id}-line-${l.position}`, bill_id: id })) };
 }
 

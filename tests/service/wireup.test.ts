@@ -69,9 +69,14 @@ describe("the same invoice entered before under a Ref No. written differently", 
     expect((refused as NotApprovable).issues.map((i) => i.code)).toEqual(["duplicate_in_app"]);
 
     const now = (await w.repo.getBill(second.id))!;
-    const done = await approveBill(w.ctx, second.id, { version: now.version, patch: {}, acknowledged: ["duplicate_in_app"] }, w.staff.id);
+    // the name of the kind of warning is not a tick: the tick is for this warning, about that other bill
+    const byKind = await approveBill(w.ctx, second.id, { version: now.version, patch: {}, acknowledged: ["duplicate_in_app"] }, w.staff.id).catch((e: unknown) => e);
+    expect(byKind).toBeInstanceOf(NotApprovable);
+    const tick = (byKind as NotApprovable).issues.filter((i) => i.code === "duplicate_in_app").map((i) => i.key!);
+    expect(tick).toHaveLength(1);
+    const done = await approveBill(w.ctx, second.id, { version: (byKind as NotApprovable).bill.version, patch: {}, acknowledged: tick }, w.staff.id);
     expect(done.bill.status).toBe("approved");
-    expect(done.bill.acknowledged_warnings).toEqual(["duplicate_in_app"]);
+    expect(done.bill.acknowledged_warnings).toEqual(tick);
   });
 
   it("is noticed when the first one's Ref No. was shortened by hand", async () => {
@@ -170,9 +175,10 @@ describe("the business itself is never the supplier of its own bills", () => {
   async function chooseAndApprove(bill: BillWithLines): Promise<BillWithLines> {
     const chosen = await saveBillEdits(w.ctx, bill.id, { version: bill.version, patch: { supplier_list_id: SUP } }, w.staff.id);
     const rebuilt = await rederiveBill(w.ctx, bill.id, { version: chosen.bill.version, line_mode: "summary" }, w.staff.id);
-    const ticks = rebuilt.issues.filter((i) => i.level === "warning").map((i) => i.code);
-    expect(ticks).toEqual(["abn_mismatch"]); // the business's ABN is not the one Reckon has for Hazeldene's
-    return (await approveBill(w.ctx, bill.id, { version: rebuilt.bill.version, patch: {}, acknowledged: ticks }, w.staff.id)).bill;
+    const warnings = rebuilt.issues.filter((i) => i.level === "warning");
+    expect(warnings.map((i) => i.code)).toEqual(["abn_mismatch"]); // the business's ABN is not the one Reckon has for Hazeldene's
+    // (a tick is the key of the warning as the reviewer was shown it)
+    return (await approveBill(w.ctx, bill.id, { version: rebuilt.bill.version, patch: {}, acknowledged: warnings.map((i) => i.key ?? i.code) }, w.staff.id)).bill;
   }
 
   it("is not picked when a document is read with the business's own name and ABN as the supplier's", async () => {

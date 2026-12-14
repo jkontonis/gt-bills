@@ -334,8 +334,8 @@ describe("bills", () => {
 
   it("answers 409 with the reason when the bill can no longer be changed", async () => {
     const bill = await billThroughRoutes();
-    await h.world.repo.transitionBill(bill.id, ["needs_review"], "approved");
-    await h.world.repo.transitionBill(bill.id, ["approved"], "posting");
+    await h.world.repo.transitionBill(bill.id, ["needs_review"], "approved", { approved_at: "2026-12-14T02:00:00Z", approved_version: bill.version });
+    expect(await h.world.repo.claimBill(bill.id)).not.toBeNull(); // picked up for sending
     const response = await putBillRoute(billRequest("PUT", bill.id, "", { version: bill.version, patch: { memo: "x" } }), params({ id: bill.id }));
     expect(await refused(response, 409)).toEqual({ error: "This bill is being sent to Reckon right now, so it cannot be changed.", code: "not_editable" });
   });
@@ -347,17 +347,31 @@ describe("bills", () => {
     const first = await approveRoute(billRequest("POST", bill.id, "approve", { version: bill.version, patch: { memo: "Checked" }, lines, acknowledged: [] }), params({ id: bill.id }));
     const no = await refused(first, 422);
     expect(no.code).toBe("not_approvable");
-    expect((no.issues as Array<{ code: string }>).map((i) => i.code).sort()).toEqual(["line_no_account", "reader_note"]);
+    const issues = no.issues as Array<{ code: string; key?: string }>;
+    expect(issues.map((i) => i.code).sort()).toEqual(["line_no_account", "reader_note"]);
     expect(no.bill).toMatchObject({ id: bill.id, version: bill.version + 1, memo: "Checked", status: "needs_review" });
+    // every warning comes with the key the screen sends back to tick it
+    const readerNote = issues.find((i) => i.code === "reader_note")!.key!;
+    expect(readerNote).toMatch(/^reader_note#/);
 
     const fixed = bill.lines.map(({ id: _id, bill_id: _bill, ...rest }) => rest);
-    const second = await approveRoute(
+    // the name of the kind of warning is not a tick
+    const byKind = await approveRoute(
       billRequest("POST", bill.id, "approve", { version: bill.version + 1, patch: {}, lines: fixed, acknowledged: ["reader_note", "not_a_real_warning"] }),
+      params({ id: bill.id }),
+    );
+    const stillNo = await refused(byKind, 422);
+    expect(stillNo.code).toBe("not_approvable");
+    const version = (stillNo.bill as { version: number }).version;
+
+    const second = await approveRoute(
+      billRequest("POST", bill.id, "approve", { version, patch: {}, acknowledged: [readerNote, "not_a_real_warning"] }),
       params({ id: bill.id }),
     );
     expect(second.status).toBe(200);
     const yes = await read<SaveBillResponse>(second);
-    expect(yes.bill).toMatchObject({ status: "approved", approved_by: h.world.staff.id, acknowledged_warnings: ["reader_note"] });
+    expect(yes.bill).toMatchObject({ status: "approved", approved_by: h.world.staff.id, acknowledged_warnings: [readerNote] });
+    expect(yes.bill.approved_version).toBe(yes.bill.version);
   });
 
   it("takes an approval back, discards and restores, each answering with the bill as it now stands", async () => {

@@ -203,6 +203,11 @@ begin
   perform gt_test.same(gt_test.state_of($q$update public.app_settings set id = 2$q$), '23514', 'the settings row cannot be renumbered');
   perform gt_test.same(gt_test.state_of($q$delete from public.app_settings; insert into public.app_settings (id) values (1)$q$), '00000', 'the settings row can be put back with its defaults');
   perform gt_test.same((select amounts_mode || '/' || unknown_grace_minutes from public.app_settings), 'net/65', 'the defaults are net and 65 minutes');
+  -- what Reckon says about taking tax codes from its suppliers: not known until the lists are copied, then yes or no
+  perform gt_test.ok((select reckon_uses_supplier_tax_code is null from public.app_settings), 'whether Reckon uses supplier tax codes starts as not known');
+  perform gt_test.same(gt_test.state_of($q$update public.app_settings set reckon_uses_supplier_tax_code = true$q$), '00000', 'the server can record that Reckon uses supplier tax codes');
+  perform gt_test.same((select reckon_uses_supplier_tax_code from public.app_settings), true, 'and it is kept');
+  perform gt_test.same(gt_test.state_of($q$update public.app_settings set reckon_uses_supplier_tax_code = null$q$), '00000', 'and it can go back to not known');
 
   -- secrets must arrive encrypted
   perform gt_test.same(gt_test.state_of($q$update public.reckon_connection set file_password_enc = 'Hunter2!'$q$), '23514', 'a company-file password in the clear is refused');

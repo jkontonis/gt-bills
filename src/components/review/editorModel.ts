@@ -11,6 +11,7 @@
  */
 import { summaryLinesAfterCorrection, type DeriveLinesContext } from "@/lib/bills/derive";
 import { gstAtRate, isWorkableCents, rateFor } from "@/lib/bills/gst";
+import { tickKey } from "@/lib/bills/ticks";
 import type { BillPatch } from "@/lib/repo/types";
 import type { BillDocType, BillLine, BillWithLines, Cents, Issue, LineMode, LineTarget, NewBillLine, ReckonTaxCode } from "@/lib/types";
 
@@ -375,30 +376,28 @@ export function balanceOf(draft: BillDraft): Balance {
 // Checks and ticks
 // ---------------------------------------------------------------------------------------------------------------------
 /**
- * The ticked warning codes that still mean something: only those for a warning the bill carries now, each once, in a
- * steady order. This is what is saved and what is sent when approving, so a tick for a warning that has gone away is
- * not kept for the day the warning comes back.
+ * A tick is for one warning exactly as it was shown, and is kept as that warning's key (Issue.key, lib/bills/ticks):
+ * the kind of warning plus what it is about. Two warnings of the same kind each need their own tick, and a warning
+ * that has changed (another duplicate has turned up, say) has another key, so it comes back unticked.
+ *
+ * The ticks to send when approving: the keys of the warnings the bill carries now that the person ticked, each once,
+ * in a steady order. A tick for a warning that has gone away is not sent, and so is not kept for the day it comes back.
  */
-export function tickedCodes(acknowledged: readonly string[], issues: readonly Issue[]): string[] {
-  const live = new Set(issues.filter((i) => i.level === "warning").map((i) => i.code));
-  return Array.from(new Set(acknowledged.filter((code) => live.has(code)))).sort();
+export function ticksToSend(acknowledged: readonly string[], issues: readonly Issue[]): string[] {
+  const live = new Set(issues.filter((i) => i.level === "warning").map(tickKey));
+  return Array.from(new Set(acknowledged.filter((key) => live.has(key)))).sort();
 }
 
 /**
- * The ticks that are still good after the checks were worked out again. A tick belongs to the warning exactly as it
- * read when it was ticked: it stays while every warning with that code reads the same, about the same line or field,
- * and goes when the warning has changed, so it gets looked at again.
+ * The ticks that are still good after the checks were worked out again: those whose warning is still there exactly
+ * as it was when it was ticked. The rest go, so the warning that replaced them gets looked at.
  */
-export function ticksThatStand(acknowledged: readonly string[], before: readonly Issue[], after: readonly Issue[]): string[] {
-  const reading = (issues: readonly Issue[], code: string) =>
-    issues
-      .filter((i) => i.level === "warning" && i.code === code)
-      .map((i) => `${i.line ?? ""}|${i.field ?? ""}|${i.message}`)
-      .sort()
-      .join("\n");
-  return acknowledged.filter((code, at) => {
-    if (acknowledged.indexOf(code) !== at) return false;
-    const now = reading(after, code);
-    return now !== "" && now === reading(before, code);
-  });
+export function ticksThatStand(acknowledged: readonly string[], after: readonly Issue[]): string[] {
+  const live = new Set(after.filter((i) => i.level === "warning").map(tickKey));
+  return acknowledged.filter((key, at) => acknowledged.indexOf(key) === at && live.has(key));
+}
+
+/** The warnings that have not been ticked as they now stand: what "N to confirm" counts. */
+export function warningsToConfirm(warnings: readonly Issue[], ticked: ReadonlySet<string>): Issue[] {
+  return warnings.filter((w) => !ticked.has(tickKey(w)));
 }

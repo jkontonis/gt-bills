@@ -14,6 +14,7 @@ import {
   classQueryRq,
   itemQueryRq,
   itemSalesTaxQueryRq,
+  preferencesQueryRq,
   QbxmlBuildError,
   salesTaxCodeQueryRq,
   toAccounts,
@@ -21,13 +22,14 @@ import {
   toItemSalesTaxes,
   toItems,
   toSalesTaxCodes,
+  toTaxPreferences,
   toVendors,
   vendorAddRq,
   vendorQueryRq,
 } from "@/lib/reckon/qbxml";
 import type { ItemSalesTaxRet, QbxmlResponse, VendorRet, XmlNode } from "@/lib/reckon/qbxml/types";
 import type { ReckonAccount, ReckonClass, ReckonItem, ReckonSupplier, ReckonTaxCode } from "@/lib/types";
-import { ReckonCallError, ReckonNotReadyError, runQbxml } from "./session";
+import { FUNCTION_BUDGET_MS, MIN_TIME_TO_SEND_MS, ReckonCallError, ReckonNotReadyError, runQbxml } from "./session";
 
 type Counts = NonNullable<SyncResponse["counts"]>;
 
@@ -60,15 +62,26 @@ function listOf(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
+/** What a refresh answers when the server function it runs in has too little of its life left to ask Reckon safely. */
+export const NO_TIME_TO_REFRESH =
+  "There was not enough time left to refresh the lists from Reckon this time, so they were left as they are. They will be refreshed at the next scheduled run (tomorrow), or sooner if someone uses Refresh in Settings.";
+
 /**
  * Asks Reckon for every list in one document and applies the answer.
  * `pending` means Reckon is still working: the RequestId is on the connection row and the tick finishes the job.
+ *
+ * `opts.deadline` is when the server function running this must be finished (default: 270 seconds from now). The
+ * scheduled job passes the deadline it shares with the housekeeping it runs first. With too little time left, Reckon
+ * is not asked at all and the answer says so; that is not a failed refresh, and nothing is recorded as one.
  */
-export async function syncReferenceData(ctx: Ctx): Promise<SyncResponse> {
+export async function syncReferenceData(ctx: Ctx, opts: { deadline?: Date } = {}): Promise<SyncResponse> {
   const before = await ctx.repo.getConnection();
   if (before.pending_request_id && before.pending_request_purpose === "sync") {
     return { ok: true, pending: true, counts: null, message: STILL_WORKING };
   }
+  const deadline = opts.deadline ?? new Date(ctx.now().getTime() + FUNCTION_BUDGET_MS);
+  const outOfTime = () => deadline.getTime() - ctx.now().getTime() < MIN_TIME_TO_SEND_MS;
+  if (outOfTime()) return { ok: false, pending: false, counts: null, message: NO_TIME_TO_REFRESH };
 
   const all = { activeStatus: "All" as const };
   let requests: XmlNode[];
@@ -80,6 +93,8 @@ export async function syncReferenceData(ctx: Ctx): Promise<SyncResponse> {
       itemSalesTaxQueryRq({ requestId: ctx.newId(), ...all }),
       itemQueryRq({ requestId: ctx.newId(), ...all }),
       classQueryRq({ requestId: ctx.newId(), ...all }),
+      // not a list: Reckon's own tax preferences, for the "use supplier tax code" setting (see applySyncResponses)
+      preferencesQueryRq(ctx.newId()),
     ];
   } catch (e) {
     if (!(e instanceof QbxmlBuildError)) throw e;
@@ -96,10 +111,11 @@ export async function syncReferenceData(ctx: Ctx): Promise<SyncResponse> {
 
   let run;
   try {
-    run = await runQbxml(ctx, "sync", requests);
+    run = await runQbxml(ctx, "sync", requests, { deadline });
   } catch (e) {
     if (!(e instanceof ReckonNotReadyError)) throw e;
-    // "busy" is not a failed refresh, just a bad moment for one
+    // "busy" is not a failed refresh, just a bad moment for one (and so is running out of time while waiting a turn)
+    if (e.code === "busy" && outOfTime()) return failed(NO_TIME_TO_REFRESH, false);
     return failed(e.userMessage, e.code !== "busy");
   }
   const { outcome, responses } = run;
@@ -268,6 +284,8 @@ export async function applySyncResponses(ctx: Ctx, responses: QbxmlResponse[]): 
     (rows) => repo.syncClasses(rows, true),
   );
 
+  await applyTaxPreferences(ctx, find("PreferencesQueryRs"));
+
   if (notUpdated.length === 0) {
     await repo.saveConnection({ last_sync_at: ctx.now().toISOString(), last_sync_error: null });
     const message = `Copied ${plural(counts.suppliers, "supplier", "suppliers")}, ${plural(counts.accounts, "account", "accounts")}, ${plural(counts.taxCodes, "tax code", "tax codes")}, ${plural(counts.items, "item", "items")} and ${plural(counts.classes, "class", "classes")} from Reckon.`;
@@ -281,6 +299,28 @@ export async function applySyncResponses(ctx: Ctx, responses: QbxmlResponse[]): 
     : `Reckon did not send the ${listOf(names)} ${names.length === 1 ? "list, so it was left as it was" : "lists, so they were left as they were"}. The other lists were updated. Try again in a few minutes.`;
   await repo.saveConnection({ last_sync_error: message });
   return { ok: false, pending: false, counts, message };
+}
+
+/**
+ * Keeps Reckon's "use supplier tax code" preference with the settings, where the checks on a bill read it: with it
+ * on, Reckon works a bill line's GST out itself and ignores the GST it is sent (see gst_override_may_be_ignored in
+ * lib/bills/validate). The supplier list Reckon sends has no tax code on it, so this one company-wide answer is all
+ * there is to go on.
+ *
+ * It is not one of the lists. When Reckon does not answer it, or does not say, what was known before stays, and the
+ * refresh is not called a failure on its account.
+ */
+async function applyTaxPreferences(ctx: Ctx, rs: QbxmlResponse | undefined): Promise<void> {
+  if (!answered(rs)) return;
+  let uses: boolean | null;
+  try {
+    uses = toTaxPreferences(rs).usesVendorTaxCode;
+  } catch (e) {
+    console.error("applySyncResponses: Reckon's tax preferences could not be read", e instanceof Error ? e.message : e);
+    return;
+  }
+  if (uses === null) return;
+  if ((await ctx.repo.getSettings()).reckon_uses_supplier_tax_code !== uses) await ctx.repo.saveSettings({ reckon_uses_supplier_tax_code: uses });
 }
 
 /**

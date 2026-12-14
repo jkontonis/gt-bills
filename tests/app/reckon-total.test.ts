@@ -1,0 +1,286 @@
+/**
+ * A bill that is in Reckon but not as it should be (M-2): Reckon worked the GST out itself and the total it holds is
+ * not the bill's. The send must say so apart from its ordinary message, the bill must be counted and listed until a
+ * person marks it as checked, and marking it must be exact about what was seen and leave a record of who did it.
+ * The real code, the in-memory Repo, and the mock of Reckon with the fake company file behind it.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { markCheckedInReckon } from "@/lib/bills/checked";
+import { CHECKED_IN_RECKON_EVENT, needsCheckInReckon, totalsApart } from "@/lib/bills/inReckon";
+import { postBills } from "@/lib/bills/posting";
+import { reconcileBill } from "@/lib/bills/reconcile";
+import { Refusal } from "@/lib/bills/service";
+import type { BillWithLines } from "@/lib/types";
+import { accountId, approvedBill, closeWorlds, ELECTRICITY, enterInReckon, fresh, inReckon, isStaffSentence, line, processedWith, world, type World } from "./helpers";
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await closeWorlds();
+});
+
+const NO_SUCH_ID = "7b0c5a3e-52d1-4d0e-9a36-0c7f1e2d3a4b";
+
+/** A Reckon that does what Reckon documents: on an account with a default tax code it ignores the GST it is given. */
+const recalculatingWorld = () => world({ company: { ignoreTaxAmountWhenDefaultTaxCode: true } });
+
+/** An approved electricity bill whose GST is a cent more than Reckon's own sum: $100.00 + $10.01. */
+const electricityBill = (w: World, over: Parameters<typeof approvedBill>[1] = {}) =>
+  approvedBill(w, {
+    supplier: "Bass Coast Energy",
+    lines: [line(w, { description: "Electricity", amount_ex_cents: 10000, gst_cents: 1001, account_list_id: accountId(w, ELECTRICITY) })],
+    ...over,
+  });
+
+/** Sends the electricity bill; it lands in Reckon for $110.00, not $110.01. Returns the bill and the note recorded. */
+async function landedForADifferentTotal(w: World): Promise<{ bill: BillWithLines; note: string }> {
+  const bill = await electricityBill(w);
+  const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+  expect(result.status).toBe("posted");
+  expect(result.check_in_reckon).toBeTruthy();
+  return { bill: await fresh(w, bill.id), note: result.check_in_reckon! };
+}
+
+const checkedEvents = async (w: World, billId: string) => (await w.repo.listEvents(billId)).filter((e) => e.type === CHECKED_IN_RECKON_EVENT);
+
+// ---------------------------------------------------------------------------------------------------------------------
+describe("the result of a send, for a bill Reckon created with a different total", () => {
+  it("says what to check in Reckon in a field of its own, with both totals", async () => {
+    const w = await recalculatingWorld();
+    const bill = await electricityBill(w);
+
+    const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+
+    expect(result.status).toBe("posted");
+    expect(result.check_in_reckon).toMatch(/totals differ/);
+    expect(result.check_in_reckon).toContain("$110.00"); // Reckon's
+    expect(result.check_in_reckon).toContain("$110.01"); // the bill's
+    expect(isStaffSentence(result.check_in_reckon)).toBe(true);
+    expect(result.check_in_reckon).toBe(result.message);
+    const after = await fresh(w, bill.id);
+    expect(after.post_error).toBe(result.check_in_reckon);
+    expect(needsCheckInReckon(after)).toBe(true);
+    expect(totalsApart(after)).toEqual({ ours: 11001, reckons: 11000, over: -1 });
+    expect(inReckon(w, bill.ref_number!).total).toBe(11000);
+  });
+
+  it("is null for a bill that went in exactly as it was sent", async () => {
+    const w = await recalculatingWorld();
+    const fine = await approvedBill(w); // freight: no default tax code on the account, GST exactly 10%
+    const [result] = await postBills(w.ctx, [fine.id], { id: w.staff.id });
+    expect(result).toEqual({ bill_id: fine.id, status: "posted", message: null, check_in_reckon: null });
+    expect(await w.repo.listPostedToCheck()).toEqual({ count: 0, bills: [] });
+  });
+
+  it("is null for a bill that was simply already in Reckon from an earlier send, although that send has a message", async () => {
+    const w = await world();
+    const bill = await approvedBill(w, { ref_number: "INV-80", status: "post_failed", post_error: "An earlier send was written off." });
+    await w.repo.createAttempt({
+      bill_id: bill.id,
+      batch_id: "earlier-batch",
+      marker: "GTB-7K2M9QXA",
+      outcome: "failed",
+      request_id: null,
+      http_status: null,
+      status_code: null,
+      status_message: "Not found in Reckon after the waiting period.",
+      txn_id: null,
+      started_by: w.admin.id,
+    });
+    enterInReckon(w, { refNumber: "INV-80", memo: "GTB-7K2M9QXA | PO 1", expenseLines: [{ account: { fullName: "Freight:Inbound" }, amount: 10000, taxCode: "NCG" }] });
+
+    const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+
+    // a message, but nothing for anyone to do: this is the case "posted with a message" must not be mistaken for
+    expect(result.status).toBe("posted");
+    expect(result.message).toMatch(/already in Reckon from an earlier send/);
+    expect(result.check_in_reckon).toBeNull();
+    expect(processedWith(w, "BillAddRq")).toBe(0);
+    expect((await fresh(w, bill.id)).post_error).toBeNull();
+    expect(await w.repo.listPostedToCheck()).toEqual({ count: 0, bills: [] });
+  });
+
+  it("is null for bills that are not in Reckon, whatever their message says", async () => {
+    const w = await recalculatingWorld();
+    const bill = await electricityBill(w, { status: "needs_review", approved_by: null, approved_at: null, approved_version: null });
+    const results = await postBills(w.ctx, [bill.id, NO_SUCH_ID], { id: w.staff.id });
+    expect(results.map((r) => r.status)).toEqual(["needs_review", "post_failed"]);
+    expect(results.every((r) => typeof r.message === "string" && r.message.length > 0)).toBe(true);
+    expect(results.map((r) => r.check_in_reckon)).toEqual([null, null]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+describe("the bills waiting to be checked in Reckon", () => {
+  it("count and list a bill from the moment it lands for a different total, among others that went in cleanly", async () => {
+    const w = await recalculatingWorld();
+    const clean = await approvedBill(w);
+    const off = await electricityBill(w);
+    expect((await w.repo.listPostedToCheck()).count).toBe(0);
+
+    const results = await postBills(w.ctx, [clean.id, off.id], { id: w.staff.id });
+
+    expect(results.map((r) => [r.status, r.check_in_reckon === null])).toEqual([["posted", true], ["posted", false]]);
+    const waiting = await w.repo.listPostedToCheck();
+    expect(waiting.count).toBe(1);
+    expect(waiting.bills.map((b) => b.id)).toEqual([off.id]);
+    expect(waiting.bills[0]).toMatchObject({ status: "posted", total_cents: 11001, reckon_total_cents: 11000, supplier_name: "Bass Coast Energy", post_error: results[1].check_in_reckon });
+    // the counts by status know nothing of it: both bills are simply "posted" there
+    expect((await w.repo.countBillsByStatus()).posted).toBe(2);
+  });
+
+  it("include a bill whose answer was lost and which is found in Reckon later with a different total", async () => {
+    const w = await recalculatingWorld();
+    const bill = await electricityBill(w);
+    w.beforeSend = (out) => {
+      if (out.qbxml?.includes("AddRq")) w.mock.setBehaviour({ dropResponse: true });
+    };
+    const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+    w.beforeSend = null;
+    w.mock.setBehaviour({ dropResponse: false });
+    expect(result.status).toBe("post_unknown");
+    expect(result.check_in_reckon).toBeNull(); // not known to be in Reckon yet
+    expect((await w.repo.listPostedToCheck()).count).toBe(0);
+
+    // nobody is looking at a result now: the check against Reckon settles it in the background
+    const after = await reconcileBill(w.ctx, bill.id);
+
+    expect(after.status).toBe("posted");
+    expect(after.reckon_total_cents).toBe(11000);
+    expect(after.post_error).toMatch(/totals differ/);
+    const waiting = await w.repo.listPostedToCheck();
+    expect(waiting.count).toBe(1);
+    expect(waiting.bills[0].id).toBe(bill.id);
+  });
+
+  it("keep what was already recorded when Reckon is then found to hold the bill twice", async () => {
+    const w = await world();
+    const DIFFERS = "This bill is in Reckon, but the totals differ: Reckon has $110.00 and this bill is for $110.01. Open it in Reckon and check the GST on each line.";
+    const bill = await approvedBill(w, {
+      ref_number: "INV-90",
+      status: "posted",
+      posted_by: w.staff.id,
+      posted_at: w.ctx.now().toISOString(),
+      reckon_txn_id: "TXN-FIRST",
+      reckon_total_cents: 11000,
+      total_cents: 11001,
+      gst_cents: 1001,
+      post_error: DIFFERS,
+    });
+    // a second send of the same bill that nobody heard back about, and which Reckon turns out to hold as well
+    await w.repo.createAttempt({
+      bill_id: bill.id,
+      batch_id: "second-batch",
+      marker: "GTB-7K2M9QXA",
+      outcome: "unknown",
+      request_id: null,
+      http_status: null,
+      status_code: null,
+      status_message: null,
+      txn_id: null,
+      started_by: w.staff.id,
+    });
+    enterInReckon(w, { refNumber: "INV-90", memo: "GTB-7K2M9QXA", expenseLines: [{ account: { fullName: "Freight:Inbound" }, amount: 10000, taxCode: "NCG" }] });
+
+    await reconcileBill(w.ctx, bill.id);
+
+    const after = await fresh(w, bill.id);
+    expect(after.status).toBe("posted");
+    expect(after.post_error).toContain(DIFFERS);
+    expect(after.post_error).toMatch(/Reckon holds this bill twice \(Ref No\. INV-90\)/);
+    expect((await w.repo.listPostedToCheck()).count).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+describe("marking a bill as checked in Reckon", () => {
+  it("clears the note, keeps both totals, takes the bill off the list and records who did it and what it said", async () => {
+    const w = await recalculatingWorld();
+    const { bill, note } = await landedForADifferentTotal(w);
+    const versionBefore = bill.version;
+
+    const answer = await markCheckedInReckon(w.ctx, bill.id, note, w.admin.id);
+
+    expect(answer.bill).toMatchObject({ id: bill.id, status: "posted", post_error: null, total_cents: 11001, reckon_total_cents: 11000, reckon_txn_id: bill.reckon_txn_id, version: versionBefore });
+    expect(answer.bill.lines).toHaveLength(1);
+    expect(Array.isArray(answer.issues)).toBe(true);
+    const after = await fresh(w, bill.id);
+    expect(after.post_error).toBeNull();
+    expect(needsCheckInReckon(after)).toBe(false);
+    expect(totalsApart(after)).toEqual({ ours: 11001, reckons: 11000, over: -1 }); // the figures still say what happened
+    expect(await w.repo.listPostedToCheck()).toEqual({ count: 0, bills: [] });
+    const events = await checkedEvents(w, bill.id);
+    expect(events).toHaveLength(1);
+    expect(events[0].actor_id).toBe(w.admin.id);
+    expect(events[0].detail).toContain(note);
+    expect(isStaffSentence(events[0].detail)).toBe(true);
+    // nothing was sent to Reckon for it
+    expect(processedWith(w, "BillAddRq")).toBe(1);
+  });
+
+  it("is not an error when someone has already marked it, and writes no second entry in the history", async () => {
+    const w = await recalculatingWorld();
+    const { bill, note } = await landedForADifferentTotal(w);
+    await markCheckedInReckon(w.ctx, bill.id, note, w.admin.id);
+
+    const again = await markCheckedInReckon(w.ctx, bill.id, note, w.staff.id);
+
+    expect(again.bill).toMatchObject({ status: "posted", post_error: null });
+    const events = await checkedEvents(w, bill.id);
+    expect(events).toHaveLength(1);
+    expect(events[0].actor_id).toBe(w.admin.id);
+  });
+
+  it("clears nothing when the bill says something other than what the person was shown", async () => {
+    const w = await recalculatingWorld();
+    const { bill, note } = await landedForADifferentTotal(w);
+    // since the person opened the bill, something more has been recorded against it
+    const more = `${note} Reckon holds this bill twice (Ref No. ${bill.ref_number}). Open the supplier in Reckon and delete one of the two.`;
+    await w.repo.transitionBill(bill.id, ["posted"], "posted", { post_error: more });
+
+    const refused = await markCheckedInReckon(w.ctx, bill.id, note, w.staff.id).catch((e: unknown) => e);
+
+    expect(refused).toBeInstanceOf(Refusal);
+    expect(refused).toMatchObject({ kind: "conflict", code: "stale" });
+    expect(isStaffSentence((refused as Refusal).message)).toBe(true);
+    expect((await fresh(w, bill.id)).post_error).toBe(more);
+    expect((await w.repo.listPostedToCheck()).count).toBe(1);
+    expect(await checkedEvents(w, bill.id)).toHaveLength(0);
+
+    // shown the whole of it, the person can mark it
+    expect((await markCheckedInReckon(w.ctx, bill.id, more, w.staff.id)).bill.post_error).toBeNull();
+    expect((await w.repo.listPostedToCheck()).count).toBe(0);
+  });
+
+  it("marks once when two people press at the same moment", async () => {
+    const w = await recalculatingWorld();
+    const { bill, note } = await landedForADifferentTotal(w);
+
+    const answers = await Promise.all([markCheckedInReckon(w.ctx, bill.id, note, w.staff.id), markCheckedInReckon(w.ctx, bill.id, note, w.admin.id)]);
+
+    expect(answers.map((a) => a.bill.post_error)).toEqual([null, null]);
+    expect(await checkedEvents(w, bill.id)).toHaveLength(1);
+  });
+
+  it("never clears the reason a bill was not sent: it applies only to a bill that is in Reckon", async () => {
+    const w = await world();
+    const WHY = "Reckon would not create this bill. Refresh the lists from Reckon in Settings, check the bill, then send it again.";
+    const failed = await approvedBill(w, { status: "post_failed", post_error: WHY });
+    const approved = await approvedBill(w);
+
+    for (const bill of [failed, approved]) {
+      const refused = await markCheckedInReckon(w.ctx, bill.id, WHY, w.admin.id).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(Refusal);
+      expect(refused).toMatchObject({ kind: "conflict", code: "wrong_state" });
+      expect(isStaffSentence((refused as Refusal).message)).toBe(true);
+    }
+    expect(await fresh(w, failed.id)).toMatchObject({ status: "post_failed", post_error: WHY });
+    expect(await checkedEvents(w, failed.id)).toHaveLength(0);
+  });
+
+  it("says so when the bill is not there", async () => {
+    const w = await world();
+    const refused = await markCheckedInReckon(w.ctx, NO_SUCH_ID, "anything", w.staff.id).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(Refusal);
+    expect(refused).toMatchObject({ kind: "not_found" });
+  });
+});

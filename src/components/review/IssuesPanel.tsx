@@ -8,17 +8,21 @@
  *
  * The list is the server's (BillDetail.issues, refreshed by every save and by a refused approval); nothing is checked
  * again in the browser. While the form has changes the server has not seen, the panel says so rather than pretending
- * the list is current. Several warnings of one kind share one tick, because the server records ticks by kind.
+ * the list is current. Every warning has its own tick: a tick is for that warning exactly as it is shown (its key,
+ * lib/bills/ticks), so two warnings of one kind are confirmed one by one, and a warning that changes comes back unticked.
  *
  * Also here: how sure the reader was, and links to other documents from the same supplier with the same invoice number
  * (the same Ref No., or the same number written differently: exactly the bills the duplicate warning is about).
- * `readOnly` is for a bill that is already approved: the same list, with the ticks as they were recorded.
+ * `readOnly` is for a bill that is already approved: the same list, with the ticks as they were recorded. A warning
+ * that has turned up or changed since then shows unticked, and the panel says it was not confirmed.
  */
 import { AlertTriangle, CheckCircle2, ExternalLink, OctagonX } from "lucide-react";
 import StatusPill from "@/components/ui/StatusPill";
 import { formatAuDate } from "@/lib/dates";
 import { formatMoney } from "@/lib/money";
+import { tickKey } from "@/lib/bills/ticks";
 import type { Bill, Issue } from "@/lib/types";
+import { warningsToConfirm } from "./editorModel";
 import { countOf } from "./format";
 import { FIELD_ID, targetIdFor } from "./focus";
 import type { BillEditor } from "./useBillEditor";
@@ -33,7 +37,7 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
   const { errors, warnings, ticked, detail } = editor;
   const bill = detail.bill;
   const canGo = (issue: Issue) => !readOnly && targetIdFor(issue, editor.checkedLineKeys) !== null;
-  const unticked = new Set(warnings.filter((w) => !ticked.has(w.code)).map((w) => w.code)).size;
+  const unticked = warningsToConfirm(warnings, ticked).length;
   const clear = errors.length === 0 && warnings.length === 0;
   const duplicates = detail.duplicates ?? [];
   const note = bill.reader_note?.trim();
@@ -49,7 +53,10 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
           {errors.length > 0 && <span className="inline-flex items-center gap-1.5 font-semibold text-danger"><OctagonX size={15} aria-hidden="true" />{errors.length} to fix</span>}
           {!readOnly && unticked > 0 && <span className="inline-flex items-center gap-1.5 font-semibold text-warn"><AlertTriangle size={15} aria-hidden="true" />{unticked} to confirm</span>}
           {clear && <span className="inline-flex items-center gap-1.5 font-semibold text-ok"><CheckCircle2 size={15} aria-hidden="true" />Nothing to fix or confirm</span>}
-          {!clear && errors.length === 0 && (readOnly || unticked === 0) && (
+          {readOnly && unticked > 0 && (
+            <span className="inline-flex items-center gap-1.5 font-semibold text-warn"><AlertTriangle size={15} aria-hidden="true" />{unticked} not confirmed when it was approved</span>
+          )}
+          {!clear && errors.length === 0 && unticked === 0 && (
             <span className="inline-flex items-center gap-1.5 font-semibold text-ok"><CheckCircle2 size={15} aria-hidden="true" />{readOnly ? "Confirmed when it was approved" : "All confirmed"}</span>
           )}
         </div>
@@ -84,7 +91,13 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
 
       {warnings.length > 0 && (
         <div className="mb-1">
-          <h3 className="text-sm font-semibold text-warn mb-1.5">{readOnly ? "Confirmed" : "Please confirm"}</h3>
+          <h3 className="text-sm font-semibold text-warn mb-1.5">{!readOnly ? "Please confirm" : unticked > 0 ? "Warnings" : "Confirmed"}</h3>
+          {readOnly && unticked > 0 && (
+            <p className="text-xs text-ink-2 mb-2">
+              {unticked === 1 ? "The warning without a tick has" : "The warnings without a tick have"} turned up or changed since this bill was approved. If one of them matters, press Change it,
+              check the bill and approve it again.
+            </p>
+          )}
           <ul className="space-y-1.5">
             {warnings.map((issue, i) => {
               const id = `bill-check-${issue.code}-${i}`;
@@ -94,9 +107,9 @@ export default function IssuesPanel({ editor, readOnly = false }: { editor: Bill
                     id={id}
                     type="checkbox"
                     className="shrink-0 mt-[.15rem]"
-                    checked={ticked.has(issue.code)}
+                    checked={ticked.has(tickKey(issue))}
                     disabled={readOnly}
-                    onChange={(e) => editor.tick(issue.code, e.target.checked)}
+                    onChange={(e) => editor.tick(tickKey(issue), e.target.checked)}
                   />
                   <div className="min-w-0 text-sm leading-snug">
                     <label htmlFor={id} className={readOnly ? "" : "cursor-pointer"}>{issue.message}</label>

@@ -35,6 +35,7 @@ import Spinner from "@/components/ui/Spinner";
 import StatusPill from "@/components/ui/StatusPill";
 import { ApiClientError, api, apiErrorMessage, isAbortError } from "@/lib/api/client";
 import type { BillDetail } from "@/lib/api/types";
+import { CHECK_IN_RECKON_HINT, needsCheckInReckon } from "@/lib/bills/inReckon";
 import type { BillStatus } from "@/lib/types";
 import ActionsBar from "./ActionsBar";
 import ActivityTimeline from "./ActivityTimeline";
@@ -61,8 +62,12 @@ export interface BillReviewProps {
   stamp: number;
 }
 
-/** The inbox tab a bill in this state is listed under, for the way back. */
-function inboxHrefFor(status: BillStatus): string {
+/**
+ * The inbox tab a bill in this state is listed under, for the way back. A bill that is in Reckon but still needs
+ * checking there is listed under Sending and problems until someone marks it as checked.
+ */
+function inboxHrefFor(status: BillStatus, toCheckInReckon = false): string {
+  if (toCheckInReckon) return inboxTabHref("problems");
   return inboxTabHref(INBOX_TABS.find((t) => t.statuses.includes(status))?.id ?? "check");
 }
 
@@ -177,14 +182,14 @@ function ReviewScreen({ first, fromServer, stamp, toCheck }: { first: BillDetail
   return (
     <div className="fade-in">
       <div className={HEADER_STRIP}>
-        <Link href={inboxHrefFor(bill.status)} className="btn btn-ghost btn-sm -ml-1.5 shrink-0" title="Back to the inbox">
+        <Link href={inboxHrefFor(bill.status, needsCheckInReckon(bill))} className="btn btn-ghost btn-sm -ml-1.5 shrink-0" title="Back to the inbox">
           <ArrowLeft size={15} aria-hidden="true" /> Inbox
         </Link>
         <h1 className="page-title min-w-0 flex-1 basis-[12rem] truncate" title={[supplier, ref ? `Ref No. ${ref}` : null].filter(Boolean).join(", ") || undefined}>
           {supplier ?? "Supplier not chosen"}
           <span className="text-ink-2 font-semibold">{ref ? ` · Ref No. ${ref}` : " · no Ref No."}</span>
         </h1>
-        <StatusPill status={bill.status} className="shrink-0" />
+        <StatusPill status={bill.status} className="shrink-0" explanation={needsCheckInReckon(bill) ? CHECK_IN_RECKON_HINT : undefined} />
         {bill.status === "needs_review" && toCheck !== null && toCheck > 0 && (
           <span className="tally shrink-0" title="Bills waiting to be checked, this one included"><b>{toCheck}</b> to check</span>
         )}

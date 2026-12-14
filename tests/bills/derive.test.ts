@@ -82,18 +82,28 @@ describe("deriveBill: the header", () => {
     expect(bill.bank_account_printed).toBeNull();
   });
 
-  it("works out the one missing total, and only then", () => {
+  // Changed for M-1. This test used to be "works out the one missing total, and only then", and held that a GST the
+  // document does not print is the total less the subtotal, and that a missing subtotal is the total less the GST.
+  // That made a GST up (the difference is as often freight or a levy) and stored it as if it had been read.
+  it("keeps the three totals as the reader found them: a GST or a subtotal that was not read is never made up", () => {
     const totals = (over: object) => {
       const { bill } = deriveBill(invoice(over), ctx());
       return [bill.subtotal_cents, bill.gst_cents, bill.total_cents];
     };
+    // the GST is not the total less the subtotal, whether the difference looks like GST (a tenth) or not
+    expect(totals({ subtotal_ex_gst: 100, gst_total: null, total_inc_gst: 110 })).toEqual([10000, null, 11000]);
+    expect(totals({ subtotal_ex_gst: 1000, gst_total: null, total_inc_gst: 1050 })).toEqual([100000, null, 105000]);
+    expect(totals({ subtotal_ex_gst: 110, gst_total: null, total_inc_gst: 110 })).toEqual([11000, null, 11000]);
+    // nor is a subtotal the total less the GST
+    expect(totals({ subtotal_ex_gst: null, gst_total: 10, total_inc_gst: 110 })).toEqual([null, 1000, 11000]);
+    // The one figure worked out is a total the reader did not find, as the subtotal plus the GST: no bill can be built
+    // without one. Validation marks it (total_not_read), so it is never taken for a figure read from the document.
     expect(totals({ subtotal_ex_gst: 100, gst_total: 10, total_inc_gst: null })).toEqual([10000, 1000, 11000]);
-    expect(totals({ subtotal_ex_gst: 100, gst_total: null, total_inc_gst: 110 })).toEqual([10000, 1000, 11000]);
-    expect(totals({ subtotal_ex_gst: null, gst_total: 10, total_inc_gst: 110 })).toEqual([10000, 1000, 11000]);
     // two missing: nothing is invented
     expect(totals({ subtotal_ex_gst: null, gst_total: null, total_inc_gst: 110 })).toEqual([null, null, 11000]);
     expect(totals({ subtotal_ex_gst: 100, gst_total: null, total_inc_gst: null })).toEqual([10000, null, null]);
-    // a "GST" that would come out negative is left missing
+    expect(totals({ subtotal_ex_gst: null, gst_total: 10, total_inc_gst: null })).toEqual([null, 1000, null]);
+    // a subtotal above the total
     expect(totals({ subtotal_ex_gst: 120, gst_total: null, total_inc_gst: 110 })).toEqual([12000, null, 11000]);
     // all three printed but inconsistent: kept as printed for validation to point out
     expect(totals({ subtotal_ex_gst: 100, gst_total: 10, total_inc_gst: 115 })).toEqual([10000, 1000, 11500]);

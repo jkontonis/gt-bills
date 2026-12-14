@@ -18,16 +18,19 @@ import { billAddRq, billQueryRq, QbxmlBuildError, toPayableTxns, validateRequest
 import type { PayableTxnRet, QbxmlResponse, XmlNode } from "@/lib/reckon/qbxml/types";
 import { assertReckonReady, FUNCTION_BUDGET_MS, MIN_TIME_TO_SEND_MS, ReckonNotReadyError, runQbxml } from "@/lib/reckon/session";
 import { isUuid, refKey } from "@/lib/repo/checks";
-import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, RefData } from "@/lib/types";
+import type { BillSystemPatch } from "@/lib/repo";
+import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, ReckonDuplicate, RefData } from "@/lib/types";
 import { billsToCheckAgainst } from "./duplicates";
+import { reckonCheckNote } from "./inReckon";
 import { findMarker, makeMarker, MappingError, toBillAddInput, toVendorCreditAddInput } from "./mapping";
 import { ownBusinessFrom } from "./supplierMatch";
+import { DUPLICATE_IN_RECKON, reckonDuplicateKey, reckonDuplicateStands, tickKey } from "./ticks";
 import { validateBill } from "./validate";
 
 /** Reckon is given at most this many bills in one request document. */
 export const MAX_BILLS_PER_DOCUMENT = 25;
 /** The warning a reviewer ticks to send a bill although Reckon already holds one with the same supplier and Ref No. */
-export const DUPLICATE_IN_RECKON = "duplicate_in_reckon";
+export { DUPLICATE_IN_RECKON };
 
 const DUPLICATE_HINT = "tick the duplicate warning";
 const SUPPORT_MESSAGE =
@@ -37,6 +40,11 @@ export const UNCONFIRMED_MESSAGE =
   "No answer came back from Reckon, so we can't yet tell whether this went in. It is being checked against Reckon and will not be sent again until that is settled.";
 const OUT_OF_TIME_MESSAGE = "There was not enough time to send this one safely, so it was not sent. It is still approved; send it again.";
 const INTERRUPTED_MESSAGE = "Something went wrong before this could be sent, so nothing went to Reckon. It is still approved; send it again, and let an admin know if it keeps happening.";
+
+/** For a bill that is among those to send but is not approved as it now stands. It goes back to be checked. */
+const NOT_APPROVED_AS_IT_STANDS =
+  "This bill has not been approved as it now stands, so it was not sent. It is back in the list to be checked: open it, check it and approve it again.";
+const BACK_TO_BE_CHECKED_EVENT = "Not sent: it was changed after it was approved, or approved before changes were tracked. It is back in the list to be checked.";
 
 const NOT_SENT_BECAUSE: Record<BillStatus, string> = {
   needs_review: "This bill has not been approved yet, so it was not sent.",
@@ -114,6 +122,8 @@ export async function recordPosted(
     actorId: string | null;
     event: "posted" | "reconciled";
     detail: string;
+    /** Something staff must know about how the bill stands in Reckon; kept on the bill beside any difference in totals. */
+    note?: string | null;
     statusCode?: number | null;
     statusMessage?: string | null;
     httpStatus?: number | null;
@@ -122,13 +132,15 @@ export async function recordPosted(
   const { repo } = ctx;
   const now = ctx.now().toISOString();
   const before = await repo.getBill(p.billId);
-  const warning = before ? totalMismatchMessage(before, p.txn.total) : null;
+  const mismatch = before ? totalMismatchMessage(before, p.txn.total) : null;
+  const warning = [p.note ?? null, mismatch].filter((part): part is string => !!part).join(" ") || null;
   const moved = await repo.transitionBill(p.billId, p.from, "posted", {
     reckon_txn_id: p.txn.txnId,
     reckon_total_cents: p.txn.total,
     posted_by: p.attempt?.started_by ?? p.actorId,
     posted_at: now,
     post_error: warning,
+    reckon_duplicate: null, // it is in Reckon now: there is nothing left to hold it back for
   });
   if (p.attempt) {
     await repo.updateAttempt(p.attempt.id, {
@@ -146,12 +158,18 @@ export async function recordPosted(
 
 /**
  * A warning for the checking screen when a bill was held back because Reckon already has one with the same supplier
- * and Ref No. Ticking it (so that DUPLICATE_IN_RECKON is in the bill's acknowledged_warnings) lets the bill through
- * the next time it is sent.
+ * and Ref No. The hold is kept on the bill (Bill.reckon_duplicate) with what it was about: the supplier, the Ref No.,
+ * the kind of document and the transactions found in Reckon.
+ *
+ * The warning is offered for as long as the hold is still about the bill as it stands, wherever the bill is (it goes
+ * back to "to check" when it is opened and approved again), and no longer once the supplier, the Ref No. or the kind
+ * of document has changed. Its key names exactly those transactions, so ticking it lets the bill past them and no
+ * others: the send looks at Reckon again and only honours a tick for what Reckon holds at that moment.
  */
-export function duplicateInReckonIssue(bill: Pick<Bill, "status" | "post_error">): Issue | null {
-  if (bill.status !== "post_failed" || !bill.post_error || !bill.post_error.includes(DUPLICATE_HINT)) return null;
-  return { code: DUPLICATE_IN_RECKON, level: "warning", message: bill.post_error };
+export function duplicateInReckonIssue(bill: Pick<Bill, "status" | "supplier_list_id" | "ref_number" | "doc_type" | "reckon_duplicate">): Issue | null {
+  const hold = bill.reckon_duplicate;
+  if (!hold || bill.status === "posted" || bill.status === "discarded" || !reckonDuplicateStands(bill)) return null;
+  return { code: DUPLICATE_IN_RECKON, level: "warning", message: hold.message, field: "ref_number", key: reckonDuplicateKey(hold) };
 }
 
 /**
@@ -253,18 +271,65 @@ async function sendProblem(ctx: Ctx, bill: BillWithLines, env: SendEnv): Promise
   const what = docWord(bill);
   const error = issues.find((i) => i.level === "error");
   if (error) return `${error.message} The ${what} was not sent. Fix this, approve it again, then send it.`;
-  // The same document entered twice is the one warning that can appear after approval and cost money.
+  // The same document entered twice is the one warning that can appear after approval and cost money. A tick only
+  // counts for the warning the reviewer was shown: its key names the other bills it was about (lib/bills/ticks), so
+  // a duplicate that turned up since, or a different one, stops the send until a person has looked at it.
   const acknowledged = new Set(bill.acknowledged_warnings ?? []);
-  const twice = issues.find((i) => i.level === "warning" && i.code === "duplicate_in_app" && !acknowledged.has(i.code));
+  const twice = issues.find((i) => i.level === "warning" && i.code === "duplicate_in_app" && !acknowledged.has(tickKey(i)));
   if (twice) return `${twice.message} The ${what} was not sent. If it really is a separate document, open it, tick that warning and approve it again.`;
   if (!bill.supplier_list_id || !bill.ref_number?.trim()) return `This ${what} has no supplier or no Ref No., so it was not sent. Open it, fill them in and approve it again.`;
   return null;
 }
 
-function duplicateMessage(bill: BillWithLines, existing: PayableTxnRet): string {
+/** True when the bill is approved exactly as it stands: the version a person approved is the version it has. */
+function approvedAsItStands(bill: Pick<Bill, "version" | "approved_at" | "approved_version">): boolean {
+  return bill.approved_at !== null && bill.approved_version !== null && bill.approved_version === bill.version;
+}
+
+function duplicateMessage(bill: BillWithLines, found: PayableTxnRet[]): string {
+  const existing = found[0];
   const theirs = existing.type === "VendorCredit" ? "bill credit" : "bill";
   const ref = (existing.refNumber ?? bill.ref_number ?? "").trim();
-  return `Reckon already has a ${theirs} from this supplier with Ref No. ${ref}, dated ${formatAuDate(existing.txnDate)} for ${formatMoney(existing.total)}, so this ${docWord(bill)} was not sent. If it really is a separate ${docWord(bill)}, open it, ${DUPLICATE_HINT} and send it again.`;
+  const more = found.length > 1 ? ` (and ${found.length - 1} more with the same Ref No.)` : "";
+  return `Reckon already has a ${theirs} from this supplier with Ref No. ${ref}, dated ${formatAuDate(existing.txnDate)} for ${formatMoney(existing.total)}${more}, so this ${docWord(bill)} was not sent. If it really is a separate ${docWord(bill)}, open it, ${DUPLICATE_HINT} and send it again.`;
+}
+
+/** What a hold for "Reckon already has this" is about: the bill's supplier, Ref No. and kind, and the transactions found. */
+function duplicateHold(bill: BillWithLines, found: PayableTxnRet[]): ReckonDuplicate {
+  return {
+    supplier_list_id: bill.supplier_list_id ?? "",
+    ref_number: refKey(bill.ref_number),
+    doc_type: bill.doc_type,
+    txn_ids: Array.from(new Set(found.map((t) => t.txnId))).sort(),
+    message: duplicateMessage(bill, found),
+  };
+}
+
+/** What an attempt was sent as, when that is not what the bill is now: where an earlier send may have left a bill in Reckon. */
+interface SentAs {
+  supplierListId: string;
+  refNumber: string;
+  docType: Bill["doc_type"];
+}
+
+/**
+ * The other names this bill has been sent under. An attempt keeps the supplier, Ref No. and kind of document the
+ * bill had when it left. If a send was written off as not sent while Reckon was in fact still writing the bill, and
+ * the bill was then changed, the bill in Reckon sits under the old details, where a check by the new ones cannot see
+ * it. So every earlier name is asked about too.
+ */
+function sentUnderOtherNames(bill: BillWithLines, attempts: PostAttempt[]): SentAs[] {
+  const now = `${bill.supplier_list_id ?? ""}|${refKey(bill.ref_number)}|${bill.doc_type}`;
+  const seen = new Set<string>([now]);
+  const others: SentAs[] = [];
+  for (const a of attempts) {
+    if (!a.sent_supplier_list_id || !a.sent_ref_number?.trim() || !a.sent_doc_type) continue; // not kept (an attempt from before it was)
+    const as = `${a.sent_supplier_list_id}|${refKey(a.sent_ref_number)}|${a.sent_doc_type}`;
+    if (seen.has(as)) continue;
+    seen.add(as);
+    others.push({ supplierListId: a.sent_supplier_list_id, refNumber: a.sent_ref_number.trim(), docType: a.sent_doc_type });
+  }
+  return others;
 }
 
 /**
@@ -298,8 +363,8 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
       if (moved && record) await addBillEvent(ctx, bill.id, actor.id, "not_sent", message);
     }
   };
-  const fail = async (bill: Pick<Bill, "id">, message: string): Promise<void> => {
-    const moved = await repo.transitionBill(bill.id, ["posting"], "post_failed", { post_error: message });
+  const fail = async (bill: Pick<Bill, "id">, message: string, also: BillSystemPatch = {}): Promise<void> => {
+    const moved = await repo.transitionBill(bill.id, ["posting"], "post_failed", { ...also, post_error: message });
     held.delete(bill.id);
     notes.delete(key(bill.id));
     if (moved) await addBillEvent(ctx, bill.id, actor.id, "post_failed", message);
@@ -318,10 +383,23 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
     // --- has Reckon already got them? ------------------------------------------------------------------------------
     const queries: XmlNode[] = [];
     const asked: BillWithLines[] = [];
+    /** Each bill's earlier attempts, and the request ids of the extra questions about what it was sent as before. */
+    const history = new Map<string, { attempts: PostAttempt[]; earlier: string[] }>();
     for (const bill of chunk) {
       try {
+        const attempts = await repo.listAttempts(bill.id);
+        const own: XmlNode[] = [];
         const query = { requestId: bill.id, vendor: { listId: bill.supplier_list_id ?? "" }, refNumber: (bill.ref_number ?? "").trim() };
-        queries.push(bill.doc_type === "credit" ? vendorCreditQueryRq(query) : billQueryRq(query));
+        own.push(bill.doc_type === "credit" ? vendorCreditQueryRq(query) : billQueryRq(query));
+        const earlier: string[] = [];
+        for (const [n, as] of sentUnderOtherNames(bill, attempts).entries()) {
+          const requestId = `${bill.id}~${n + 1}`;
+          const before = { requestId, vendor: { listId: as.supplierListId }, refNumber: as.refNumber };
+          own.push(as.docType === "credit" ? vendorCreditQueryRq(before) : billQueryRq(before));
+          earlier.push(requestId);
+        }
+        queries.push(...own);
+        history.set(bill.id, { attempts, earlier });
         asked.push(bill);
       } catch (e) {
         if (!(e instanceof QbxmlBuildError)) throw e;
@@ -372,12 +450,55 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
         await release([bill], "Reckon's answer about existing bills could not be read, so this one was not sent. It is still approved; send it again.", true);
         continue;
       }
+      const past = history.get(bill.id) ?? { attempts: [], earlier: [] };
+
+      // Did an earlier send, made before the bill was changed, leave it in Reckon under what it was sent as then?
+      // Reckon is asked about every earlier supplier and Ref No.; a transaction carrying one of this bill's own
+      // markers is this bill, whatever it is called there. Not being able to ask is a reason to send nothing.
+      let before: { txn: PayableTxnRet; attempt: PostAttempt } | null = null;
+      let unsure: string | null = null;
+      for (const requestId of past.earlier) {
+        const answer = check.responses.find((r) => r.requestId === requestId);
+        if (!answer) {
+          unsure = "Reckon did not say whether it already has this one from an earlier send, so it was not sent. It is still approved; send it again.";
+          break;
+        }
+        if (answer.statusSeverity === "Error") continue; // (say, a supplier since removed from Reckon: nothing of ours can be found under it)
+        try {
+          before = findByMarker(toPayableTxns(answer), past.attempts);
+        } catch (e) {
+          console.error("postBills: the answer about an earlier send of a bill could not be read", e instanceof Error ? e.message : e);
+          unsure = "Reckon's answer about an earlier send of this one could not be read, so it was not sent. It is still approved; send it again.";
+        }
+        if (before || unsure) break;
+      }
+      if (unsure) {
+        await release([bill], unsure, true);
+        continue;
+      }
+      if (before) {
+        const was = before.txn.refNumber?.trim() || before.attempt.sent_ref_number || "the one it had then";
+        await recordPosted(ctx, {
+          billId: bill.id,
+          from: ["posting"],
+          attempt: before.attempt,
+          txn: before.txn,
+          actorId: actor.id,
+          event: "reconciled",
+          detail: `Found in Reckon from an earlier send, under Ref No. ${was}, so it was not sent again.`,
+          note: `This ${docWord(bill)} went into Reckon on an earlier send, as Ref No. ${was}, before it was changed here, so it was not sent again. Reckon has it as it was first sent: open it in Reckon and make the same changes there.`,
+        });
+        held.delete(bill.id);
+        notes.delete(key(bill.id)); // the bill's own reason says it
+        continue;
+      }
+
       if (existing.length === 0) {
         toSend.push(bill);
         continue;
       }
       // One of ours from an earlier send that we never heard back about?
-      const ours = findByMarker(existing, await repo.listAttempts(bill.id));
+      const ours = findByMarker(existing, past.attempts);
       if (ours) {
         await recordPosted(ctx, {
           billId: bill.id,
@@ -392,8 +513,13 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
         notes.set(key(bill.id), "This was already in Reckon from an earlier send, so it was not sent again.");
         continue;
       }
-      if (!(bill.acknowledged_warnings ?? []).includes(DUPLICATE_IN_RECKON)) {
-        await fail(bill, duplicateMessage(bill, existing[0]));
+      // Somebody else's, as far as the app can tell. Only a person who has been shown exactly these transactions and
+      // ticked the warning about them can send the bill past them: the tick's key names the supplier, the Ref No.,
+      // the kind of document and the transactions (lib/bills/ticks). A tick given for anything else does not count,
+      // and the bill is held again with what Reckon has now.
+      const hold = duplicateHold(bill, existing);
+      if (!(bill.acknowledged_warnings ?? []).includes(reckonDuplicateKey(hold))) {
+        await fail(bill, hold.message, { reckon_duplicate: hold });
         continue;
       }
       toSend.push(bill);
@@ -428,6 +554,10 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
           status_message: null,
           txn_id: null,
           started_by: actor.id,
+          // what it is being sent as, so that it can be looked for under these even if the bill is changed later
+          sent_supplier_list_id: bill.supplier_list_id,
+          sent_ref_number: (bill.ref_number ?? "").trim() || null,
+          sent_doc_type: bill.doc_type,
         });
         unsent.set(attempt.id, attempt);
         let request: XmlNode;
@@ -535,13 +665,21 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
   const claimed: Bill[] = [];
   try {
     for (const id of ids) {
-      const bill = isUuid(id) ? await repo.transitionBill(id, ["approved", "post_failed"], "posting", { post_error: null }) : null;
+      // Only a bill approved exactly as it stands is claimed (Repo.claimBill: the version approved is its version).
+      const bill = isUuid(id) ? await repo.claimBill(id) : null;
       if (bill) {
         claimed.push(bill);
         held.add(bill.id);
         continue;
       }
       const now = isUuid(id) ? await repo.getBill(id) : null;
+      if (now && (now.status === "approved" || now.status === "post_failed") && !approvedAsItStands(now)) {
+        // Among the bills to send, but not what a person approved. It goes back to be checked, where it belongs.
+        const back = await repo.transitionBill(now.id, [now.status], "needs_review", { approved_by: null, approved_at: null, approved_version: null });
+        if (back) await addBillEvent(ctx, now.id, actor.id, "unapproved", BACK_TO_BE_CHECKED_EVENT);
+        notes.set(key(id), NOT_APPROVED_AS_IT_STANDS);
+        continue;
+      }
       notes.set(key(id), now ? NOT_SENT_BECAUSE[now.status] : "That bill could not be found, so it was not sent. It may have been removed; refresh the page.");
     }
 
@@ -559,7 +697,9 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
           held.delete(claim.id);
           continue;
         }
-        const problem = await sendProblem(ctx, bill, env);
+        // (the claim only takes a bill approved as it stands, and nothing can change a bill once claimed; this is
+        //  the same rule asked once more of the row that will be sent, and such a bill is failed, never released)
+        const problem = approvedAsItStands(bill) ? await sendProblem(ctx, bill, env) : NOT_APPROVED_AS_IT_STANDS;
         if (problem) await fail(bill, problem);
         else ready.push(bill);
       }
@@ -597,13 +737,15 @@ export async function postBills(ctx: Ctx, billIds: string[], actor: { id: string
   for (const id of ids) {
     const bill = isUuid(id) ? await repo.getBill(id) : null;
     if (!bill) {
-      results.push({ bill_id: id, status: "post_failed", message: notes.get(key(id)) ?? "That bill could not be found, so it was not sent." });
+      results.push({ bill_id: id, status: "post_failed", message: notes.get(key(id)) ?? "That bill could not be found, so it was not sent.", check_in_reckon: null });
       continue;
     }
     const note = notes.get(key(id)) ?? null;
     // a settled bill speaks for itself; a note explains one that is not where the caller hoped
     const message = bill.status === "posted" || bill.status === "post_failed" || bill.status === "post_unknown" ? (bill.post_error ?? note) : note;
-    results.push({ bill_id: id, status: bill.status, message });
+    // A bill that is in Reckon but not as it should be (Reckon's total differs, say) is said apart from `message`,
+    // which for a posted bill may just as well be a harmless remark: the screen must never report it as all done.
+    results.push({ bill_id: id, status: bill.status, message, check_in_reckon: reckonCheckNote(bill) });
   }
   return results;
 }

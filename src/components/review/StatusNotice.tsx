@@ -4,13 +4,19 @@
  * The message across the top of the bill that says where it is up to and what can be done about it, for every state
  * other than plain "to check":
  *
+ *   To check, after Reckon  a bill Reckon did not take that has since been changed (or was never approved as it now
+ *   did not take it         stands) is back to be checked: the reason Reckon gave stays in view, with the one way
+ *                           forward, which is to check it and approve it again. It is not sent until then.
  *   Not sent                the reason Reckon gave, in red, and the two ways to send it again: fix it here and approve
- *                           it again, or send it again as it is from the inbox
+ *                           it again, or send it again as it is from the inbox. Saving a change without approving
+ *                           puts the bill back to be checked
  *   Ready to send           who approved it; "Change it" takes the approval back
  *   Sending                 the app is confirming with Reckon and will not send it twice; the page updates by itself
  *   Checking with Reckon    the same, plus "Check with Reckon again" for anyone, and for an admin "Mark as not sent"
  *                           (NotSentDialog: look in Reckon first, because a bill marked as not sent can be sent again)
- *   In Reckon               when, who approved, who sent, Reckon's total; in red when Reckon's total is not the bill's
+ *   In Reckon               when, who approved, who sent, Reckon's total. When Reckon has it differently (its total
+ *                           is not the bill's, say): a red notice with both totals, what to do in Reckon, and
+ *                           "Checked in Reckon" for when that is done (PostedNotice)
  *   Discarded               the reason; "Restore" brings it back to be checked
  *
  * The words for each state come from lib/status.ts, so they match the inbox.
@@ -22,11 +28,11 @@ import { inboxTabHref } from "@/components/inbox/tabs";
 import Banner from "@/components/ui/Banner";
 import Spinner from "@/components/ui/Spinner";
 import { useStaff } from "@/components/shell/StaffProvider";
-import { formatMoney } from "@/lib/money";
 import { BILL_STATUS } from "@/lib/status";
 import { whoDid } from "./ActivityTimeline";
 import { formatWhen } from "./format";
 import NotSentDialog from "./NotSentDialog";
+import PostedNotice from "./PostedNotice";
 import type { BillEditor } from "./useBillEditor";
 
 /**
@@ -57,7 +63,17 @@ export default function StatusNotice({ editor }: { editor: BillEditor }) {
 
   switch (bill.status) {
     case "needs_review":
-      return null;
+      // plain "to check" needs no notice; a bill that is back here after Reckon did not take it says why, and what next
+      if (!reason) return null;
+      return (
+        <Banner kind="warn" title="Not in Reckon yet: this bill needs approving again">
+          {reason}
+          <span className="block mt-1.5">
+            <span className="font-semibold text-ink">What to do:</span> this bill is back in the list to be checked, because what goes to Reckon has to be exactly
+            what someone approved. Check it below as it now stands, then press Approve. It is not sent to Reckon until it has been approved again.
+          </span>
+        </Banner>
+      );
 
     case "post_failed":
       return (
@@ -65,7 +81,8 @@ export default function StatusNotice({ editor }: { editor: BillEditor }) {
           {reason ?? "No reason was recorded."}
           <span className="block mt-1.5">
             <span className="font-semibold text-ink">To send it again:</span> change what the reason points to in the bill below, then press Approve again. It goes to
-            Reckon with the next send from the inbox. If the bill is right as it is, it can be sent again without changing it from{" "}
+            Reckon with the next send from the inbox. If you save a change without approving, the bill goes back to the list to be checked and is not sent until
+            someone approves it. If the bill is right as it is, it can be sent again without changing it from{" "}
             <Link href={inboxTabHref("problems")} className="underline underline-offset-2 hover:text-ink">Sending and problems</Link> in the inbox.
           </span>
         </Banner>
@@ -130,28 +147,9 @@ export default function StatusNotice({ editor }: { editor: BillEditor }) {
       );
     }
 
-    case "posted": {
-      const reckonTotal = bill.reckon_total_cents;
-      const differs = reckonTotal !== null && bill.total_cents !== null && reckonTotal !== bill.total_cents;
-      return (
-        <div className="space-y-3">
-          <Banner kind="ok" title={BILL_STATUS.posted.label}>
-            Created in Reckon{bill.posted_at ? ` on ${formatWhen(bill.posted_at)}` : ""}.
-            {approver ? ` Approved by ${approver}.` : ""}
-            {sender ? ` Sent by ${sender}.` : ""}
-            {reckonTotal !== null ? ` Reckon's total for it is ${formatMoney(reckonTotal)}.` : ""}
-            {" "}Nothing more to do here. To change it now, change the bill in Reckon.
-          </Banner>
-          {(differs || reason) && (
-            <Banner kind="danger" title={differs ? "Reckon's total is not the same as this bill's" : "Reckon reported a problem with this bill"}>
-              {differs ? `This bill's total is ${formatMoney(bill.total_cents)}, but Reckon recorded ${formatMoney(reckonTotal)}. ` : ""}
-              {reason ? `${reason} ` : ""}
-              Open the bill in Reckon and check it against the original document.
-            </Banner>
-          )}
-        </div>
-      );
-    }
+    case "posted":
+      // in Reckon: either nothing more to do, or (in red) both totals and what to do in Reckon about the difference
+      return <PostedNotice editor={editor} approver={approver} sender={sender} />;
 
     case "discarded":
       return (

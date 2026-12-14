@@ -19,6 +19,7 @@ import { storableDeep } from "@/lib/outsideText";
 import type {
   ApiError,
   ApproveBody,
+  CheckedInReckonBody,
   CreateSupplierBody,
   PostBillsBody,
   RecheckBody,
@@ -435,6 +436,9 @@ export const discardBody: z.ZodType<{ reason?: string | null }> = z.object({
 
 /** POST /api/bills/[id]/recheck. */
 export const recheckBody: z.ZodType<RecheckBody> = z.object({ give_up: z.boolean().optional() });
+
+/** POST /api/bills/[id]/checked: the note against the bill, exactly as the person was shown it. */
+export const checkedInReckonBody: z.ZodType<CheckedInReckonBody> = z.object({ seen: z.string().min(1).max(4000) });
 
 export const postBillsBody: z.ZodType<PostBillsBody> = z.object({
   bill_ids: z

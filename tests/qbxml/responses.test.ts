@@ -614,14 +614,16 @@ describe("toTaxPreferences and toCompany", () => {
       "<DefaultTaxableSalesTaxCodeRef><ListID>80000041-1719792000</ListID><FullName>GST</FullName></DefaultTaxableSalesTaxCodeRef>" +
       "<DefaultNonTaxableSalesTaxCodeRef><ListID>80000042-1719792000</ListID><FullName>FRE</FullName></DefaultNonTaxableSalesTaxCodeRef>" +
       "<IsUsingVendorTaxCode>false</IsUsingVendorTaxCode><IsUsingCustomerTaxCode>false</IsUsingCustomerTaxCode><IsUsingAmountsIncludeTax>true</IsUsingAmountsIncludeTax></SalesTaxPreferences>";
-    expect(toTaxPreferences(parseQbxml(preferences(tax))[0])).toEqual({ usesTaxInclusiveAmounts: true, defaultTaxableCode: "GST", defaultNonTaxableCode: "FRE" });
+    expect(toTaxPreferences(parseQbxml(preferences(tax))[0])).toEqual({ usesTaxInclusiveAmounts: true, usesVendorTaxCode: false, defaultTaxableCode: "GST", defaultNonTaxableCode: "FRE" });
+    // "Use supplier tax code": with it on, Reckon works a bill line's GST out itself (see gst_override_may_be_ignored)
+    expect(toTaxPreferences(parseQbxml(preferences(tax.replace("<IsUsingVendorTaxCode>false", "<IsUsingVendorTaxCode>true")))[0]).usesVendorTaxCode).toBe(true);
     expect(toTaxPreferences(parseQbxml(preferences(tax.replace("<IsUsingAmountsIncludeTax>true", "<IsUsingAmountsIncludeTax>false")))[0]).usesTaxInclusiveAmounts).toBe(false);
   });
 
-  it("says null, not false, when the company file does not report the tax-inclusive setting", () => {
+  it("says null, not false, when the company file does not report a setting", () => {
     const tax = "<SalesTaxPreferences><DefaultTaxableSalesTaxCodeRef><FullName>GST</FullName></DefaultTaxableSalesTaxCodeRef></SalesTaxPreferences>";
-    expect(toTaxPreferences(parseQbxml(preferences(tax))[0])).toEqual({ usesTaxInclusiveAmounts: null, defaultTaxableCode: "GST", defaultNonTaxableCode: null });
-    expect(toTaxPreferences(parseQbxml(preferences(""))[0])).toEqual({ usesTaxInclusiveAmounts: null, defaultTaxableCode: null, defaultNonTaxableCode: null });
+    expect(toTaxPreferences(parseQbxml(preferences(tax))[0])).toEqual({ usesTaxInclusiveAmounts: null, usesVendorTaxCode: null, defaultTaxableCode: "GST", defaultNonTaxableCode: null });
+    expect(toTaxPreferences(parseQbxml(preferences(""))[0])).toEqual({ usesTaxInclusiveAmounts: null, usesVendorTaxCode: null, defaultTaxableCode: null, defaultNonTaxableCode: null });
   });
 
   it("reads the company name and ABN", () => {

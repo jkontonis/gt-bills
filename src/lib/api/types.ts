@@ -87,7 +87,11 @@ export interface BillDetail {
   next_id: string | null; // the next bill waiting to be checked, for "approve and next"
 }
 
-/** PUT /api/bills/[id] — save edits. 409 with code "stale" when someone else saved first. */
+/**
+ * PUT /api/bills/[id] — save edits. 409 with code "stale" when someone else saved first.
+ * Saving always leaves the bill "to check": a bill that was approved, or that Reckon did not take, loses its approval
+ * when it is changed and is not sent until someone approves it again as it now stands.
+ */
 export interface SaveBillBody {
   version: number;
   patch: BillPatch;
@@ -112,7 +116,11 @@ export interface RederiveBody {
  * 422 with code "not_approvable" and the issues when a check fails.
  */
 export interface ApproveBody extends SaveBillBody {
-  acknowledged: string[]; // warning codes the reviewer ticked
+  /**
+   * The warnings the reviewer ticked, each by its `Issue.key` (the warning exactly as it was shown), not by its code.
+   * A tick counts only while a warning with that key is still there, when the bill is approved and again when it is sent.
+   */
+  acknowledged: string[];
 }
 export interface NotApprovableError extends ApiError {
   code: "not_approvable";
@@ -134,6 +142,16 @@ export interface RecheckBody {
 }
 export type RecheckResponse = SaveBillResponse;
 
+/**
+ * POST /api/bills/[id]/checked — a person says that what is recorded against a bill already in Reckon (Reckon's total
+ * differs from the bill's, Reckon holds it twice ...) has been dealt with in Reckon. `seen` is that note exactly as
+ * they were shown it: if the bill says something else by now, nothing is cleared (409, code "stale"). Any signed-in
+ * staff member; who did it goes into the bill's history. Answers SaveBillResponse: the bill as it now stands.
+ */
+export interface CheckedInReckonBody {
+  seen: string;
+}
+
 // --- sending to Reckon -------------------------------------------------------------------------------------------------
 
 /** POST /api/reckon/post — send approved bills to Reckon in one request. Can take a few minutes. */
@@ -144,6 +162,13 @@ export interface PostResult {
   bill_id: string;
   status: BillStatus; // where the bill ended up: posted, posting (Reckon still working), post_failed, post_unknown ...
   message: string | null; // plain-language explanation when it is not simply "posted"
+  /**
+   * Set for a bill that is in Reckon but not as it should be: what a person has to check there (Reckon's total is
+   * not the bill's, say; see lib/bills/inReckon). null when there is nothing to check. This is not `message`, which
+   * for a posted bill may just as well be a harmless remark ("this was already in Reckon from an earlier send"):
+   * a send whose results carry one of these is never reported as "nothing more to do".
+   */
+  check_in_reckon: string | null;
 }
 export interface PostBillsResponse {
   results: PostResult[];

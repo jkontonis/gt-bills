@@ -39,6 +39,7 @@ import type {
   ReckonAccount,
   ReckonClass,
   ReckonConnection,
+  ReckonDuplicate,
   ReckonItem,
   ReckonLogEntry,
   ReckonSupplier,
@@ -51,6 +52,7 @@ import type {
 import {
   BILL_STATUSES,
   POSTED_HAS_TXN_CONSTRAINT,
+  SENDING_AS_APPROVED_CONSTRAINT,
   checkedAccounts,
   checkedAlias,
   checkedAttemptPatch,
@@ -83,6 +85,7 @@ import {
   isUuid,
   pageNumber,
   postedWithoutTxn,
+  sendingUnapproved,
   refKey,
 } from "./checks";
 import { BillNotEditableError, NotFoundError, RepoDatabaseError, RepoInputError } from "./errors";
@@ -160,6 +163,22 @@ function toBill(r: Row): Bill {
     page_from: toWholeOrNull(r.page_from, "bills.page_from"),
     page_to: toWholeOrNull(r.page_to, "bills.page_to"),
     acknowledged_warnings: Array.isArray(r.acknowledged_warnings) ? (r.acknowledged_warnings as string[]) : [],
+    approved_version: toWholeOrNull(r.approved_version, "bills.approved_version"),
+    reckon_duplicate: toReckonDuplicate(r.reckon_duplicate),
+  };
+}
+
+/** The "Reckon already has this Ref No." hold as stored, or null when there is none (or it is not in a form the app wrote). */
+function toReckonDuplicate(v: unknown): ReckonDuplicate | null {
+  if (v === null || v === undefined || typeof v !== "object" || Array.isArray(v)) return null;
+  const d = v as Record<string, unknown>;
+  if (typeof d.supplier_list_id !== "string" || typeof d.ref_number !== "string" || (d.doc_type !== "bill" && d.doc_type !== "credit")) return null;
+  return {
+    supplier_list_id: d.supplier_list_id,
+    ref_number: d.ref_number,
+    doc_type: d.doc_type,
+    txn_ids: Array.isArray(d.txn_ids) ? d.txn_ids.filter((x): x is string => typeof x === "string") : [],
+    message: typeof d.message === "string" ? d.message : "",
   };
 }
 
@@ -174,8 +193,8 @@ const BILL_FIELDS_WITHOUT_READING: Record<Exclude<keyof Bill, "extraction">, tru
   subtotal_cents: true, gst_cents: true, total_cents: true,
   line_mode: true, page_from: true, page_to: true,
   reader_note: true, confidence: true, bank_bsb_printed: true, bank_account_printed: true, acknowledged_warnings: true,
-  approved_by: true, approved_at: true, posted_by: true, posted_at: true,
-  reckon_txn_id: true, reckon_total_cents: true, post_error: true, discard_reason: true,
+  approved_by: true, approved_at: true, approved_version: true, posted_by: true, posted_at: true,
+  reckon_txn_id: true, reckon_total_cents: true, post_error: true, reckon_duplicate: true, discard_reason: true,
   created_by: true, created_at: true, updated_at: true,
 };
 const BILL_COLUMNS_WITHOUT_READING = Object.keys(BILL_FIELDS_WITHOUT_READING).join(",");
@@ -202,6 +221,9 @@ function toAttempt(r: Row): PostAttempt {
     ...(r as unknown as PostAttempt),
     http_status: toWholeOrNull(r.http_status, "post_attempts.http_status"),
     status_code: toWholeOrNull(r.status_code, "post_attempts.status_code"),
+    sent_supplier_list_id: typeof r.sent_supplier_list_id === "string" ? r.sent_supplier_list_id : null,
+    sent_ref_number: typeof r.sent_ref_number === "string" ? r.sent_ref_number : null,
+    sent_doc_type: r.sent_doc_type === "bill" || r.sent_doc_type === "credit" ? r.sent_doc_type : null,
   };
 }
 
@@ -229,6 +251,7 @@ function toSettings(r: Row): AppSettings {
     amounts_mode: r.amounts_mode === "gross" ? "gross" : "net",
     ap_account_list_id: r.ap_account_list_id === null || r.ap_account_list_id === undefined ? null : String(r.ap_account_list_id),
     unknown_grace_minutes: toWhole(r.unknown_grace_minutes, "app_settings.unknown_grace_minutes"),
+    reckon_uses_supplier_tax_code: typeof r.reckon_uses_supplier_tax_code === "boolean" ? r.reckon_uses_supplier_tax_code : null,
   };
 }
 
@@ -423,6 +446,59 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
       return counts;
     },
 
+    async listPostedToCheck(opts) {
+      const what = "Could not list the bills to check in Reckon";
+      const limit = pageNumber(opts?.limit, 200, "limit");
+      // (bills_posted_to_check_idx covers exactly these rows, so this stays quick however many bills are in Reckon)
+      const toCheck = () => db.from("bills").select(BILL_COLUMNS_WITHOUT_READING, { count: "exact", head: limit === 0 }).eq("status", "posted").not("post_error", "is", null).neq("post_error", "");
+      const { data, error, count } =
+        limit === 0
+          ? await toCheck()
+          : await toCheck()
+              .order("posted_at", { ascending: false, nullsFirst: false })
+              .order("id", { ascending: false })
+              .range(0, limit - 1);
+      if (error) fail(what, error);
+      const rows = asRows(data ?? [], what);
+      const bills = rows.map((r) => toBill({ ...r, extraction: null }));
+
+      // The names a list shows: the supplier's name in Reckon and the document's file name, a few ids at a time.
+      const lookup = async (table: string, idColumn: string, nameColumn: string, ids: Array<string | null>): Promise<Map<string, string>> => {
+        const wanted = Array.from(new Set(ids.filter((id): id is string => typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id))));
+        const found = new Map<string, string>();
+        for (let at = 0; at < wanted.length; at += 50) {
+          const answer = await db.from(table).select(`${idColumn},${nameColumn}`).in(idColumn, wanted.slice(at, at + 50));
+          if (answer.error) fail(what, answer.error);
+          for (const r of asRows(answer.data ?? [], what)) {
+            if (typeof r[idColumn] === "string" && typeof r[nameColumn] === "string") found.set(r[idColumn] as string, r[nameColumn] as string);
+          }
+        }
+        return found;
+      };
+      const suppliers = await lookup("reckon_suppliers", "list_id", "name", bills.map((b) => b.supplier_list_id));
+      const files = await lookup("documents", "id", "file_name", bills.map((b) => b.document_id));
+      return {
+        count: typeof count === "number" ? count : bills.length,
+        bills: bills.map(
+          (b): BillListItem => ({
+            ...b,
+            supplier_name: (b.supplier_list_id === null ? undefined : suppliers.get(b.supplier_list_id)) ?? b.supplier_name_printed,
+            document_file_name: b.document_id === null ? null : (files.get(b.document_id) ?? null),
+          }),
+        ),
+      };
+    },
+
+    async clearPostedNote(id, seen) {
+      const what = "Could not mark the bill as checked in Reckon";
+      if (!isUuid(id) || typeof seen !== "string" || seen === "" || !isStorableText(seen)) return null;
+      // One statement: update bills set post_error = null where id = $1 and status = 'posted' and post_error = $2
+      const { data, error } = await db.from("bills").update({ post_error: null }).eq("id", id).eq("status", "posted").eq("post_error", seen).select();
+      if (error) fail(what, error);
+      const rows = asRows(data ?? [], what);
+      return rows.length ? toBill(rows[0]) : null;
+    },
+
     async saveBill(id, expectedVersion, patch, lines) {
       const what = "Could not save the bill";
       const p = checkedBillPatch(patch);
@@ -465,9 +541,21 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
         // is passed on as the same error, in the same words, as the in-memory Repo gives. The constraint is
         // looked for by name, which is in the message whatever language the database speaks.
         if (error.code === "23514" && (error.message ?? "").includes(POSTED_HAS_TXN_CONSTRAINT)) throw postedWithoutTxn();
+        // The same for a bill that would be on its way to Reckon without being approved as it stands.
+        if (error.code === "23514" && (error.message ?? "").includes(SENDING_AS_APPROVED_CONSTRAINT)) throw sendingUnapproved();
         fail(what, error);
       }
       const rows = asRows(data ?? [], what);
+      return rows.length ? toBill(rows[0]) : null;
+    },
+
+    async claimBill(id) {
+      const what = "Could not claim the bill for sending";
+      if (!isUuid(id)) return null;
+      // One statement in the database (claim_bill): approved or post_failed -> posting, and only while the version
+      // approved is the version the bill has. Of two requests racing for the same bill, one gets the row back.
+      const data = await call("claim_bill", { p_id: id }, what);
+      const rows = Array.isArray(data) ? asRows(data, what) : data === null || data === undefined ? [] : [asRow(data, what)];
       return rows.length ? toBill(rows[0]) : null;
     },
 

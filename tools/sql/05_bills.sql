@@ -121,7 +121,8 @@ begin
   perform gt_test.same(b ->> 'line_mode', 'summary', 'line_mode is changed');
   perform gt_test.same(b -> 'acknowledged_warnings', '["total_mismatch"]'::jsonb, 'acknowledged_warnings is changed');
   perform gt_test.same(b ->> 'supplier_list_id', 'S-1', 'supplier_list_id is left alone');
-  perform gt_test.same(b ->> 'status', 'needs_review', 'a save cannot change the status');
+  perform gt_test.same(b ->> 'status', 'needs_review', 'a save cannot set a status of its own choosing');
+  perform gt_test.same(b ->> 'approved_version', null, 'a save cannot set the version approved');
   perform gt_test.same(b ->> 'reckon_txn_id', null, 'a save cannot set the Reckon transaction id');
   perform gt_test.same(b ->> 'approved_by', null, 'a save cannot set who approved');
   perform gt_test.same(b ->> 'supplier_name_printed', 'ACME PACKAGING', 'a save cannot change what was printed');
@@ -188,21 +189,54 @@ declare
   v_id uuid := gt_test.seed_bill();
   st text;
   n bigint;
+  b jsonb;
 begin
   perform gt_test.act_as('service_role');
 
-  -- the server's status change: one statement, which only moves the bill if it is still in one of the "from" statuses
-  n := gt_test.changed(format($q$update public.bills set status = 'approved', approved_by = %L, approved_at = now() where id = %L and status = any (array['needs_review'])$q$, gt_test.staff_admin(), v_id));
+  -- the server's status change: one statement, which only moves the bill if it is still in one of the "from" statuses.
+  -- Approving records the version that was approved.
+  n := gt_test.changed(format($q$update public.bills set status = 'approved', approved_by = %L, approved_at = now(), approved_version = version where id = %L and status = any (array['needs_review'])$q$, gt_test.staff_admin(), v_id));
   perform gt_test.same(n, 1::bigint, 'needs_review -> approved moves the bill');
   n := gt_test.changed(format($q$update public.bills set status = 'approved' where id = %L and status = any (array['needs_review'])$q$, v_id));
   perform gt_test.same(n, 0::bigint, 'the same change a second time finds nothing to move');
   perform gt_test.same((select version from public.bills where id = v_id), 1, 'a status change does not move the version');
-  perform gt_test.same((public.save_bill(v_id, 1, '{"memo":"approved edit"}'::jsonb, null) ->> 'version')::int, 2, 'an approved bill can still be saved');
 
-  n := gt_test.changed(format($q$update public.bills set status = 'posting' where id = %L and status = any (array['approved'])$q$, v_id));
-  perform gt_test.same(n, 1::bigint, 'approved -> posting moves the bill');
-  n := gt_test.changed(format($q$update public.bills set status = 'posting' where id = %L and status = any (array['approved'])$q$, v_id));
-  perform gt_test.same(n, 0::bigint, 'a second sender finds the bill already taken');
+  -- an approval never outlives a change: saving an approved bill puts it back to be checked, in the same step
+  b := public.save_bill(v_id, 1, '{"memo":"approved edit"}'::jsonb, null);
+  perform gt_test.same((b ->> 'version')::int, 2, 'an approved bill can still be saved');
+  perform gt_test.same(b ->> 'status', 'needs_review', 'saving an approved bill puts it back to needs_review');
+  perform gt_test.same(b ->> 'approved_by', null, 'saving an approved bill clears who approved it');
+  perform gt_test.same(b ->> 'approved_at', null, 'saving an approved bill clears when it was approved');
+  perform gt_test.same(b ->> 'approved_version', null, 'saving an approved bill clears the version approved');
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, 'a bill changed after it was approved is not claimed for sending');
+  perform gt_test.same((select status from public.bills where id = v_id), 'needs_review', 'and it stays where it was');
+
+  -- nothing can put a bill on its way to Reckon unless it is approved exactly as it stands
+  perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posting' where id = %L$q$, v_id)), '23514', 'a bill that is not approved cannot become posting');
+  -- src/lib/repo/supabase.ts tells this refusal from any other by the constraint's name in the message
+  perform gt_test.ok(position('bills_sending_as_approved' in gt_test.message_of(format($q$update public.bills set status = 'posting' where id = %L$q$, v_id))) > 0,
+                     'the refusal names the bills_sending_as_approved constraint');
+  update public.bills set status = 'approved', approved_by = gt_test.staff_admin(), approved_at = now(), approved_version = 1 where id = v_id;
+  perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posting' where id = %L$q$, v_id)), '23514', 'a bill approved at an earlier version cannot become posting');
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, 'a bill approved at an earlier version is not claimed');
+  perform gt_test.same((select status from public.bills where id = v_id), 'approved', 'a claim that is refused changes nothing');
+  perform gt_test.same(gt_test.state_of(format($q$update public.bills set approved_version = 0 where id = %L$q$, v_id)), '23514', 'the version approved cannot be less than one');
+
+  -- claim_bill: the start of a send
+  update public.bills set approved_version = version, post_error = 'left over' where id = v_id;
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 1::bigint, 'approved -> posting: a bill approved as it stands is claimed');
+  perform gt_test.same((select status from public.bills where id = v_id), 'posting', 'a claimed bill is posting');
+  perform gt_test.same((select post_error from public.bills where id = v_id), null, 'claiming clears the reason left by an earlier send');
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, 'a second sender finds the bill already taken');
+  perform gt_test.same((select count(*) from public.claim_bill('22222222-2222-4222-8222-222222222222')), 0::bigint, 'claiming a bill that does not exist claims nothing');
+  foreach st in array array['needs_review', 'post_unknown', 'posted', 'discarded'] loop
+    update public.bills set status = st, reckon_txn_id = case when st = 'posted' then 'TXN-1' end where id = v_id;
+    perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, format('a %s bill is not claimed', st));
+  end loop;
+  update public.bills set status = 'post_failed', reckon_txn_id = null, approved_at = null where id = v_id;
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, 'a bill with no approval on record is not claimed');
+  update public.bills set approved_at = now() where id = v_id;
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 1::bigint, 'post_failed -> posting: a bill Reckon did not take, unchanged since it was approved, is claimed');
 
   foreach st in array array['posting', 'post_unknown', 'posted', 'discarded'] loop
     update public.bills set status = st, reckon_txn_id = case when st = 'posted' then 'TXN-1' end where id = v_id;
@@ -214,8 +248,16 @@ begin
   -- a stale version on a bill that also cannot be saved reports the stale version first
   perform gt_test.same(gt_test.state_of(format($q$select public.save_bill(%L, 1, '{}'::jsonb, null)$q$, v_id)), 'GT001', 'a stale version is reported before the status');
 
+  -- a bill Reckon did not take can be corrected, and then it too has to be approved again before it can be sent
   update public.bills set status = 'post_failed', reckon_txn_id = null where id = v_id;
-  perform gt_test.same((public.save_bill(v_id, 2, '{"memo":"fixed"}'::jsonb, null) ->> 'version')::int, 3, 'a post_failed bill can be saved');
+  b := public.save_bill(v_id, 2, '{"memo":"fixed"}'::jsonb, null);
+  perform gt_test.same((b ->> 'version')::int, 3, 'a post_failed bill can be saved');
+  perform gt_test.same(b ->> 'status', 'needs_review', 'saving a post_failed bill puts it back to needs_review');
+  perform gt_test.same(b ->> 'approved_version', null, 'saving a post_failed bill clears the version approved');
+  perform gt_test.same(b ->> 'approved_at', null, 'saving a post_failed bill clears when it was approved');
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, 'a post_failed bill that was changed is not claimed for sending');
+  update public.bills set status = 'post_failed' where id = v_id;
+  perform gt_test.same((select count(*) from public.claim_bill(v_id)), 0::bigint, 'whatever its status says, a bill with no version approved is not claimed');
 
   perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posted' where id = %L$q$, v_id)), '23514', 'a bill cannot become posted without a Reckon transaction id');
   perform gt_test.same(gt_test.state_of(format($q$update public.bills set status = 'posted', reckon_txn_id = '' where id = %L$q$, v_id)), '23514', 'an empty Reckon transaction id does not count');

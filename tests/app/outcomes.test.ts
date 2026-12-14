@@ -5,14 +5,15 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { postBills, UNCONFIRMED_MESSAGE } from "@/lib/bills/posting";
-import { approveBill, NotApprovable } from "@/lib/bills/service";
+import { tickedCodes } from "@/lib/bills/ticks";
 import { reconcileBill, reconcileOutstanding } from "@/lib/bills/reconcile";
 import * as client from "@/lib/reckon/client";
 import { companyQueryRq } from "@/lib/reckon/qbxml";
 import { ReckonCallError, ReckonNotReadyError, runQbxml, testConnection } from "@/lib/reckon/session";
+import { NO_TIME_TO_REFRESH, syncReferenceData } from "@/lib/reckon/sync";
 import { tick } from "@/lib/tick";
 import type { BillWithLines } from "@/lib/types";
-import { approvedBill, attemptsOf, closeWorlds, enterInReckon, fresh, inReckon, isStaffSentence, MINUTE, posts, processedWith, sleep, world, type World } from "./helpers";
+import { approveAgain, approvedBill, attemptsOf, closeWorlds, enterInReckon, fresh, inReckon, isStaffSentence, MINUTE, posts, processedWith, sleep, world, type World } from "./helpers";
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -237,7 +238,7 @@ describe("no answer from Reckon (unknown)", () => {
     expect(w.company.bills).toHaveLength(0);
 
     const [resent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
-    expect(resent).toEqual({ bill_id: bill.id, status: "posted", message: null });
+    expect(resent).toEqual({ bill_id: bill.id, status: "posted", message: null, check_in_reckon: null });
     expect(w.company.bills).toHaveLength(1);
     const attempts = await attemptsOf(w, bill.id);
     expect(attempts.map((a) => a.outcome)).toEqual(["failed", "succeeded"]);
@@ -319,24 +320,6 @@ describe("sending again after a send was written off", () => {
   const shown = (w: World) => {
     w.rewriteAnswer = null;
   };
-  /**
-   * "Approve it again", as the review screen does it: every warning the bill carries is ticked except the ones named.
-   * Answers with the bill, and with the warnings that stopped it when it could not be approved.
-   */
-  async function approveAgain(w: World, billId: string, leaveUnticked: string[] = []): Promise<{ bill: BillWithLines; stoppedBy: string[] }> {
-    const first = await approveBill(w.ctx, billId, { version: (await fresh(w, billId)).version, patch: {}, acknowledged: [] }, w.staff.id).catch((e: unknown) => e);
-    if (!(first instanceof NotApprovable)) {
-      if (first instanceof Error) throw first;
-      return { bill: (first as { bill: BillWithLines }).bill, stoppedBy: [] };
-    }
-    const warnings = first.issues.filter((i) => i.level === "warning").map((i) => i.code);
-    const ticks = warnings.filter((code) => !leaveUnticked.includes(code));
-    const second = await approveBill(w.ctx, billId, { version: (await fresh(w, billId)).version, patch: {}, acknowledged: ticks }, w.staff.id).catch((e: unknown) => e);
-    if (second instanceof NotApprovable) return { bill: await fresh(w, billId), stoppedBy: second.issues.map((i) => i.code).filter((code) => !ticks.includes(code)) };
-    if (second instanceof Error) throw second;
-    return { bill: (second as { bill: BillWithLines }).bill, stoppedBy: [] };
-  }
-
   it("an admin marked it not sent while Reckon was still writing it: the resend finds it there and creates nothing", async () => {
     const w = await world();
     const bill = await sentWithoutAnswer(w);
@@ -428,16 +411,19 @@ describe("sending again after a send was written off", () => {
       expect(resent.status).toBe("post_failed");
       expect(resent.message).toMatch(/Reckon already has a bill from this supplier with Ref No\. .*tick the duplicate warning/);
       expect(isStaffSentence(resent.message)).toBe(true);
-      const refused = await approveAgain(w, bill.id, ["duplicate_in_reckon"]);
-      expect(refused.bill.status).toBe("post_failed");
+      const refused = await approveAgain(w, bill.id, { leaveUnticked: ["duplicate_in_reckon"] });
+      // (an approval that is turned down has still saved the bill, so it is back to be checked and cannot be sent as it is)
+      expect(refused.bill.status).toBe("needs_review");
+      expect(refused.bill.approved_version).toBeNull();
       expect(refused.stoppedBy).toEqual(["duplicate_in_reckon"]);
+      expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("needs_review");
       expect(w.company.bills).toHaveLength(1);
       expect(processedWith(w, "BillAddRq")).toBe(0); // the app has created nothing; the one bill there was typed by hand
 
       // only a person saying it really is a separate bill lets it through
       const ticked = await approveAgain(w, bill.id);
       expect(ticked.bill.status).toBe("approved");
-      expect(ticked.bill.acknowledged_warnings).toContain("duplicate_in_reckon");
+      expect(tickedCodes(ticked.bill.acknowledged_warnings)).toContain("duplicate_in_reckon");
       const [sent] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
       expect(sent.status).toBe("posted");
       expect(w.company.bills).toHaveLength(2);
@@ -631,6 +617,140 @@ describe("never running past the life of the server function (R11)", () => {
 
     // 270 seconds for the function, less the ten kept back to record the answer
     expect(given).toEqual([260_000, 90_000, 50_000]);
+  });
+
+  /** Records the time limit every call to Reckon is given (a submit and a poll), with the time left when it was made. */
+  function watchTimeLimits(w: World, deadline: () => number): Array<{ call: "submit" | "poll"; given: number | undefined; left: number }> {
+    const seen: Array<{ call: "submit" | "poll"; given: number | undefined; left: number }> = [];
+    const submit = client.submitQbxml;
+    const poll = client.pollRequest;
+    vi.spyOn(client, "submitQbxml").mockImplementation((cfg, token, file, qbxml, opts) => {
+      seen.push({ call: "submit", given: opts?.timeoutMs, left: deadline() - w.ctx.now().getTime() });
+      return submit(cfg, token, file, qbxml, opts);
+    });
+    vi.spyOn(client, "pollRequest").mockImplementation((cfg, token, requestId, opts) => {
+      seen.push({ call: "poll", given: opts?.timeoutMs, left: deadline() - w.ctx.now().getTime() });
+      return poll(cfg, token, requestId, opts);
+    });
+    return seen;
+  }
+
+  /** One send Reckon is still working on and one whose answer was lost: the tick has a poll and a query to make. */
+  async function somethingToCollectAndSomethingToCheck(w: World): Promise<{ pending: BillWithLines; unknown: BillWithLines }> {
+    const unknown = await sentWithoutAnswer(w);
+    back(w);
+    const pending = await approvedBill(w);
+    whenBillsLeave(w, () => w.mock.setBehaviour({ processingMs: 150, pendingAfterMs: 20 }));
+    expect((await postBills(w.ctx, [pending.id], { id: w.staff.id }))[0].status).toBe("posting");
+    back(w);
+    await sleep(250); // Reckon has finished by now; the answer is there to collect
+    return { pending, unknown };
+  }
+
+  // X-2: the housekeeping is held to the same rule as a send, against the deadline of the function it runs in.
+  it("the tick gives Reckon no longer than the time left less ten seconds, whatever deadline it is run with", async () => {
+    for (const budget of [270_000, 100_000, 65_000]) {
+      const w = await world();
+      const { pending, unknown } = await somethingToCollectAndSomethingToCheck(w);
+      w.advance(2 * MINUTE); // (the check against Reckon is made at most once a minute)
+      const deadline = w.ctx.now().getTime() + budget;
+      const seen = watchTimeLimits(w, () => deadline);
+
+      const answer = await tick(w.ctx, { deadline: new Date(deadline) });
+
+      expect(seen.map((c) => c.call).sort(), String(budget)).toEqual(["poll", "submit"]);
+      for (const c of seen) {
+        expect(c.given, `${budget} ${c.call}`).toBeDefined();
+        expect(c.given!, `${budget} ${c.call}`).toBeLessThanOrEqual(c.left - 10_000);
+        expect(c.given!, `${budget} ${c.call}`).toBeGreaterThan(0);
+      }
+      // with time enough for both, both are settled
+      expect(answer.changed, String(budget)).toBe(2);
+      expect((await fresh(w, pending.id)).status).toBe("posted");
+      expect((await fresh(w, unknown.id)).status).toBe("posted");
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("the tick plans against 270 seconds when it is given no deadline, which is why its route is allowed 300", async () => {
+    const w = await world();
+    await somethingToCollectAndSomethingToCheck(w);
+    w.advance(2 * MINUTE);
+    const started = w.ctx.now().getTime();
+    const seen = watchTimeLimits(w, () => started + 270_000);
+    await tick(w.ctx);
+    expect(seen.find((c) => c.call === "submit")?.given).toBe(260_000);
+    expect(seen.find((c) => c.call === "poll")?.given).toBe(60_000); // a poll is never given longer than a minute
+  });
+
+  it("with almost no time left the tick asks Reckon nothing, changes nothing, and the next tick does the work", async () => {
+    const w = await world();
+    const { pending, unknown } = await somethingToCollectAndSomethingToCheck(w);
+    w.advance(2 * MINUTE);
+    const deadline = w.ctx.now().getTime() + 12_000;
+    const seen = watchTimeLimits(w, () => deadline);
+
+    expect(await tick(w.ctx, { deadline: new Date(deadline) })).toEqual({ changed: 0, in_flight: 2 });
+    expect(seen).toEqual([]);
+    expect((await fresh(w, pending.id)).status).toBe("posting");
+    expect((await fresh(w, unknown.id)).status).toBe("post_unknown");
+    expect((await attemptsOf(w, pending.id)).map((a) => a.outcome)).toEqual(["pending"]);
+
+    // forty seconds left: enough to collect an answer (which changes nothing in Reckon), not enough to send a query
+    const later = w.ctx.now().getTime() + 40_000;
+    const collected = await tick(w.ctx, { deadline: new Date(later) });
+    expect(collected.changed).toBe(1);
+    expect((await fresh(w, pending.id)).status).toBe("posted");
+    expect((await fresh(w, unknown.id)).status).toBe("post_unknown");
+    expect(seen.map((c) => [c.call, c.given])).toEqual([["poll", 30_000]]);
+
+    vi.restoreAllMocks();
+    w.advance(2 * MINUTE);
+    await tick(w.ctx);
+    expect((await fresh(w, unknown.id)).status).toBe("posted");
+  });
+
+  it("the scheduled refresh of the lists shares the housekeeping's deadline, and with too little left says so without recording a failed refresh", async () => {
+    const w = await world();
+    await somethingToCollectAndSomethingToCheck(w);
+    w.advance(2 * MINUTE);
+    const before = await w.repo.getConnection();
+    const started = w.ctx.now().getTime();
+    const deadline = new Date(started + 270_000); // as /api/cron sets it, once, for both
+    const seen = watchTimeLimits(w, () => deadline.getTime());
+    // the housekeeping's check against Reckon takes 215 seconds of the 270
+    w.whileProcessing = (xml) => {
+      if (xml.includes("QueryRq") && !xml.includes("VendorQueryRq")) w.advance(215_000);
+    };
+    await tick(w.ctx, { deadline });
+    w.whileProcessing = null;
+    const sentBefore = posts(w).length;
+
+    const synced = await syncReferenceData(w.ctx, { deadline });
+
+    expect(synced).toEqual({ ok: false, pending: false, counts: null, message: NO_TIME_TO_REFRESH });
+    expect(synced.message).toMatch(/not enough time/);
+    expect(synced.message).toMatch(/next scheduled run/);
+    expect(isStaffSentence(synced.message)).toBe(true);
+    // nothing went to Reckon for it, and it is not on record as a refresh that failed
+    expect(posts(w)).toHaveLength(sentBefore);
+    expect(processedWith(w, "VendorQueryRq")).toBe(0);
+    const after = await w.repo.getConnection();
+    expect(after.last_sync_error).toBe(before.last_sync_error);
+    expect(after.last_sync_error).toBeNull();
+    expect(after.last_sync_at).toBe(before.last_sync_at);
+    for (const c of seen) expect(c.given!).toBeLessThanOrEqual(c.left - 10_000);
+
+    // with time in hand the same call does the refresh, inside what is left of the shared deadline
+    vi.restoreAllMocks();
+    const w2 = await world();
+    const started2 = w2.ctx.now().getTime();
+    const shared = new Date(started2 + 270_000);
+    const seen2 = watchTimeLimits(w2, () => shared.getTime());
+    await tick(w2.ctx, { deadline: shared });
+    w2.advance(100_000);
+    expect((await syncReferenceData(w2.ctx, { deadline: shared })).ok).toBe(true);
+    expect(seen2.filter((c) => c.call === "submit").map((c) => c.given)).toEqual([160_000]);
   });
 
   it("does not start a send with less than sixty seconds left", async () => {

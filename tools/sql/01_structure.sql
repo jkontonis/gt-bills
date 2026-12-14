@@ -9,6 +9,7 @@ declare
   server_functions text[] := array[
     'public.ref_key(text)',
     'public.get_bill(uuid)', 'public.create_bill(jsonb, jsonb)', 'public.save_bill(uuid, int, jsonb, jsonb)',
+    'public.claim_bill(uuid)',
     'public.bill_status_counts()', 'public.list_bills(text[], text, text, int, int)',
     'public.find_bills_by_supplier_ref(text, text, uuid)', 'public.acquire_lock(text, text, int)',
     'public.release_lock(text, text)', 'public.sync_reckon_list(text, jsonb, boolean)', 'public.ref_data(boolean)',
@@ -139,9 +140,15 @@ begin
 
   -- the indexes the app leans on
   foreach t in array array['bills_status_created_idx', 'bills_supplier_ref_idx', 'documents_sha_idx',
-                           'post_attempts_bill_idx', 'post_attempts_outcome_idx', 'supplier_aliases_key'] loop
+                           'post_attempts_bill_idx', 'post_attempts_outcome_idx', 'supplier_aliases_key',
+                           'bills_posted_to_check_idx'] loop
     perform gt_test.ok(to_regclass('public.' || t) is not null, format('index %s exists', t));
   end loop;
+  -- the bills in Reckon that still need checking there are found by this one, however many bills are in Reckon
+  perform gt_test.ok(
+    (select pg_get_expr(i.indpred, i.indrelid) from pg_index i where i.indexrelid = to_regclass('public.bills_posted_to_check_idx'))
+      ~ 'status = ''posted''.* AND .*post_error IS NOT NULL',
+    'bills_posted_to_check_idx covers only posted bills with something recorded against them');
 end $$;
 
 rollback;

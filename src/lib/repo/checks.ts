@@ -31,6 +31,7 @@ import type {
   ReckonAccount,
   ReckonClass,
   ReckonConnection,
+  ReckonDuplicate,
   ReckonItem,
   ReckonLogEntry,
   ReckonSupplier,
@@ -297,6 +298,12 @@ const optional =
   (v: unknown, name: string) =>
     optOneOf(v, allowed, name);
 const wholeFrom = (min: number) => (v: unknown, name: string) => int(v, name, min);
+/** A yes or no that may also be unknown (null). */
+function optFlag(v: unknown, name: string): boolean | null {
+  if (v === null) return null;
+  if (typeof v !== "boolean") bad(`${name} must be true, false or null.`);
+  return v;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Documents
@@ -353,6 +360,39 @@ export function checkPostedHasTxn(status: BillStatus, reckonTxnId: string | null
   if (status === "posted" && !reckonTxnId) throw postedWithoutTxn();
 }
 
+/**
+ * The check constraint in schema.sql that says a bill being sent is approved exactly as it stands. The Supabase Repo
+ * recognises the database's refusal by this name (tools/sql/05_bills.sql checks the name is in the message).
+ */
+export const SENDING_AS_APPROVED_CONSTRAINT = "bills_sending_as_approved";
+
+/** The refusal both Repos give for a bill that would be on its way to Reckon without being approved as it stands. */
+export function sendingUnapproved(): RepoInputError {
+  return new RepoInputError("A bill cannot be sent to Reckon unless it is approved exactly as it now stands.");
+}
+
+/**
+ * "Posting" means the bill is on its way to Reckon, so the version approved must be the version it has
+ * (bills_sending_as_approved). Every save moves the version on, so a bill changed after approval can never be here.
+ */
+export function checkSendingAsApproved(status: BillStatus, approvedVersion: number | null | undefined, version: number): void {
+  if (status === "posting" && (approvedVersion === null || approvedVersion === undefined || approvedVersion !== version)) throw sendingUnapproved();
+}
+
+/** The "Reckon already has this Ref No." hold kept on a bill (Bill.reckon_duplicate): every part checked, or null. */
+function optReckonDuplicate(v: unknown, name: string): ReckonDuplicate | null {
+  if (v === null || v === undefined) return null;
+  const d = record(v, name);
+  if (!Array.isArray(d.txn_ids) || d.txn_ids.some((x) => typeof x !== "string")) bad(`${name}.txn_ids must be a list of text.`);
+  return {
+    supplier_list_id: filledText(d.supplier_list_id, `${name}.supplier_list_id`),
+    ref_number: filledText(d.ref_number, `${name}.ref_number`),
+    doc_type: oneOf(d.doc_type, DOC_TYPES, `${name}.doc_type`),
+    txn_ids: (d.txn_ids as string[]).map((x) => storable(x, `${name}.txn_ids`)),
+    message: text(d.message, `${name}.message`),
+  };
+}
+
 export function checkedNewBill(bill: NewBill): NewBill {
   const b = record(bill, "bill");
   const out: NewBill = {
@@ -382,15 +422,18 @@ export function checkedNewBill(bill: NewBill): NewBill {
     acknowledged_warnings: textList(b.acknowledged_warnings, "bill.acknowledged_warnings"),
     approved_by: optId(b.approved_by, "bill.approved_by"),
     approved_at: optTimestamp(b.approved_at, "bill.approved_at"),
+    approved_version: optInt(b.approved_version, "bill.approved_version", 1),
     posted_by: optId(b.posted_by, "bill.posted_by"),
     posted_at: optTimestamp(b.posted_at, "bill.posted_at"),
     reckon_txn_id: optText(b.reckon_txn_id, "bill.reckon_txn_id"),
     reckon_total_cents: optCents(b.reckon_total_cents, "bill.reckon_total_cents"),
     post_error: optText(b.post_error, "bill.post_error"),
+    reckon_duplicate: optReckonDuplicate(b.reckon_duplicate, "bill.reckon_duplicate"),
     discard_reason: optText(b.discard_reason, "bill.discard_reason"),
     created_by: optId(b.created_by, "bill.created_by"),
   };
   checkPostedHasTxn(out.status, out.reckon_txn_id);
+  checkSendingAsApproved(out.status, out.approved_version, 1); // a new bill is at version 1
   return out;
 }
 
@@ -445,11 +488,13 @@ export function checkedBillSystemPatch(patch: BillSystemPatch | undefined): Bill
   return patchOf<Required<BillSystemPatch>>(patch, "bill", {
     approved_by: optId,
     approved_at: optTimestamp,
+    approved_version: (v, name) => optInt(v, name, 1),
     posted_by: optId,
     posted_at: optTimestamp,
     reckon_txn_id: optText,
     reckon_total_cents: optCents,
     post_error: optText,
+    reckon_duplicate: optReckonDuplicate,
     discard_reason: optText,
   });
 }
@@ -501,7 +546,9 @@ export function checkedBillFilter(filter: BillFilter | null | undefined): Checke
 // ---------------------------------------------------------------------------------------------------------------------
 // Sending to Reckon
 // ---------------------------------------------------------------------------------------------------------------------
-export type NewAttempt = Omit<PostAttempt, "id" | "started_at" | "resolved_at">;
+/** A send attempt to record. What the bill was sent as may be left out (it is then stored as "not kept"). */
+export type NewAttempt = Omit<PostAttempt, "id" | "started_at" | "resolved_at" | "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type"> &
+  Partial<Pick<PostAttempt, "sent_supplier_list_id" | "sent_ref_number" | "sent_doc_type">>;
 export type AttemptPatch = Partial<
   Pick<PostAttempt, "outcome" | "request_id" | "http_status" | "status_code" | "status_message" | "txn_id" | "resolved_at">
 >;
@@ -519,6 +566,9 @@ export function checkedNewAttempt(attempt: NewAttempt): NewAttempt {
     status_message: optText(a.status_message, "attempt.status_message"),
     txn_id: optText(a.txn_id, "attempt.txn_id"),
     started_by: optId(a.started_by, "attempt.started_by"),
+    sent_supplier_list_id: optText(a.sent_supplier_list_id, "attempt.sent_supplier_list_id"),
+    sent_ref_number: optText(a.sent_ref_number, "attempt.sent_ref_number"),
+    sent_doc_type: optOneOf(a.sent_doc_type, DOC_TYPES, "attempt.sent_doc_type"),
   };
 }
 
@@ -681,6 +731,7 @@ export function checkedSettingsPatch(patch: Partial<AppSettings>): Partial<AppSe
     amounts_mode: required(AMOUNTS_MODES),
     ap_account_list_id: optText,
     unknown_grace_minutes: wholeFrom(0),
+    reckon_uses_supplier_tax_code: optFlag,
   });
 }
 

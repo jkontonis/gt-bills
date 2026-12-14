@@ -177,21 +177,39 @@ create table if not exists public.bills (
   confidence             text,
   bank_bsb_printed       text,                         -- payment details printed on the document, digits only
   bank_account_printed   text,
-  acknowledged_warnings  text[] not null default '{}', -- warning codes the reviewer has ticked off
+  acknowledged_warnings  text[] not null default '{}', -- the warnings the reviewer ticked off, each as its key (code#fingerprint)
 
   approved_by            uuid references public.staff(id),
   approved_at            timestamptz,
+  approved_version       integer,                      -- the version that was approved; a bill is only sent while it is still at that version
   posted_by              uuid references public.staff(id),
   posted_at              timestamptz,
   reckon_txn_id          text,                         -- Reckon's TxnID once the bill is in Reckon
   reckon_total_cents     bigint,                       -- the total Reckon reported back for the created bill
   post_error             text,                         -- plain-language reason for post_failed / post_unknown
+  reckon_duplicate       jsonb,                        -- set when a send was held back because Reckon already has this supplier and Ref No.
   discard_reason         text,
 
   created_by             uuid references public.staff(id),
   created_at             timestamptz not null default now(),
   updated_at             timestamptz not null default now()
 );
+
+-- Added after the first version of the table.
+-- approved_version: bills approved before the column existed were approved as they stood, so those that are approved,
+-- on their way or in Reckon are given their current version, once, at the moment the column is added. A bill Reckon
+-- did not take (post_failed) is NOT given one: it could be changed without being approved again before this column
+-- existed, so nobody can say it is still what was approved. It has to be approved again before it can be sent.
+do $$
+begin
+  if not exists (select 1 from information_schema.columns
+                  where table_schema = 'public' and table_name = 'bills' and column_name = 'approved_version') then
+    alter table public.bills add column approved_version integer;
+    update public.bills set approved_version = version
+     where status = 'posting' or (approved_at is not null and status in ('approved','post_unknown','posted'));
+  end if;
+end $$;
+alter table public.bills add column if not exists reckon_duplicate jsonb;
 
 alter table public.bills drop constraint if exists bills_doc_type_ok;
 alter table public.bills add constraint bills_doc_type_ok check (doc_type in ('bill','credit'));
@@ -208,10 +226,22 @@ alter table public.bills add constraint bills_version_ok check (version >= 1);
 alter table public.bills drop constraint if exists bills_posted_has_txn;
 alter table public.bills add constraint bills_posted_has_txn
   check (status <> 'posted' or (reckon_txn_id is not null and reckon_txn_id <> ''));
+-- What goes to Reckon is exactly what a person approved: a bill can only be on its way there ("posting") while the
+-- version that was approved is the version it has. save_bill moves the version on and takes the approval back, and
+-- claim_bill only claims a bill whose approval still matches, so this can never be broken by the app; the constraint
+-- is here so that nothing else can break it either.
+alter table public.bills drop constraint if exists bills_sending_as_approved;
+alter table public.bills add constraint bills_sending_as_approved
+  check (status <> 'posting' or (approved_version is not null and approved_version = version));
+alter table public.bills drop constraint if exists bills_approved_version_ok;
+alter table public.bills add constraint bills_approved_version_ok check (approved_version is null or approved_version >= 1);
 
 create index if not exists bills_status_created_idx on public.bills(status, created_at desc);
 create index if not exists bills_created_idx        on public.bills(created_at desc);
 create index if not exists bills_document_idx       on public.bills(document_id);
+-- Bills that are in Reckon but still have something for a person to check there (Reckon's total differs, say). The
+-- inbox counts and lists these on every visit, however many posted bills there are.
+create index if not exists bills_posted_to_check_idx on public.bills(posted_at desc) where status = 'posted' and post_error is not null;
 
 -- A Ref No. as the duplicate check compares it: without the white space around it, in lower case.
 -- "White space" is every character JavaScript's trim() removes, spelt out below, because trim() is how the app
@@ -277,9 +307,16 @@ create table if not exists public.post_attempts (
   status_message  text,
   txn_id          text,
   started_by      uuid references public.staff(id),
+  -- what the bill was sent as, so a bill changed after a send that was written off can still be looked for in Reckon
+  sent_supplier_list_id text,
+  sent_ref_number       text,
+  sent_doc_type         text,
   started_at      timestamptz not null default now(),
   resolved_at     timestamptz
 );
+alter table public.post_attempts add column if not exists sent_supplier_list_id text;
+alter table public.post_attempts add column if not exists sent_ref_number       text;
+alter table public.post_attempts add column if not exists sent_doc_type         text;
 create index if not exists post_attempts_bill_idx    on public.post_attempts(bill_id, started_at desc);
 create index if not exists post_attempts_outcome_idx on public.post_attempts(outcome, started_at);
 create index if not exists post_attempts_marker_idx  on public.post_attempts(marker);
@@ -288,6 +325,9 @@ create index if not exists post_attempts_batch_idx   on public.post_attempts(bat
 alter table public.post_attempts drop constraint if exists post_attempts_outcome_ok;
 alter table public.post_attempts add constraint post_attempts_outcome_ok
   check (outcome in ('sending','pending','succeeded','failed','unknown'));
+alter table public.post_attempts drop constraint if exists post_attempts_sent_doc_type_ok;
+alter table public.post_attempts add constraint post_attempts_sent_doc_type_ok
+  check (sent_doc_type is null or sent_doc_type in ('bill','credit'));
 
 -- Raw request / response log, admins only. Never holds the company-file password or tokens.
 create table if not exists public.reckon_log (
@@ -427,8 +467,14 @@ create table if not exists public.app_settings (
   gst_free_tax_code      text not null default 'NCF',     -- tax code for GST-free purchases
   amounts_mode           text not null default 'net',     -- how amounts are sent to Reckon; net (excluding GST) is the safe default
   ap_account_list_id     text,                            -- Accounts Payable account to use; null lets Reckon pick its default
-  unknown_grace_minutes  integer not null default 65      -- how long a send may stay unconfirmed before "not found in Reckon" means it failed
+  unknown_grace_minutes  integer not null default 65,     -- how long a send may stay unconfirmed before "not found in Reckon" means it failed
+  reckon_uses_supplier_tax_code boolean                   -- Reckon's "use supplier tax code" preference, copied with the lists; null until Reckon has said
 );
+
+-- Reckon's own preference, copied across with the lists and never set by staff. When it is on, Reckon works the GST
+-- of a bill line out itself and ignores the GST it is sent, so the app warns before sending a bill that would land
+-- with a different total.
+alter table public.app_settings add column if not exists reckon_uses_supplier_tax_code boolean;
 
 alter table public.app_settings drop constraint if exists app_settings_single_row;
 alter table public.app_settings add constraint app_settings_single_row check (id = 1);
@@ -570,7 +616,8 @@ begin
     subtotal_cents, gst_cents, total_cents,
     line_mode, page_from, page_to,
     extraction, reader_note, confidence, bank_bsb_printed, bank_account_printed, acknowledged_warnings,
-    approved_by, approved_at, posted_by, posted_at, reckon_txn_id, reckon_total_cents, post_error, discard_reason,
+    approved_by, approved_at, approved_version, posted_by, posted_at, reckon_txn_id, reckon_total_cents, post_error,
+    reckon_duplicate, discard_reason,
     created_by)
   values (
     n.document_id, n.doc_type, n.status,
@@ -579,7 +626,8 @@ begin
     n.subtotal_cents, n.gst_cents, n.total_cents,
     n.line_mode, n.page_from, n.page_to,
     n.extraction, n.reader_note, n.confidence, n.bank_bsb_printed, n.bank_account_printed, n.acknowledged_warnings,
-    n.approved_by, n.approved_at, n.posted_by, n.posted_at, n.reckon_txn_id, n.reckon_total_cents, n.post_error, n.discard_reason,
+    n.approved_by, n.approved_at, n.approved_version, n.posted_by, n.posted_at, n.reckon_txn_id, n.reckon_total_cents, n.post_error,
+    n.reckon_duplicate, n.discard_reason,
     n.created_by)
   returning id into v_id;
 
@@ -599,6 +647,9 @@ end $$;
 --   * Only the columns a reviewer may change are taken from p_patch; anything else in it is ignored.
 --     A key that is present is applied (JSON null clears the column); a key that is absent leaves the column alone.
 --   * When p_lines is not null, the lines are replaced by it.
+--   * An approval never outlives a change. In the same statement the bill goes (back) to needs_review and who
+--     approved it, when, and the version approved are cleared, whatever was changed and whether it had been approved
+--     or Reckon had not taken it. It has to be approved again as it now stands before it can be sent.
 -- The bill row is locked first, so a save and a status change (approved -> posting) can never interleave:
 -- once a bill is being sent, nothing can alter it or its lines.
 create or replace function public.save_bill(p_id uuid, p_expected_version int, p_patch jsonb, p_lines jsonb default null)
@@ -646,7 +697,11 @@ begin
     total_cents = n.total_cents,
     line_mode = n.line_mode,
     acknowledged_warnings = n.acknowledged_warnings,
-    version = b.version + 1
+    version = b.version + 1,
+    status = 'needs_review',
+    approved_by = null,
+    approved_at = null,
+    approved_version = null
   where id = p_id;
 
   if p_lines is not null and jsonb_typeof(p_lines) <> 'null' then
@@ -667,6 +722,23 @@ end $$;
 -- Status changes are not a function: the server issues one conditional statement,
 --   update bills set status = $to, ... where id = $id and status = any($from) returning *
 -- which Postgres runs atomically. Of two requests racing to move the same bill, exactly one gets the row back.
+--
+-- The one exception is the start of a send. Claiming a bill for sending also has to compare two columns (the version
+-- approved and the version the bill has), which a plain conditional update through the API cannot do, so it is this
+-- function: approved or post_failed -> posting, with post_error cleared, and only when the bill is approved exactly as
+-- it stands. It returns the bill, or no row when it was not claimed (someone else has it, it is in another status,
+-- or it was changed after it was approved). One statement, so of two requests racing for a bill one gets it.
+create or replace function public.claim_bill(p_id uuid)
+returns setof public.bills language sql set search_path = public as $$
+  update public.bills
+     set status = 'posting', post_error = null
+   where id = p_id
+     and status in ('approved','post_failed')
+     and approved_at is not null
+     and approved_version is not null
+     and approved_version = version
+  returning *
+$$;
 
 -- How many bills are in each status (statuses with no bills are left out).
 create or replace function public.bill_status_counts()
@@ -979,6 +1051,7 @@ revoke all on function
   public.get_bill(uuid),
   public.create_bill(jsonb, jsonb),
   public.save_bill(uuid, int, jsonb, jsonb),
+  public.claim_bill(uuid),
   public.bill_status_counts(),
   public.list_bills(text[], text, text, int, int),
   public.find_bills_by_supplier_ref(text, text, uuid),
@@ -995,6 +1068,7 @@ grant execute on function
   public.get_bill(uuid),
   public.create_bill(jsonb, jsonb),
   public.save_bill(uuid, int, jsonb, jsonb),
+  public.claim_bill(uuid),
   public.bill_status_counts(),
   public.list_bills(text[], text, text, int, int),
   public.find_bills_by_supplier_ref(text, text, uuid),

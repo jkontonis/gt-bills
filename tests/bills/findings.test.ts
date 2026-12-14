@@ -14,7 +14,7 @@ import { parseAuDate, resolveReaderDate } from "@/lib/dates";
 import type { ExtractedInvoice, ExtractedLine } from "@/lib/extract/types";
 import { billAddRq, QbxmlBuildError } from "@/lib/reckon/qbxml";
 import type { Bill, BillWithLines, Issue, LineMode } from "@/lib/types";
-import { ABN_A, ABN_B, ACC_FREIGHT, ACC_OLD, ACC_POULTRY, CLASS_OLD, ITEM_CARTON, ITEM_OLD, SUP, TODAY, alias, bill, billLine, dollars, exLine, invoice, refData, rng, rule, saved, settings, supplier, supplierSettings, taxCode } from "./helpers";
+import { ABN_A, ABN_B, ACC_FREIGHT, ACC_OLD, ACC_POULTRY, CLASS_OLD, ITEM_CARTON, ITEM_OLD, SUP, TODAY, alias, bill, billLine, dollars, exLine, invoice, readingOf, refData, rng, rule, saved, settings, supplier, supplierSettings, taxCode, ticksFor } from "./helpers";
 
 function deriveCtx(mode: LineMode, over: Partial<DeriveContext> = {}): DeriveContext {
   return { documentId: "doc-1", createdBy: null, supplierListId: SUP, refData: refData(), settings: settings(), supplierSettings: supplierSettings({ line_mode: mode }), rules: [], today: TODAY, ...over };
@@ -52,6 +52,9 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
   ];
   const reading = (over: Partial<ExtractedInvoice>) => invoice({ lines: two, ...over });
   const MISMATCH = "warning:reading_lines_mismatch";
+  // M-4: whatever the GST does not cover lands on a GST-free line, and unless the document marks that much as GST-free
+  // the reviewer is told so as well (a balance brought forward or a misread figure looks the same)
+  const UNMARKED = "warning:gst_free_part_unexplained";
 
   it("says nothing when the lines bear the totals out", () => {
     const b = derived(reading({ subtotal_ex_gst: 1000, gst_total: 100, total_inc_gst: 1100 }), "summary");
@@ -61,13 +64,18 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
     expect(refusal(b)).toBeNull();
   });
 
-  it("says nothing when no lines were read: there is nothing to hold the totals against", () => {
+  it("with no lines read there is nothing to hold the totals against, but the part coded GST-free is still pointed out", () => {
     const b = derived(invoice({ subtotal_ex_gst: null, gst_total: 100, total_inc_gst: 1700, lines: [] }), "summary");
     expect(money(b)).toEqual([
       [100000, 10000, "NCG"],
       [60000, 0, "NCF"],
     ]);
-    expect(check(b)).toEqual([]);
+    // Changed for M-4. This used to be clean; $600 coded GST-free on the strength of nothing now has to be looked at.
+    const issues = check(b);
+    expect(codes(issues)).toEqual([UNMARKED]);
+    expect(issues[0].message).toContain("$600.00");
+    // a bill with no GST-free part has nothing to point out
+    expect(check(derived(invoice({ subtotal_ex_gst: null, gst_total: 100, total_inc_gst: 1100, lines: [] }), "summary"))).toEqual([]);
   });
 
   it.each([
@@ -79,13 +87,15 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
     // the summary lines still add up to the misread total, which is why nothing else notices
     expect(b.lines.reduce((a, l) => a + l.amount_ex_cents + l.gst_cents, 0)).toBe(total * 100);
     const issues = check(b);
-    expect(codes(issues)).toEqual([MISMATCH]);
+    expect(codes(issues)).toEqual([MISMATCH, UNMARKED]);
     expect(issues[0].field).toBe("total_cents");
     expect(issues[0].message).toContain("$1,100.00"); // what the lines come to
     expect(issues[0].message).toContain(shown);
     expect(issues[0].message).toContain(gap);
+    expect(issues[1].message).toContain(gap); // and that much is being coded GST-free
     expect(canApprove(issues, [])).toBe(false);
-    expect(canApprove(issues, ["reading_lines_mismatch"])).toBe(true); // a person has looked and says the figures are right
+    expect(canApprove(issues, ticksFor(issues, "reading_lines_mismatch"))).toBe(false);
+    expect(canApprove(issues, ticksFor(issues, "reading_lines_mismatch", "gst_free_part_unexplained"))).toBe(true); // a person has looked and says the figures are right
   });
 
   it("the GST misread as $10: flagged against the GST, not waved through as a mostly GST-free bill", () => {
@@ -95,7 +105,8 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
       [99000, 0, "NCF"],
     ]);
     const issues = check(b);
-    expect(codes(issues)).toEqual([MISMATCH]);
+    expect(codes(issues)).toEqual([MISMATCH, UNMARKED]);
+    expect(issues[1].message).toContain("$990.00");
     expect(issues[0].field).toBe("gst_cents");
     expect(issues[0].message).toContain("$100.00"); // the GST the lines carry
     expect(issues[0].message).toContain("$10.00");
@@ -106,11 +117,11 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
   it("with the subtotal printed as well, three figures that disagree block a summary bill outright", () => {
     const b = derived(reading({ subtotal_ex_gst: 1000, gst_total: 100, total_inc_gst: 1700 }), "summary");
     const issues = check(b);
-    expect(codes(issues)).toEqual(["error:totals_inconsistent", MISMATCH]);
+    expect(codes(issues)).toEqual(["error:totals_inconsistent", MISMATCH, UNMARKED]);
     expect(issues[0].message).toContain("$1,100.00");
     expect(issues[0].message).toContain("$1,700.00");
     // an error cannot be ticked away, and the last check before Reckon refuses the bill too
-    expect(canApprove(issues, ["totals_inconsistent", "reading_lines_mismatch"])).toBe(false);
+    expect(canApprove(issues, [...ticksFor(issues, "reading_lines_mismatch", "gst_free_part_unexplained"), "totals_inconsistent"])).toBe(false);
     expect(billErrors(b, { refData: refData(), settings: settings() }).map((i) => i.code)).toEqual(["totals_inconsistent"]);
     expect(refusal(b)).toContain("$1,700.00");
   });
@@ -126,7 +137,7 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
     expect(issues[0].message).toContain("$1,105.00"); // subtotal plus GST
     expect(issues[0].message).toContain("$1,155.00");
     expect(issues[0].message).toContain("freight");
-    expect(canApprove(issues, ["totals_inconsistent"])).toBe(true);
+    expect(canApprove(issues, ticksFor(issues, "totals_inconsistent"))).toBe(true);
     expect(billErrors(b, { refData: refData(), settings: settings() })).toEqual([]);
     expect(refusal(b)).toBeNull();
     // the same three figures with no lines read have nothing behind them, and block
@@ -158,16 +169,22 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
     const unmarked = two.map((l): ExtractedLine => ({ ...l, gst_treatment: "unknown", amount_includes_gst: null }));
     const wrong = derived(invoice({ subtotal_ex_gst: null, gst_total: 100, total_inc_gst: 1700, lines: unmarked }), "summary");
     const issues = check(wrong);
-    expect(codes(issues)).toEqual([MISMATCH]);
+    expect(codes(issues)).toEqual([MISMATCH, UNMARKED]);
     expect(issues[0].message).toContain("$1,000.00"); // the amounts as printed
     expect(issues[0].message).toContain("$1,600.00"); // the total less GST they should have come to
     // amounts that are the total less GST (printed excluding GST) or the total (printed including it) are fine
     expect(check(derived(invoice({ subtotal_ex_gst: null, gst_total: 100, total_inc_gst: 1100, lines: unmarked }), "summary"))).toEqual([]);
     const inclusive = unmarked.map((l, i): ExtractedLine => ({ ...l, amount: [660, 440][i] }));
     expect(check(derived(invoice({ subtotal_ex_gst: null, gst_total: 100, total_inc_gst: 1100, lines: inclusive }), "summary"))).toEqual([]);
-    // a mixed document whose unmarked lines add up is not second-guessed
+    // A mixed document whose unmarked lines add up is not held to be misread. Changed for M-4: it used to be clean, but
+    // the $50 coded GST-free is this app's assumption (an unmarked "balance brought forward" would look the same), so
+    // the reviewer is told. Only the document marking the line GST-free settles it.
     const mixed = [exLine({ description: "Cartons", amount: 200 }), exLine({ description: "Whole birds", amount: 50 })];
-    expect(check(derived(invoice({ subtotal_ex_gst: 250, gst_total: 20, total_inc_gst: 270, lines: mixed }), "summary"))).toEqual([]);
+    const assumed = check(derived(invoice({ subtotal_ex_gst: 250, gst_total: 20, total_inc_gst: 270, lines: mixed }), "summary"));
+    expect(codes(assumed)).toEqual([UNMARKED]);
+    expect(assumed[0].message).toContain("$50.00");
+    const marked = [mixed[0], { ...mixed[1], gst_treatment: "gst_free" as const }];
+    expect(check(derived(invoice({ subtotal_ex_gst: 250, gst_total: 20, total_inc_gst: 270, lines: marked }), "summary"))).toEqual([]);
   });
 
   it("follows a correction made on screen: the bill's own figures are compared, not the reading's", () => {
@@ -184,15 +201,16 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
       total_cents: 170000,
       lines: [billLine({ amount_ex_cents: 100000, gst_cents: 10000 }), billLine({ position: 1, amount_ex_cents: 60000, gst_cents: 0, tax_code: "NCF" })],
     });
-    expect(codes(check(changed))).toEqual([MISMATCH]);
+    expect(codes(check(changed))).toEqual([MISMATCH, UNMARKED]);
   });
 
   it("applies to credit notes, and never to a bill entered line by line", () => {
     const credit = derived(reading({ kind: "credit_note", subtotal_ex_gst: null, gst_total: -100, total_inc_gst: -1700, lines: two.map((l): ExtractedLine => ({ ...l, amount: -(l.amount as number) })) }), "summary");
     expect(credit.doc_type).toBe("credit");
     const issues = check(credit);
-    expect(codes(issues)).toEqual([MISMATCH]);
+    expect(codes(issues)).toEqual([MISMATCH, UNMARKED]);
     expect(issues[0].message).toContain("summary credit note");
+    expect(issues[1].message).toContain("of this credit note is treated as GST-free");
     // in lines mode the same misread total is the ordinary hard error, as it always was
     const lines = derived(reading({ subtotal_ex_gst: null, gst_total: 100, total_inc_gst: 1700 }), "lines");
     expect(codes(check(lines))).toEqual(["error:total_mismatch"]);
@@ -210,7 +228,9 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
     expect(codes(issues)).toEqual([MISMATCH]);
     expect(issues[0].message).toContain("could not be compared");
     // no reading at all, or one with no lines, is nothing to compare
-    for (const extraction of [null, "text", [], {}, { lines: "none" }, invoice()]) expect(check(bill({ line_mode: "summary", extraction }))).toEqual([]);
+    for (const extraction of [null, "text", [], readingOf(), { ...readingOf(), lines: "none" }]) expect(check(bill({ line_mode: "summary", extraction }))).toEqual([]);
+    // (M-1) a reading that shows no GST figure has no lines to compare either, but the GST the bill claims is then put to the reviewer
+    for (const extraction of [{}, { lines: "none" }, invoice()]) expect(codes(check(bill({ line_mode: "summary", extraction })))).toEqual(["warning:gst_not_on_document"]);
   });
 
   it("readingMismatch says how the lines disagree", () => {
@@ -248,10 +268,15 @@ describe("BD-1: a summary bill is held against the lines the reader saw", () => 
     const b = saved(deriveBill(inv, deriveCtx("summary", { supplierSettings: learnt })));
     expect(money(b)).toEqual([[100000, 10000, "NCG"]]);
     const issues = check(b, { supplierSettings: learnt });
-    expect(codes(issues)).toEqual([MISMATCH]);
+    // (M-1) and the GST that default tax code claims is not on the document either: the reviewer is told that as well
+    expect(codes(issues)).toEqual([MISMATCH, "warning:gst_not_on_document"]);
     expect(issues[0].message).toContain("no GST is entered");
-    // once the reviewer enters the GST the document implies, the amounts are the total less GST and the warning goes
-    expect(check({ ...b, gst_cents: 10000, subtotal_cents: 100000 }, { supplierSettings: learnt })).toEqual([]);
+    // once the reviewer enters the GST the document implies, the amounts are the total less GST and that warning goes.
+    // Changed for M-1: the bill used to be clean then. The reader still found no GST on the document, so the GST
+    // stays something a person has to confirm against it.
+    const entered = check({ ...b, gst_cents: 10000, subtotal_cents: 100000 }, { supplierSettings: learnt });
+    expect(codes(entered)).toEqual(["warning:gst_not_on_document"]);
+    expect(canApprove(entered, ticksFor(entered, "gst_not_on_document"))).toBe(true);
   });
 
   it("300 seeded invoices with one figure misread: a summary bill is never clean", () => {
@@ -342,7 +367,9 @@ describe("BD-2: one stray minus sign does not turn a bill into a credit", () => 
     ];
     for (const figures of printed) {
       const b = derived(invoice({ kind: "invoice", ...figures }), "summary");
-      expect([b.doc_type, b.subtotal_cents, b.gst_cents, b.total_cents]).toEqual(["credit", 10000, 1000, 11000]);
+      // (M-1) a subtotal the document does not print is no longer worked out from the other two: it stays empty
+      const subtotal = figures.subtotal_ex_gst === null ? null : 10000;
+      expect([b.doc_type, b.subtotal_cents, b.gst_cents, b.total_cents]).toEqual(["credit", subtotal, 1000, 11000]);
       expect(money(b)).toEqual([[10000, 1000, "NCG"]]);
       expect(check(b)).toEqual([]);
     }
@@ -495,7 +522,7 @@ describe("BD-4: the business is never its own supplier, and a heading is nobody'
 // BD-5 (minor): addressed_to_other was not raised for clearly different entities that share a word
 // ---------------------------------------------------------------------------------------------------------------------
 describe("BD-5: a document addressed to a different entity is pointed out, even when the names share a word", () => {
-  const addressedTo = (bill_to_name: string | null) => check(bill({ extraction: invoice({ bill_to_name }) }));
+  const addressedTo = (bill_to_name: string | null) => check(bill({ extraction: readingOf({ bill_to_name }) }));
 
   it.each(["G&T Holdings Pty Ltd", "GT Meats Pty Ltd", "Flemington Chickens", "T&G Chickens", "G and T Poultry", "G&T Property Trust", "John Kontonis", "Chickens R Us", "The Trustee for G&T Family Trust", "G T", "Accounts Payable"])(
     "'%s' is not G&T Chickens Pty Ltd",
@@ -531,8 +558,10 @@ describe("BD-6: the same invoice entered twice is noticed however its Ref No. wa
     expect(issues[0].message).toContain("000123456789");
     expect(issues[0].message).toContain("INV-2026-000123456789");
     expect(issues[0].message).toContain("already in Reckon");
-    // it is a warning: a person who knows they are two documents can tick it
-    expect(canApprove(issues, ["duplicate_in_app"])).toBe(true);
+    // it is a warning: a person who knows they are two documents can tick it (the tick is for this warning, not for
+    // every possible duplicate: the bare code is not a tick)
+    expect(canApprove(issues, ["duplicate_in_app"])).toBe(false);
+    expect(canApprove(issues, ticksFor(issues, "duplicate_in_app"))).toBe(true);
   });
 
   it.each<[string, Partial<Bill>, Partial<Bill>]>([
@@ -606,7 +635,14 @@ describe("BD-7: rounding slack does not make a small GST-free line taxable", () 
       [222000, 22200, "NCG"],
       [150, 0, "NCF"],
     ]);
-    expect(check(b)).toEqual([]);
+    // Changed for M-4: the split is right, but nothing on the document marks the $1.50 as GST-free (the lines are
+    // unmarked), so it is put to the reviewer and no longer goes through without a word.
+    const issues = check(b);
+    expect(codes(issues)).toEqual(["warning:gst_free_part_unexplained"]);
+    expect(issues[0].message).toContain("$1.50");
+    // with the deposit marked GST-free on the document there is nothing to ask
+    const marked = invoice({ ...reading, lines: [...trays.map((l): ExtractedLine => ({ ...l, gst_treatment: "taxable" })), { ...deposit, gst_treatment: "gst_free" }] });
+    expect(check(derived(marked, "summary"))).toEqual([]);
   });
 
   it("nor when the trays' own GST does not round evenly, and the deposit hides a cent inside the rounding", () => {
@@ -861,7 +897,7 @@ describe("BD-9: an invoice date printed without its year is the latest such date
 // BD-10 (minor): currency_not_aud was a dead end for Australian-dollar labels outside a fixed list
 // ---------------------------------------------------------------------------------------------------------------------
 describe("BD-10: the currency label is read for what it means", () => {
-  const withCurrency = (currency: unknown) => check(bill({ extraction: { ...invoice(), currency } }));
+  const withCurrency = (currency: unknown) => check(bill({ extraction: { ...readingOf(), currency } }));
 
   it.each(["AUD", "aud", "AUD$", "$AUD", "AU", "A$", "AU$", "$", "Australian Dollars (AUD)", "AUD (inc GST)", "Australian dollars", " aud ", "", null, undefined])("'%s' is Australian dollars", (label) => {
     expect(withCurrency(label)).toEqual([]);
@@ -879,7 +915,7 @@ describe("BD-10: the currency label is read for what it means", () => {
     expect(codes(issues)).toEqual(["warning:currency_unclear"]);
     expect(issues[0].message).toContain(label);
     expect(canApprove(issues, [])).toBe(false);
-    expect(canApprove(issues, ["currency_unclear"])).toBe(true);
+    expect(canApprove(issues, ticksFor(issues, "currency_unclear"))).toBe(true);
     // a warning is not an error, so the last check before Reckon does not refuse it once approved
     expect(refusal(bill({ extraction: { ...invoice(), currency: label } }))).toBeNull();
   });

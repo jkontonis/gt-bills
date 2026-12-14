@@ -215,6 +215,12 @@ export interface ClassRet {
 export interface TaxPreferencesRet {
   /** null when the company file does not report the preference. */
   usesTaxInclusiveAmounts: boolean | null;
+  /**
+   * SalesTaxPreferences/IsUsingVendorTaxCode: the company file takes the tax code of a bill's lines from the supplier
+   * ("Use supplier tax code" in Reckon's tax preferences). With it on, Reckon works the GST of a bill line out itself
+   * from the supplier's tax code and ignores the GST amount sent. null when the company file does not report it.
+   */
+  usesVendorTaxCode: boolean | null;
   defaultTaxableCode: string | null;
   defaultNonTaxableCode: string | null;
 }

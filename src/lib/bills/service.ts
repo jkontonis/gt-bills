@@ -6,10 +6,13 @@
  * Three rules hold throughout:
  *   * A bill is only ever changed in a state that allows it. Anything else is refused with a sentence staff can read
  *     (a Refusal), never done part-way.
- *   * A tick against a warning belongs to the bill exactly as it was when the reviewer ticked it. Every save clears
- *     the ticks; they are only recorded by approveBill, and only for warnings that are really there at that moment.
- *   * An approval belongs to the bill exactly as it was approved. Changing an approved bill puts it back in the list
- *     to be checked, so nothing reaches Reckon that a person has not approved as it stands.
+ *   * A tick against a warning belongs to that warning exactly as the reviewer was shown it. Every save clears
+ *     the ticks; they are only recorded by approveBill, each as the key of a warning that is really there at that
+ *     moment (lib/bills/ticks), so a tick given for one warning is never taken for another with the same code.
+ *   * An approval belongs to the bill exactly as it was approved. Changing a bill that had been approved, whether it
+ *     is waiting to be sent or Reckon did not take it, puts it back in the list to be checked, so nothing reaches
+ *     Reckon that a person has not approved as it stands. The Repo enforces this itself (saveBill takes the approval
+ *     back in the same step, and only a bill approved at its current version can be claimed for sending).
  */
 import type { Ctx } from "@/lib/app/ctx";
 import type { ApproveBody, BillDetail, RederiveBody, SaveBillBody, SaveBillResponse } from "@/lib/api/types";
@@ -24,6 +27,7 @@ import { billsToCheckAgainst } from "./duplicates";
 import { aliasFromBill, defaultsFromBill, rulesFromBill, type SupplierDefaults } from "./learn";
 import { duplicateInReckonIssue } from "./posting";
 import { matchSupplier, ownBusinessFrom } from "./supplierMatch";
+import { reckonDuplicateStands, tickKey, tickedCodes, unticked as untickedWarnings } from "./ticks";
 import { canApprove, likelyDuplicates, validateBill } from "./validate";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -54,18 +58,21 @@ export class Refusal extends Error {
 export class NotApprovable extends Error {
   readonly issues: Issue[];
   readonly bill: BillWithLines;
+  /** The ticks that were taken: the keys sent that match a warning the bill carries as it now stands. */
+  readonly acknowledged: string[];
   constructor(issues: Issue[], bill: BillWithLines, acknowledged: string[]) {
     super(notApprovableSentence(issues, acknowledged));
     this.name = "NotApprovable";
     this.issues = issues;
     this.bill = bill;
+    this.acknowledged = acknowledged;
   }
 }
 
 function notApprovableSentence(issues: Issue[], acknowledged: string[]): string {
-  const ticked = new Set(acknowledged);
   const errors = issues.filter((i) => i.level === "error").length;
-  const unticked = new Set(issues.filter((i) => i.level === "warning" && !ticked.has(i.code)).map((i) => i.code)).size;
+  // every warning needs its own tick, given for the warning as it now stands (lib/bills/ticks)
+  const unticked = untickedWarnings(issues, acknowledged).length;
   const things = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
   if (errors > 0 && unticked > 0) {
     return `This bill cannot be approved yet. ${things(errors, "thing needs", "things need")} fixing, and ${things(unticked, "warning still needs", "warnings still need")} to be ticked.`;
@@ -315,31 +322,55 @@ function whatChanged(before: BillWithLines, after: BillWithLines): string[] {
 // ---------------------------------------------------------------------------------------------------------------------
 // Saving
 // ---------------------------------------------------------------------------------------------------------------------
+const BACK_AFTER_APPROVAL = "Changed after it was approved, so it is back in the list to be checked.";
+const BACK_AFTER_NOT_SENT = "Changed after Reckon did not take it, so it is back in the list to be checked. It has to be approved again before it can be sent.";
+const BACK_NOT_APPROVED_AGAIN = "Reckon had not taken this bill, and it was not approved again as it now stands, so it is back in the list to be checked.";
+
 /**
- * Writes a change to a bill that is still open to changes. The ticks against warnings are always cleared. A bill
- * that had been approved goes back to "to check" first: that step is the atomic one, so if the bill has just been
- * picked up for sending the change is refused rather than slipping in behind the approval.
+ * Writes a change to a bill that is still open to changes. The ticks against warnings are always cleared, and so is
+ * any approval: the save itself puts a bill that was approved, or that Reckon did not take, back to "to check" in
+ * the same step (Repo.saveBill), so the change can never slip in behind an approval. If the bill has just been
+ * picked up for sending, the save is refused instead.
+ *
+ * `approving` is for a save made on the way to approving the bill again: the history line about a bill Reckon did
+ * not take going back to be checked is then left to approveBill, which only writes it when the approval is refused.
  */
-async function write(ctx: Ctx, before: BillWithLines, version: number, patch: BillPatch, lines: NewBillLine[] | undefined, staffId: string): Promise<BillWithLines> {
+async function write(
+  ctx: Ctx,
+  before: BillWithLines,
+  version: number,
+  patch: BillPatch,
+  lines: NewBillLine[] | undefined,
+  staffId: string,
+  opts: { approving?: boolean } = {},
+): Promise<BillWithLines> {
   const { repo } = ctx;
   if (!SAVEABLE_STATUSES.includes(before.status)) throw new BillNotEditableError(before.status);
   if (before.version !== version) throw new StaleVersionError();
 
-  if (before.status === "approved") {
-    const back = await repo.transitionBill(before.id, ["approved"], "needs_review", { approved_by: null, approved_at: null });
-    if (!back) {
-      const now = await repo.getBill(before.id);
-      throw now ? new BillNotEditableError(now.status) : new Refusal(NOT_FOUND, "not_found");
-    }
+  let saved = await repo.saveBill(before.id, version, { ...patch, acknowledged_warnings: [] }, lines);
+
+  // A hold for "Reckon already has this Ref No." is about one supplier, one Ref No. and one kind of document. Once
+  // the bill is no longer that, neither the hold nor its sentence describes it, and its warning must not be offered.
+  const hold = saved.reckon_duplicate;
+  if (hold && !reckonDuplicateStands(saved)) {
+    const cleared = await repo.transitionBill(saved.id, ["needs_review"], "needs_review", {
+      reckon_duplicate: null,
+      ...(saved.post_error === hold.message ? { post_error: null } : {}),
+    });
+    if (cleared) saved = { ...cleared, lines: saved.lines };
+  }
+
+  if (before.status === "approved" || (before.status === "post_failed" && !opts.approving)) {
     await repo.addEvent({
       bill_id: before.id,
       document_id: null,
       actor_id: staffId,
       type: "unapproved",
-      detail: "Changed after it was approved, so it is back in the list to be checked.",
+      detail: before.status === "approved" ? BACK_AFTER_APPROVAL : BACK_AFTER_NOT_SENT,
     });
   }
-  return repo.saveBill(before.id, version, { ...patch, acknowledged_warnings: [] }, lines);
+  return saved;
 }
 
 /** The lines as they are compared: everything that is stored about a line except which row it is. */
@@ -476,8 +507,12 @@ export const WARNING_WORDS: Record<string, string> = {
   invoice_date_old: "old invoice date",
   totals_inconsistent: "totals that do not agree",
   reading_lines_mismatch: "lines read from the document that do not add up to the total",
+  gst_not_on_document: "GST claimed that was not read from the document",
+  total_not_read: "total worked out by the app",
+  gst_free_part_unexplained: "GST-free part the document does not mark",
+  amount_due_differs: "amount due differs from the total",
   currency_unclear: "currency not clearly Australian dollars",
-  gst_override_may_be_ignored: "GST rounding",
+  gst_override_may_be_ignored: "GST that Reckon may work out differently, changing the total",
   line_zero_amount: "line of zero",
   low_confidence: "reader not confident",
   reader_note: "reader's note",
@@ -565,23 +600,46 @@ export async function approveBill(ctx: Ctx, id: string, body: ApproveBody, staff
   }
 
   const change = await edits(ctx, before, body);
-  let bill = await write(ctx, before, body.version, change.patch, change.lines, staffId);
+  // Saving the last edits takes a bill Reckon did not take back to "to check" (Repo.saveBill): from here on it is
+  // only approved again if it passes every check as it now stands.
+  const saved = await write(ctx, before, body.version, change.patch, change.lines, staffId, { approving: true });
+  try {
+    return await approveSaved(ctx, before, saved, body, staffId);
+  } catch (e) {
+    if (before.status === "post_failed") {
+      await repo.addEvent({ bill_id: before.id, document_id: null, actor_id: staffId, type: "unapproved", detail: BACK_NOT_APPROVED_AGAIN });
+    }
+    throw e;
+  }
+}
+
+/** The second half of approveBill: the bill has been saved (and is "to check"); run the checks and approve it. */
+async function approveSaved(ctx: Ctx, before: BillWithLines, saved: BillWithLines, body: ApproveBody, staffId: string): Promise<SaveBillResponse> {
+  const { repo } = ctx;
+  let bill = saved;
   const changed = whatChanged(before, bill);
   if (changed.length) {
     await repo.addEvent({ bill_id: bill.id, document_id: null, actor_id: staffId, type: "edited", detail: `Changed: ${changed.join(", ")}.` });
   }
 
-  // Ticks count only for warnings this bill carries right now; anything else the screen sent is dropped.
+  // A tick counts only for a warning this bill carries right now, exactly as the reviewer was shown it: the screen
+  // sends the keys of the warnings that were ticked (Issue.key), and a key that matches no warning of the bill as it
+  // now stands is dropped. So a tick for a warning that the edits sent with this approval have changed, or that has
+  // become a warning about something else since the screen was loaded, does not count, and the bill is not approved
+  // until the warning as it now reads has been looked at.
   const { issues } = await check(ctx, bill);
-  const present = new Set(issues.filter((i) => i.level === "warning").map((i) => i.code));
+  const present = new Set(issues.filter((i) => i.level === "warning").map(tickKey));
   const asked = Array.isArray(body.acknowledged) ? body.acknowledged : [];
-  const ticked = Array.from(new Set(asked.filter((code) => typeof code === "string" && present.has(code))));
+  const ticked = Array.from(new Set(asked.filter((key) => typeof key === "string" && present.has(key))));
   if (!canApprove(issues, ticked)) throw new NotApprovable(issues, bill, ticked);
 
   if (ticked.length) bill = await repo.saveBill(bill.id, bill.version, { acknowledged_warnings: ticked });
-  const moved = await repo.transitionBill(bill.id, ["needs_review", "post_failed"], "approved", {
+  const moved = await repo.transitionBill(bill.id, ["needs_review"], "approved", {
     approved_by: staffId,
     approved_at: ctx.now().toISOString(),
+    // The version that was checked just now is the version approved. Only a bill still at this version can be
+    // claimed for sending (Repo.claimBill), so a save that lands after this cannot ride on the approval.
+    approved_version: bill.version,
     post_error: null, // the reason an earlier send failed no longer describes this bill
   });
   if (!moved) throw new Refusal(CHANGED_MEANWHILE, "conflict", "stale");
@@ -589,7 +647,7 @@ export async function approveBill(ctx: Ctx, id: string, body: ApproveBody, staff
   // What was approved must be what was checked. If someone else's save landed in between, the approval is taken back.
   const approved = await repo.getBill(bill.id);
   if (!approved || approved.status !== "approved" || approved.version !== bill.version) {
-    await repo.transitionBill(bill.id, ["approved"], "needs_review", { approved_by: null, approved_at: null });
+    await repo.transitionBill(bill.id, ["approved"], "needs_review", { approved_by: null, approved_at: null, approved_version: null });
     throw new StaleVersionError();
   }
 
@@ -598,9 +656,9 @@ export async function approveBill(ctx: Ctx, id: string, body: ApproveBody, staff
     document_id: null,
     actor_id: staffId,
     type: "approved",
-    detail: ticked.length ? `Ticked as checked: ${ticked.map(warningWords).join(", ")}.` : null,
+    detail: ticked.length ? `Ticked as checked: ${tickedCodes(ticked).map(warningWords).join(", ")}.` : null,
   });
-  await learn(ctx, approved, ticked.includes("bank_details_changed"), staffId);
+  await learn(ctx, approved, tickedCodes(ticked).includes("bank_details_changed"), staffId);
   return { bill: approved, issues };
 }
 
@@ -632,7 +690,7 @@ async function move(
 
 /** POST /api/bills/[id]/unapprove: an approved bill, or one Reckon did not take, goes back to be checked. */
 export function unapproveBill(ctx: Ctx, id: string, staffId: string): Promise<SaveBillResponse> {
-  return move(ctx, id, "unapprove", ["approved", "post_failed"], "needs_review", { approved_by: null, approved_at: null }, { type: "unapproved", detail: null }, staffId);
+  return move(ctx, id, "unapprove", ["approved", "post_failed"], "needs_review", { approved_by: null, approved_at: null, approved_version: null }, { type: "unapproved", detail: null }, staffId);
 }
 
 /** POST /api/bills/[id]/discard: throws the bill out. Only a bill that is not in Reckon and not on its way there. */
@@ -644,7 +702,7 @@ export function discardBill(ctx: Ctx, id: string, reason: string | null | undefi
     "discard",
     ["needs_review", "approved", "post_failed"],
     "discarded",
-    { discard_reason: why, approved_by: null, approved_at: null },
+    { discard_reason: why, approved_by: null, approved_at: null, approved_version: null },
     { type: "discarded", detail: why },
     staffId,
   );

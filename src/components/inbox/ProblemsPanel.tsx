@@ -23,6 +23,8 @@ import type { InboxBill } from "./tabs";
  *
  * - Not sent: the reason is under the status. "Send again" goes through the same confirmation and the same send as
  *   Ready to send; "Open" is for fixing the bill first. With several, "Send all again" does them in one go.
+ *   "Send again" only ever sends a bill exactly as it was approved: one that was changed after Reckon turned it away
+ *   is back in To check (the server refuses to send it, whatever this list still shows) until it is approved again.
  * - Sending: nothing to press. The header's watcher keeps asking Reckon and refreshes the page when it settles.
  * - Checking with Reckon: the watcher keeps asking as well, and "Check with Reckon again" asks straight away (the same
  *   POST /api/bills/[id]/recheck the bill's own page uses, in the same words). It only ever looks in Reckon; it never
@@ -80,7 +82,8 @@ export default function ProblemsPanel({ bills }: { bills: InboxBill[] }) {
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 min-h-[2.4rem]">
           <p className="text-sm text-ink-2">
             <span className="font-semibold text-ink num">{count(failed.length, "bill")}</span> {failed.length === 1 ? "was" : "were"} not sent. Read the reason,
-            deal with it (open the bill if its details need changing), then send it again.
+            deal with it (open the bill if its details need changing), then send it again. A bill that is changed goes back to To check, and has to be approved
+            again before it can be sent.
           </p>
           {failed.length > 1 && !blocked && (
             <button type="button" className="btn ml-auto max-sm:w-full" disabled={cannotSend} onClick={() => setConfirming(failed)}>

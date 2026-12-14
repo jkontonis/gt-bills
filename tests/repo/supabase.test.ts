@@ -173,6 +173,7 @@ if (!configured) {
         amounts_mode: "net",
         ap_account_list_id: null,
         unknown_grace_minutes: 65,
+        reckon_uses_supplier_tax_code: null,
       });
 
       expect((await db.from("app_settings").delete().eq("id", 1)).error).toBeNull();

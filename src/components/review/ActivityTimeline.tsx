@@ -34,6 +34,7 @@ const EVENT_WORDS: Record<string, string> = {
   post_failed: "Reckon did not create it",
   post_unknown: "Sent, but Reckon has not confirmed it yet",
   reconciled: "Checked against Reckon",
+  checked_in_reckon: "Marked as checked in Reckon",
   discarded: "Discarded",
   restored: "Restored",
   bank_details_saved: "Supplier's bank details recorded",

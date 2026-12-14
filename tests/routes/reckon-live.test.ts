@@ -38,7 +38,7 @@ vi.mock("@/lib/intake", async (original) => {
 
 import { POST as approveRoute } from "@/app/api/bills/[id]/approve/route";
 import { POST as recheckRoute } from "@/app/api/bills/[id]/recheck/route";
-import { GET as getBillRoute } from "@/app/api/bills/[id]/route";
+import { GET as getBillRoute, PUT as putBillRoute } from "@/app/api/bills/[id]/route";
 import { POST as cronRoute } from "@/app/api/cron/route";
 import { POST as readRoute } from "@/app/api/documents/[id]/read/route";
 import { POST as registerRoute } from "@/app/api/documents/route";
@@ -208,7 +208,8 @@ async function approvedFreightBill(invoiceNumber: string): Promise<string> {
   const detail = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
   expect(detail.bill.supplier_list_id).toBe(mallee.list_id);
   expect(detail.issues.filter((i) => i.level === "error")).toEqual([]);
-  const acknowledged = detail.issues.filter((i) => i.level === "warning").map((i) => i.code);
+  // (the screen ticks a warning by its key: the warning as it was shown, not the name of its kind)
+  const acknowledged = detail.issues.filter((i) => i.level === "warning").map((i) => i.key ?? i.code);
   const approved = await approveRoute(request("POST", `/api/bills/${id}/approve`, { body: { version: detail.bill.version, patch: {}, acknowledged } }), params({ id }));
   expect(approved.status).toBe(200);
   expect((await read<SaveBillResponse>(approved)).bill.status).toBe("approved");
@@ -323,7 +324,7 @@ describe("sending a bill through the routes", () => {
     const response = await post([id]);
     expect(response.status).toBe(200);
     const { results } = await read<PostBillsResponse>(response);
-    expect(results).toEqual([{ bill_id: id, status: "posted", message: null }]);
+    expect(results).toEqual([{ bill_id: id, status: "posted", message: null, check_in_reckon: null }]);
 
     expect(company.bills).toHaveLength(1);
     const detail = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
@@ -371,6 +372,151 @@ describe("sending a bill through the routes", () => {
     expect(Array.isArray(answer.issues)).toBe(true);
     expect(company.bills).toHaveLength(1);
     expect(sendsToReckon()).toBeGreaterThan(sentSoFar); // the recheck asked Reckon; it did not send the bill again
+  });
+
+  it("does not send a bill that was changed after Reckon refused it, until someone approves it as it now stands", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+    const id = await approvedFreightBill("MT-7784");
+
+    // Reckon no longer has the account the bill is coded to, so it refuses the bill
+    const accounts = (company as unknown as { accountList: Array<{ fullName: string }> }).accountList;
+    const at = accounts.findIndex((a) => a.fullName === FREIGHT_IN);
+    expect(at).toBeGreaterThanOrEqual(0);
+    const [gone] = accounts.splice(at, 1);
+    const first = await read<PostBillsResponse>(await post([id]));
+    expect(first.results[0]).toMatchObject({ bill_id: id, status: "post_failed" });
+    expect(company.bills).toHaveLength(0);
+    accounts.splice(at, 0, gone); // the account is back: from here on only the app's own rule stands in the way
+
+    // Someone opens the bill Reckon did not take, makes it nine times the money, and presses Save (not Approve).
+    const failed = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
+    expect(failed.bill.status).toBe("post_failed");
+    const [line] = failed.bill.lines;
+    const bigger = {
+      version: failed.bill.version,
+      patch: { subtotal_cents: 90000, gst_cents: 9000, total_cents: 99000 },
+      lines: [
+        {
+          position: line.position,
+          description: line.description,
+          quantity: line.quantity,
+          unit_price: line.unit_price,
+          amount_ex_cents: 90000,
+          gst_cents: 9000,
+          tax_code: line.tax_code,
+          target: line.target,
+          account_list_id: line.account_list_id,
+          item_list_id: line.item_list_id,
+          class_list_id: line.class_list_id,
+        },
+      ],
+    };
+    const saved = await putBillRoute(request("PUT", `/api/bills/${id}`, { body: bigger }), params({ id }));
+    expect(saved.status).toBe(200);
+    const afterSave = await read<SaveBillResponse>(saved);
+    expect(afterSave.bill).toMatchObject({ status: "needs_review", approved_by: null, approved_at: null, total_cents: 99000 });
+
+    // "Send again", from a screen that still lists it as not sent: nothing goes, and Reckon is not even asked
+    const sentSoFar = sendsToReckon();
+    const again = await post([id]);
+    expect(again.status).toBe(200);
+    const { results } = await read<PostBillsResponse>(again);
+    expect(results[0]).toMatchObject({ bill_id: id, status: "needs_review", message: "This bill has not been approved yet, so it was not sent." });
+    expect(company.bills).toHaveLength(0);
+    expect(sendsToReckon()).toBe(sentSoFar);
+    expect(await billStatus(id)).toBe("needs_review");
+
+    // A person approves it as it now stands (each warning ticked as it is now shown), and then it goes, once.
+    const detail = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
+    expect(detail.issues.filter((i) => i.level === "error")).toEqual([]);
+    const acknowledged = detail.issues.filter((i) => i.level === "warning").map((i) => i.key ?? i.code);
+    const approved = await approveRoute(request("POST", `/api/bills/${id}/approve`, { body: { version: detail.bill.version, patch: {}, acknowledged } }), params({ id }));
+    expect(approved.status).toBe(200);
+    const sent = await read<PostBillsResponse>(await post([id]));
+    expect(sent.results[0]).toMatchObject({ bill_id: id, status: "posted" });
+    expect(company.bills).toHaveLength(1);
+    expect(company.bills[0].total).toBe(99000);
+  });
+
+  it("does not send an approved bill that was changed and saved before it was sent", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+    const id = await approvedFreightBill("MT-7785");
+
+    const approved = await read<BillDetail>(await getBillRoute(request("GET", `/api/bills/${id}`), params({ id })));
+    const saved = await putBillRoute(request("PUT", `/api/bills/${id}`, { body: { version: approved.bill.version, patch: { memo: "Hold until the driver's docket turns up" } } }), params({ id }));
+    expect(saved.status).toBe(200);
+    expect((await read<SaveBillResponse>(saved)).bill).toMatchObject({ status: "needs_review", approved_by: null, approved_at: null });
+
+    const sentSoFar = sendsToReckon();
+    const { results } = await read<PostBillsResponse>(await post([id]));
+    expect(results[0]).toMatchObject({ bill_id: id, status: "needs_review", message: "This bill has not been approved yet, so it was not sent." });
+    expect(company.bills).toHaveLength(0);
+    expect(sendsToReckon()).toBe(sentSoFar);
+  });
+
+  it("settles an unconfirmed bill that has no send left open, from the recheck route and from the housekeeping", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+
+    // the state an interrupted settle could leave behind: the bill still "Checking with Reckon", its send already closed
+    const orphan = async (invoiceNumber: string) => {
+      const id = await approvedFreightBill(invoiceNumber);
+      loseAnswerToNextBill = true;
+      expect((await read<PostBillsResponse>(await post([id]))).results[0].status).toBe("post_unknown");
+      for (const attempt of await repo.listAttempts(id)) {
+        await repo.updateAttempt(attempt.id, { outcome: "failed", status_message: "Not found in Reckon after the waiting period.", resolved_at: h.ctx.now().toISOString() });
+      }
+      expect(await billStatus(id)).toBe("post_unknown");
+      return id;
+    };
+
+    const first = await orphan("MT-7786");
+    const rechecked = await recheckRoute(request("POST", `/api/bills/${first}/recheck`), params({ id: first }));
+    expect(rechecked.status).toBe(200);
+    const answer = await read<SaveBillResponse>(rechecked);
+    expect(answer.bill.status).toBe("posted");
+    expect(answer.bill.reckon_txn_id).toBe(company.bills[0].txnId);
+
+    const second = await orphan("MT-7787");
+    const ticked = await read<TickResponse>(await tickRoute(request("POST", "/api/reckon/tick")));
+    expect(ticked).toEqual({ changed: 1, in_flight: 0 });
+    expect(await billStatus(second)).toBe("posted");
+    expect(company.bills).toHaveLength(2); // each is in Reckon once: nothing was sent a second time
+  });
+
+  it("gives an admin a way out when Reckon answers every lookup with an error, and that way out still looks in Reckon first", async () => {
+    await connectAndCopyLists();
+    h.who = signedInAs(staff);
+    const id = await approvedFreightBill("MT-7788");
+    loseAnswerToNextBill = true; // Reckon enters the bill, and the answer is lost on the way back
+    expect((await read<PostBillsResponse>(await post([id]))).results[0].status).toBe("post_unknown");
+    expect(company.bills).toHaveLength(1);
+
+    // the supplier's record is merged into another in Reckon: every lookup by supplier and Ref No. is now an error
+    const bill = (await repo.getBill(id))!;
+    const vendors = (company as unknown as { vendorList: Array<{ listId: string }> }).vendorList;
+    vendors.splice(vendors.findIndex((v) => v.listId === bill.supplier_list_id), 1);
+
+    // "Check with Reckon again" changes nothing, and says what can be done
+    const stuck = await recheckRoute(request("POST", `/api/bills/${id}/recheck`), params({ id }));
+    expect(stuck.status).toBeGreaterThanOrEqual(400);
+    const said = await read<{ error: string }>(stuck);
+    expect(said.error).toMatch(/nothing was changed/);
+    expect(said.error).toMatch(/an admin can use Mark as not sent/);
+    expect(await billStatus(id)).toBe("post_unknown");
+
+    // staff cannot take the way out; an admin can, and it asks Reckon by the Ref No. alone before it concedes anything
+    expect((await refused(await recheckRoute(request("POST", `/api/bills/${id}/recheck`, { body: { give_up: true } }), params({ id })), 403)).code).toBe("admin_only");
+    h.who = signedInAs(admin);
+    const settled = await recheckRoute(request("POST", `/api/bills/${id}/recheck`, { body: { give_up: true } }), params({ id }));
+    expect(settled.status).toBe(200);
+    const answer = await read<SaveBillResponse>(settled);
+    // Reckon does hold the bill, so "Mark as not sent" did not write it off: it is recorded as sent, and is not sent twice
+    expect(answer.bill.status).toBe("posted");
+    expect(answer.bill.reckon_txn_id).toBe(company.bills[0].txnId);
+    expect(company.bills).toHaveLength(1);
   });
 
   it("adds a supplier to Reckon and to the app's list, and keeps secrets out of the log an admin can read", async () => {

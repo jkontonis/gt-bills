@@ -6,9 +6,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { findMarker } from "@/lib/bills/mapping";
 import { applyPostResponses, DUPLICATE_IN_RECKON, duplicateInReckonIssue, MAX_BILLS_PER_DOCUMENT, postBills } from "@/lib/bills/posting";
+import { saveBillEdits } from "@/lib/bills/service";
+import { tickedCodes } from "@/lib/bills/ticks";
 import { ReckonNotReadyError } from "@/lib/reckon/session";
 import {
   accountId,
+  approveAgain,
   approvedBill,
   attemptsOf,
   closeWorlds,
@@ -42,7 +45,7 @@ describe("sending one bill", () => {
 
     const results = await postBills(w.ctx, [bill.id], { id: w.staff.id });
 
-    expect(results).toEqual([{ bill_id: bill.id, status: "posted", message: null }]);
+    expect(results).toEqual([{ bill_id: bill.id, status: "posted", message: null, check_in_reckon: null }]);
     const inFile = inReckon(w, bill.ref_number!);
     expect(inFile.total).toBe(11000);
     expect(inFile.vendor.fullName).toBe(MALLEE);
@@ -308,17 +311,18 @@ describe("checking a bill again before it is sent", () => {
     expect(w.company.bills).toHaveLength(0);
     expect((await fresh(w, first.id)).status).toBe("approved");
 
-    // once a person has looked and ticked the warning, it goes
-    await w.repo.transitionBill(second.id, ["post_failed"], "approved", { post_error: null });
-    await w.repo.saveBill(second.id, (await fresh(w, second.id)).version, { acknowledged_warnings: ["duplicate_in_app"] });
-    expect((await postBills(w.ctx, [second.id], { id: w.staff.id }))[0]).toEqual({ bill_id: second.id, status: "posted", message: null });
+    // once a person has looked and ticked the warning (approving the bill again with it ticked), it goes
+    const ticked = await approveAgain(w, second.id);
+    expect(ticked.bill.status).toBe("approved");
+    expect(tickedCodes(ticked.bill.acknowledged_warnings)).toContain("duplicate_in_app");
+    expect((await postBills(w.ctx, [second.id], { id: w.staff.id }))[0]).toEqual({ bill_id: second.id, status: "posted", message: null, check_in_reckon: null });
   });
 
   it("does not hold a bill back over an unrelated bill of the same supplier", async () => {
     const w = await world();
     await approvedBill(w, { ref_number: "INV-00123" });
     const second = await approvedBill(w, { ref_number: "INV-00124" });
-    expect((await postBills(w.ctx, [second.id], { id: w.staff.id }))[0]).toEqual({ bill_id: second.id, status: "posted", message: null });
+    expect((await postBills(w.ctx, [second.id], { id: w.staff.id }))[0]).toEqual({ bill_id: second.id, status: "posted", message: null, check_in_reckon: null });
   });
 });
 
@@ -349,11 +353,16 @@ describe("the duplicate check (R5)", () => {
     const bill = await approvedBill(w, { ref_number: "INV-78" });
     expect((await postBills(w.ctx, [bill.id], { id: w.staff.id }))[0].status).toBe("post_failed");
 
-    await w.repo.saveBill(bill.id, (await fresh(w, bill.id)).version, { acknowledged_warnings: [DUPLICATE_IN_RECKON] });
+    // the reviewer opens it, ticks "Reckon already has this Ref No." and approves it again
+    const ticked = await approveAgain(w, bill.id);
+    expect(ticked.bill.status).toBe("approved");
+    expect(tickedCodes(ticked.bill.acknowledged_warnings)).toContain(DUPLICATE_IN_RECKON);
     const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
 
-    expect(result).toEqual({ bill_id: bill.id, status: "posted", message: null });
+    expect(result).toEqual({ bill_id: bill.id, status: "posted", message: null, check_in_reckon: null });
     expect(w.company.bills.filter((b) => b.refNumber === "INV-78")).toHaveLength(2);
+    // the hold is over: the posted bill carries no warning to tick
+    expect((await fresh(w, bill.id)).reckon_duplicate).toBeNull();
   });
 
   it("is not fooled by the same Ref No. under a different supplier", async () => {
@@ -377,7 +386,7 @@ describe("the duplicate check (R5)", () => {
 
     const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
 
-    expect(result).toEqual({ bill_id: bill.id, status: "posted", message: null });
+    expect(result).toEqual({ bill_id: bill.id, status: "posted", message: null, check_in_reckon: null });
   });
 
   it("marks a bill as sent, without sending, when Reckon holds it under one of the bill's own earlier markers", async () => {
@@ -446,7 +455,7 @@ describe("the duplicate check (R5)", () => {
     expect(results[0].status).toBe("approved");
     expect(results[0].message).toMatch(/did not say whether it already has this one/);
     expect(isStaffSentence(results[0].message)).toBe(true);
-    expect(results[1]).toEqual({ bill_id: answered.id, status: "posted", message: null });
+    expect(results[1]).toEqual({ bill_id: answered.id, status: "posted", message: null, check_in_reckon: null });
     expect(w.company.bills.map((b) => b.refNumber)).toEqual([answered.ref_number]);
     expect(await attemptsOf(w, unanswered.id)).toHaveLength(0);
   });
@@ -513,9 +522,15 @@ describe("Reckon refusing one bill of a batch", () => {
     // a complete answer from Reckon is not a strike against the connection
     expect((await w.repo.getConnection()).consecutive_errors).toBe(0);
 
-    // once the bill is fixed it can be sent again, with a new marker
-    const current = await fresh(w, bad.id);
-    await w.repo.saveBill(bad.id, current.version, {}, [line(w)]);
+    // once the bill is fixed AND approved again as it now stands, it can be sent again, with a new marker.
+    // Fixing it alone is not enough: a save puts it back to be checked, and "Send again" sends nothing for it.
+    const fixedOnly = await saveBillEdits(w.ctx, bad.id, { version: (await fresh(w, bad.id)).version, patch: {}, lines: [line(w)] }, w.staff.id);
+    expect(fixedOnly.bill.status).toBe("needs_review");
+    const [notYet] = await postBills(w.ctx, [bad.id], { id: w.staff.id });
+    expect(notYet).toMatchObject({ bill_id: bad.id, status: "needs_review", message: "This bill has not been approved yet, so it was not sent." });
+    expect(await attemptsOf(w, bad.id)).toHaveLength(1);
+    expect(processedWith(w, "BillAddRq")).toBe(1); // the one document that carried all three bills, and nothing since
+    expect((await approveAgain(w, bad.id)).bill.status).toBe("approved");
     const [again] = await postBills(w.ctx, [bad.id], { id: w.staff.id });
     expect(again.status).toBe("posted");
     const attempts = await attemptsOf(w, bad.id);
@@ -558,7 +573,7 @@ describe("checking Reckon's total after sending (R8)", () => {
       lines: [line(w, { description: "Electricity", amount_ex_cents: 10000, gst_cents: 1001, account_list_id: accountId(w, ELECTRICITY) })],
     });
     const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
-    expect(result).toEqual({ bill_id: bill.id, status: "posted", message: null });
+    expect(result).toEqual({ bill_id: bill.id, status: "posted", message: null, check_in_reckon: null });
     expect((await fresh(w, bill.id)).reckon_total_cents).toBe(11001);
   });
 });

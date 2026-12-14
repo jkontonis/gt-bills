@@ -2,6 +2,7 @@
  * Small wording helpers for the inbox. Everything here gives the same answer on the server and in the browser (no
  * locale-dependent text), so a list drawn on the server matches the one the browser draws over it.
  */
+import { reckonCheckNote } from "@/lib/bills/inReckon";
 import { formatAuDate, melbourneToday } from "@/lib/dates";
 import { formatMoney } from "@/lib/money";
 import { BILL_STATUS } from "@/lib/status";
@@ -81,15 +82,22 @@ export function billRef(bill: Pick<BillListItem, "ref_number" | "invoice_number"
 
 export interface BillNote { text: string; tone: "danger" | "quiet" }
 
-/** The line under a bill's status: why it was not sent, when it went to Reckon, why it was discarded. */
+/**
+ * The line under a bill's status: why it was not sent, when it went to Reckon, why it was discarded. A bill that is
+ * in Reckon but still needs checking there says what to check, wherever it is listed (the row also carries the
+ * "Check in Reckon" tag: see BillsTable).
+ */
 export function billNote(tabId: InboxTabId, bill: InboxBill): BillNote | null {
+  const toCheck = reckonCheckNote(bill);
   if (tabId === "problems") {
     const reason = bill.post_error?.trim();
     if (bill.status === "post_failed") return { text: reason || BILL_STATUS.post_failed.explanation, tone: "danger" };
+    if (toCheck) return { text: toCheck, tone: "danger" };
     return reason ? { text: reason, tone: "quiet" } : null;
   }
   if (tabId === "done") {
     const day = formatDay(bill.posted_at);
+    if (toCheck) return { text: `${day ? `Sent ${day}. ` : ""}${toCheck}`, tone: "danger" };
     return day ? { text: `Sent ${day}`, tone: "quiet" } : null;
   }
   if (tabId === "discarded") {

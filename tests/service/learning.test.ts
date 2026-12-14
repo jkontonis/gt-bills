@@ -70,7 +70,8 @@ const eventTypes = async (id: string) => (await w.repo.listEvents(id)).map((e) =
 /** Approves the bill as it stands, ticking whatever warnings it carries. */
 async function approve(bill: BillWithLines, lines?: NewBillLine[]): Promise<SaveBillResponse> {
   const now = (await w.repo.getBill(bill.id))!;
-  const ticks = (await getBillDetail(w.ctx, w.store, bill.id))!.issues.filter((i) => i.level === "warning").map((i) => i.code);
+  // (a tick is the key of the warning as the reviewer was shown it: see lib/bills/ticks)
+  const ticks = (await getBillDetail(w.ctx, w.store, bill.id))!.issues.filter((i) => i.level === "warning").map((i) => i.key ?? i.code);
   return approveBill(w.ctx, bill.id, { version: now.version, patch: {}, lines, acknowledged: ticks }, w.staff.id);
 }
 

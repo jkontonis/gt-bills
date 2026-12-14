@@ -157,6 +157,45 @@ describe("Supabase Repo: errors from the database", () => {
     await expect(createSupabaseRepo(worded.client).transitionBill(ID, ["posting"], "posted", { reckon_txn_id: "" })).rejects.toBeInstanceOf(RepoInputError);
   });
 
+  it("gives the database's refusal to send a bill that is not approved as it stands as the same error the in-memory Repo gives", async () => {
+    // what PostgREST hands back when the bills_sending_as_approved check constraint refuses the update
+    const refusal = { code: "23514", message: 'new row for relation "bills" violates check constraint "bills_sending_as_approved"', details: "Failing row contains (secret memo)." };
+    const { client } = fakeClient(() => ({ error: refusal }));
+    const failure = await createSupabaseRepo(client).transitionBill(ID, ["approved", "post_failed"], "posting").catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(RepoInputError);
+    expect(failure).not.toBeInstanceOf(RepoDatabaseError);
+    expect((failure as RepoInputError).message).toBe("A bill cannot be sent to Reckon unless it is approved exactly as it now stands.");
+    expect((failure as RepoInputError).message).not.toContain("secret memo");
+  });
+
+  it("claims a bill for sending in one database call that decides for itself, and reads 'no row' as 'not claimed'", async () => {
+    const claimed = billJson({ status: "posting", approved_version: 1, approved_at: "2026-12-14T02:00:00Z" });
+    const answers: Reply[] = [{ data: [claimed] }, { data: [] }, { data: null }, { error: { code: "57014", message: "canceling statement due to statement timeout" } }];
+    const { client, requests } = fakeClient(() => answers.shift() ?? {});
+    const repo = createSupabaseRepo(client);
+
+    expect(await repo.claimBill(ID)).toMatchObject({ id: ID, status: "posting", approved_version: 1, version: 1 });
+    expect(await repo.claimBill(ID)).toBeNull();
+    expect(await repo.claimBill(ID)).toBeNull();
+    // a failed claim is a failure, never "not claimed": the caller must not go on as if the bill were someone else's
+    await expect(repo.claimBill(ID)).rejects.toBeInstanceOf(RepoDatabaseError);
+
+    // the claim is the database's claim_bill and nothing else: no read first, no status sent from here
+    expect(requests.map((r) => [r.table, r.fn])).toEqual([[null, "claim_bill"], [null, "claim_bill"], [null, "claim_bill"], [null, "claim_bill"]]);
+    expect(requests[0].args).toEqual({ p_id: ID });
+    // an id that cannot be one never reaches the database
+    expect(await repo.claimBill("not-an-id")).toBeNull();
+    expect(requests).toHaveLength(4);
+  });
+
+  it("never sends a status or an approval with a save: save_bill decides both", async () => {
+    const { client, requests } = fakeClient(() => ({ data: billJson({ version: 2 }) }));
+    const sneaky = { memo: "a", status: "approved", approved_version: 2, approved_at: "2026-12-14T02:00:00Z", approved_by: ID };
+    await createSupabaseRepo(client).saveBill(ID, 1, sneaky as never);
+    expect(requests[0].fn).toBe("save_bill");
+    expect((requests[0].args as { p_patch: unknown }).p_patch).toEqual({ memo: "a" });
+  });
+
   it("does not mistake any other refused update for that one", async () => {
     const others: Reply[] = [
       { error: { code: "23514", message: 'new row for relation "bills" violates check constraint "bills_status_check"' } },

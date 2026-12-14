@@ -2,6 +2,7 @@
  * Copying Reckon's lists into the app, and adding a supplier to Reckon.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_SEED } from "@/lib/reckon/mock/company";
 import { ReckonCallError } from "@/lib/reckon/session";
 import { createSupplierInReckon, syncReferenceData } from "@/lib/reckon/sync";
 import { getStatus } from "@/lib/reckon/session";
@@ -190,6 +191,66 @@ describe("syncReferenceData", () => {
     expect(conn.pending_request_id).toBeNull();
     expect(conn.last_sync_error).toMatch(/Refresh them again in Settings/);
     expect((await syncReferenceData(w.ctx)).ok).toBe(true);
+  });
+});
+
+describe("Reckon's own setting for taking tax codes from its suppliers (M-2)", () => {
+  // With the setting on, Reckon works a bill line's GST out itself and ignores the GST it is sent. The supplier list
+  // Reckon sends has no tax code on it, so this one answer is what the warning before a send goes on.
+  const supplierWithTaxCode = { vendors: [...DEFAULT_SEED.vendors, { name: "Defaulted Supplier", defaultTaxCode: "NCG" }] };
+  const failPreferences = (_rq: string, answer: string) =>
+    answer.replace(/<PreferencesQueryRs([^>]*)statusCode="\d+" statusSeverity="\w+"/, '<PreferencesQueryRs$1statusCode="3260" statusSeverity="Error"').replace(/<PreferencesRet>[\s\S]*?<\/PreferencesRet>/g, "");
+
+  it("is asked for with the lists and kept with the settings", async () => {
+    const w = await world({ lists: false, seed: supplierWithTaxCode });
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBeNull();
+
+    const result = await syncReferenceData(w.ctx);
+
+    expect(result.ok).toBe(true);
+    expect(posts(w)).toHaveLength(1);
+    expect(w.processed[0]).toContain("<PreferencesQueryRq");
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBe(true);
+  });
+
+  it("is recorded as off when Reckon says it is off", async () => {
+    const w = await world({ lists: false });
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+
+    expect((await syncReferenceData(w.ctx)).ok).toBe(true);
+
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBe(false);
+  });
+
+  it("stays as it was, and the refresh still counts, when Reckon does not answer that one question", async () => {
+    const w = await world({ lists: false });
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    w.rewriteAnswer = failPreferences;
+
+    const result = await syncReferenceData(w.ctx);
+
+    // the lists came whole: not a failed refresh, and nothing is said about a list that was not sent
+    expect(result.ok).toBe(true);
+    expect(result.counts?.suppliers).toBe(w.company.vendors.length);
+    expect((await w.repo.getConnection()).last_sync_error).toBeNull();
+    // what was known is kept: an answer that never came is not "off"
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBe(true);
+
+    // and when Reckon answers but leaves the setting out, the same
+    w.rewriteAnswer = (_rq, answer) => answer.replace(/<IsUsingVendorTaxCode>\w+<\/IsUsingVendorTaxCode>/, "");
+    expect((await syncReferenceData(w.ctx)).ok).toBe(true);
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBe(true);
+  });
+
+  it("is picked up by the tick when Reckon was still working on the refresh", async () => {
+    const w = await world({ lists: false, seed: supplierWithTaxCode, behaviour: { processingMs: 150, pendingAfterMs: 20 } });
+
+    expect(await syncReferenceData(w.ctx)).toMatchObject({ ok: true, pending: true });
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBeNull();
+    await sleep(250);
+    await tick(w.ctx);
+
+    expect((await w.repo.getSettings()).reckon_uses_supplier_tax_code).toBe(true);
   });
 });
 

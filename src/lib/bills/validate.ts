@@ -16,8 +16,9 @@ import { formatMoney, isCents } from "@/lib/money";
 import { formatQuantity } from "@/lib/reckon/qbxml";
 import { sameBusinessName } from "@/lib/text";
 import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierSettings } from "@/lib/types";
-import { readingBearsOut, readingMismatch, type ReadingMismatch } from "./derive";
+import { figuresRead, gstFreeOnDocument, readingBearsOut, readingMismatch, type FiguresRead, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
+import { tickKey, warningKey } from "./ticks";
 
 /** What the errors are worked out from: the bill itself, the lists copied from Reckon and the settings. */
 export interface BillCheckContext {
@@ -281,6 +282,18 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     errors.push(error("total_too_large", `The total, ${formatMoney(total)}, is more than this app can send to Reckon. Check the figure against the document.`, { field: "total_cents" }));
   }
   const totalOk = isCents(total) && total > 0;
+  // What the reader itself found on the document. A figure it did not find is never taken for one it read.
+  const onDocument = documentFigures(bill);
+  if (totalOk && onDocument && onDocument.totalCents === null && onDocument.subtotalCents !== null && onDocument.gstCents !== null && onDocument.subtotalCents + onDocument.gstCents === total) {
+    // The one figure the app works out for itself (see readHeader in derive): it has to be confirmed by a person.
+    warnings.push(
+      warning(
+        "total_not_read",
+        `The reader did not find a total on this document. The total here, ${formatMoney(total)}, is the subtotal (${formatMoney(onDocument.subtotalCents)}) plus the GST (${formatMoney(onDocument.gstCents)}), added up by this app. Check the document: if it shows a different total, enter that one. Tick this once the total here is the one on the document.`,
+        { field: "total_cents" },
+      ),
+    );
+  }
   // A GST or subtotal that is there but is not a whole number of cents is an error in its own right. Treating it as
   // "not stated" would quietly switch off the checks that depend on it.
   const given = (v: unknown) => v !== null && v !== undefined;
@@ -322,6 +335,24 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     }
   }
 
+  // --- the amount due, when the document prints one that is not its total ------------------------------------------
+  // The reader gives it only then. Either the difference is real (an earlier balance, a part payment, a credit taken
+  // off) or one of the two figures was misread, or read into the wrong box. Whichever it is, a person looks.
+  if (totalOk && onDocument && onDocument.amountDueCents !== null && onDocument.amountDueCents !== total) {
+    const due = onDocument.amountDueCents;
+    const why =
+      due > total
+        ? `An earlier balance added on would explain that, and it is not part of this ${docWord}. So would a total that was misread.`
+        : `A deposit, a part payment or a credit already taken off would explain that. So would a total that was misread. This ${docWord} goes into Reckon for the full ${formatMoney(total)}.`;
+    warnings.push(
+      warning(
+        "amount_due_differs",
+        `The amount due on the document was read as ${formatMoney(due)}, which is ${due > total ? "more" : "less"} than the total here (${formatMoney(total)}). ${why} Check the total against the document, then tick this.`,
+        { field: "total_cents" },
+      ),
+    );
+  }
+
   // --- currency ---------------------------------------------------------------------------------------------------
   const currency = text(read.currency);
   const currencyIs = currency ? currencyOf(currency) : "aud"; // nothing stated: Australian dollars, as the reader is told to assume
@@ -361,6 +392,7 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
 
   // --- lines ------------------------------------------------------------------------------------------------------
   let amountsOk = true;
+  const recalculated = recalculatedBy(lines, ctx);
   if (lines.length === 0) {
     errors.push(error("no_lines", `This ${docWord} has no lines. Add at least one line.`));
   }
@@ -405,7 +437,9 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     const code = findTaxCode(line.tax_code, refData.taxCodes);
     const rate = rateFor(line.tax_code, refData.taxCodes);
     if (!text(line.tax_code)) {
-      errors.push(error("line_no_tax_code", `${label} has no tax code. Choose whether it has GST or is GST-free.`, at));
+      // on a summary with no GST entered, the quickest way out is the GST box: the line is then worked out to match it
+      const hint = summary && statedGst === null ? " If the document shows a GST amount, type it into the GST box above and the line is worked out to match." : "";
+      errors.push(error("line_no_tax_code", `${label} has no tax code. Choose whether it has GST or is GST-free.${hint}`, at));
     } else if (!code) {
       errors.push(error("line_tax_code_unknown", `${label} uses the tax code ${line.tax_code}, which is not in the tax code list copied from Reckon. Choose a different tax code.`, at));
     } else if (!code.is_active) {
@@ -434,17 +468,31 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
             at,
           ),
         );
-      } else if (line.target !== "item") {
-        // Reckon's own known issue: with a default tax code on the account it works the GST out itself and ignores the
-        // amount sent. Its own figure comes from whatever amount it is given: a tenth of a net amount, an eleventh of a gross one.
-        const gross = line.amount_ex_cents + line.gst_cents;
-        const reckonsOwn = settings.amounts_mode === "gross" && isWorkableCents(gross) ? splitInclusive(gross, rate).gst : expected;
-        const account = refData.accounts.find((a) => a.list_id === line.account_list_id);
-        if (line.gst_cents !== reckonsOwn && account && text(account.tax_code)) {
+      } else {
+        // Reckon's own known issue: where the account or the supplier carries a tax code of its own, Reckon works the
+        // GST out itself and ignores the amount sent, so the bill can land with a different total (see recalculatedBy).
+        const own = recalculated.lines.get(line);
+        if (own) {
+          const billGst = lines.reduce((a, l) => a + l.gst_cents, 0);
+          const billTotal = lines.reduce((a, l) => a + l.amount_ex_cents, 0) + billGst;
+          const landsGst = billGst + recalculated.shift;
+          const landsTotal = settings.amounts_mode === "gross" ? billTotal : billTotal + recalculated.shift;
+          const why = own.account
+            ? `Reckon ignores the GST it is given when the account has a default tax code, as ${own.account.full_name} does.`
+            : "Reckon is set to use supplier tax codes, and for a supplier that has a tax code of its own it ignores the GST it is given and works it out itself.";
+          const lands =
+            landsTotal !== billTotal
+              ? `If it does that here, this ${docWord} will land in Reckon with a total of ${formatMoney(landsTotal)} and GST of ${formatMoney(landsGst)}, not the ${formatMoney(billTotal)} and ${formatMoney(billGst)} shown here.`
+              : landsGst !== billGst
+                ? `If it does that here, this ${docWord} will land in Reckon with GST of ${formatMoney(landsGst)}, not the ${formatMoney(billGst)} shown here. The total stays ${formatMoney(billTotal)}.`
+                : `If it does that here, this line will land in Reckon with GST of ${formatMoney(own.gst)}. The ${docWord}'s total (${formatMoney(billTotal)}) and GST (${formatMoney(billGst)}) stay the same.`;
+          const stop = own.account
+            ? "To stop this, remove the default tax code from that account in Reckon, then refresh the lists in Settings."
+            : "To stop this, remove the tax code from the supplier in Reckon.";
           warnings.push(
             warning(
               "gst_override_may_be_ignored",
-              `${label}: the GST here (${formatMoney(line.gst_cents)}) is rounded differently from Reckon's own sum (${formatMoney(reckonsOwn)}), and Reckon ignores the GST it is given when the account has a default tax code, as ${account.full_name} does. The ${docWord} may land in Reckon a cent or so out. To stop this, remove the default tax code from that account in Reckon.`,
+              `${label}: the GST here is ${formatMoney(line.gst_cents)}, but Reckon's own sum for this line is ${formatMoney(own.gst)}. ${why} ${lands} ${stop} Or tick this to send it as it is: the app compares the total Reckon comes back with, and will ask you to check the ${docWord} in Reckon if it is different.`,
               at,
             ),
           );
@@ -486,6 +534,37 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     if (summary && totalOk) {
       const off = readingAgainst(bill, total, statedGst, ctx);
       if (off) warnings.push(readingWarning(off, total, statedGst, docWord));
+    }
+
+    // --- the GST-free part of a summary bill --------------------------------------------------------------------------
+    // A summary is split by its GST: whatever the GST does not cover lands on a GST-free line. A balance brought forward
+    // or a misread figure lands there just the same, so unless the document itself marks that much as GST-free the
+    // reviewer is told the amount and has to look.
+    if (summary && totalOk && linesGst > 0) {
+      const rateOf = (l: BillLine) => rateFor(l.tax_code, refData.taxCodes);
+      const freeEx = lines.reduce((a, l) => a + (rateOf(l) === 0 ? l.amount_ex_cents : 0), 0);
+      const taxableEx = lines.reduce((a, l) => a + ((rateOf(l) ?? 0) > 0 ? l.amount_ex_cents : 0), 0);
+      if (freeEx > 0) {
+        const marked = gstFreeMarked(bill, total, statedGst ?? linesGst, ctx);
+        if (marked !== freeEx) {
+          const said = marked > 0 ? `The lines read from the document mark ${formatMoney(marked)} as GST-free, not ${formatMoney(freeEx)}.` : "Nothing read from the document marks that amount as GST-free.";
+          warnings.push(
+            warning(
+              "gst_free_part_unexplained",
+              `${formatMoney(freeEx)} of this ${docWord} is treated as GST-free, because the GST (${formatMoney(linesGst)}) only covers ${formatMoney(taxableEx)}. ${said} A balance brought forward from an earlier invoice, or a total or GST that was misread, looks exactly the same. Check the document: correct the total or the GST if one is wrong, or tick this once you have seen that ${formatMoney(freeEx)} of it really is GST-free.`,
+              { field: "total_cents" },
+            ),
+          );
+        }
+      }
+    }
+
+    // --- GST claimed that the reader did not find on the document ----------------------------------------------------
+    // The GST then comes from a tax code (the supplier's usual one, or one chosen here) or was typed in, and nothing
+    // read from the document stands behind it. It may be right: the reader can miss a figure, and a document may say
+    // only that its total includes GST. But it is a person who has to say so, looking at the document.
+    if (linesGst !== 0 && onDocument && onDocument.gstCents === null && !onDocument.gstOnLines) {
+      warnings.push(gstNotOnDocument(linesGst, onDocument, docWord));
     }
 
     // --- GST claimed with no ABN on the document --------------------------------------------------------------------
@@ -601,6 +680,77 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
   return { errors, warnings };
 }
 
+/** What the reader found on the document (see figuresRead). Never throws: a reading that cannot be asked says nothing. */
+/**
+ * The lines whose GST Reckon would work out for itself, and what that does to the whole bill.
+ *
+ * Reckon's known issue: "If you have a default tax code assigned supplier, customer or expense account, you cannot
+ * override the tax amount in the bill line." The GST sent is ignored without a word, and Reckon's own sum takes its
+ * place: a tenth of a net amount, an eleventh of a gross one. Two things put a line at risk:
+ *   * its account has a default tax code (known from the account list copied from Reckon);
+ *   * Reckon is set to use supplier tax codes (settings.reckon_uses_supplier_tax_code, copied with the lists). The
+ *     supplier list Reckon sends does not say which suppliers have a tax code, so with the setting on every line is
+ *     at risk, whatever it is coded to.
+ * Only a line that would otherwise pass is counted (a GST that is plainly wrong for its tax code is an error already).
+ * `shift` is how much GST Reckon would add (or take away) over all of those lines together.
+ */
+function recalculatedBy(lines: readonly BillLine[], ctx: BillCheckContext): { lines: Map<BillLine, { gst: number; account: RefData["accounts"][number] | null }>; shift: number } {
+  const { refData, settings } = ctx;
+  const found = new Map<BillLine, { gst: number; account: RefData["accounts"][number] | null }>();
+  let shift = 0;
+  for (const line of lines) {
+    if (!isWorkableCents(line.amount_ex_cents) || !isWorkableCents(line.gst_cents)) continue;
+    const code = findTaxCode(line.tax_code, refData.taxCodes);
+    const rate = rateFor(line.tax_code, refData.taxCodes);
+    if (!code || !code.is_active || rate === null || rate === 0) continue;
+    const expected = gstAtRate(line.amount_ex_cents, rate);
+    const off = Math.abs(line.gst_cents - expected);
+    if (off > 2 && off * 100 > Math.abs(expected)) continue; // line_gst_mismatch: an error in its own right
+    const gross = line.amount_ex_cents + line.gst_cents;
+    const own = settings.amounts_mode === "gross" && isWorkableCents(gross) ? splitInclusive(gross, rate).gst : expected;
+    if (line.gst_cents === own) continue;
+    const account = line.target !== "item" ? refData.accounts.find((a) => a.list_id === line.account_list_id) : undefined;
+    const byAccount = account && text(account.tax_code) ? account : null;
+    if (!byAccount && settings.reckon_uses_supplier_tax_code !== true) continue;
+    found.set(line, { gst: own, account: byAccount });
+    shift += own - line.gst_cents;
+  }
+  return { lines: found, shift };
+}
+
+function documentFigures(bill: Bill): FiguresRead | null {
+  try {
+    return figuresRead(bill.extraction);
+  } catch {
+    return null;
+  }
+}
+
+/** How much the document itself marks as GST-free (see gstFreeOnDocument). Never throws: a reading that cannot be asked marks nothing. */
+function gstFreeMarked(bill: Bill, total: number, gst: number | null, ctx: BillCheckContext): number {
+  try {
+    return gstFreeOnDocument(bill.extraction, { totalCents: total, gstCents: gst }, ctx);
+  } catch {
+    return 0;
+  }
+}
+
+function gstNotOnDocument(claimed: number, onDocument: FiguresRead, docWord: string): Issue {
+  const { subtotalCents: subtotal, totalCents: total } = onDocument;
+  let figures = "";
+  if (subtotal !== null && total !== null) {
+    const apart = Math.abs(total - subtotal);
+    if (apart === 0) figures = ` The subtotal and the total on the document are both ${formatMoney(total)}, which points to no GST at all.`;
+    else if (apart === Math.abs(claimed)) figures = ` The subtotal (${formatMoney(subtotal)}) and the total (${formatMoney(total)}) on the document are ${formatMoney(apart)} apart, which agrees with it.`;
+    else figures = ` The subtotal (${formatMoney(subtotal)}) and the total (${formatMoney(total)}) on the document are ${formatMoney(apart)} apart, which is not this GST: that difference may be freight, a levy or a deposit.`;
+  }
+  return warning(
+    "gst_not_on_document",
+    `The reader did not find a GST amount on this document, but this ${docWord} claims ${formatMoney(Math.abs(claimed))} of GST. That GST comes from the tax codes on the lines or was typed in here: it was not read from the document.${figures} Look at the document. If it shows this GST, or says that its total includes GST, tick this. If it shows no GST, change the lines to GST-free so that none is claimed.`,
+    { field: "gst_cents" },
+  );
+}
+
 /** True when the stored reading's lines add up to the bill's total and GST. Never throws: a reading that cannot be compared vouches for nothing. */
 function linesBearOut(bill: Bill, total: number, gst: number | null, ctx: BillCheckContext): boolean {
   try {
@@ -654,7 +804,23 @@ function readingWarning(off: ReadingMismatch | "unreadable", total: number, gst:
  */
 export function validateBill(bill: BillWithLines, ctx: ValidateContext): Issue[] {
   const { errors, warnings } = inspect(bill, ctx);
-  return [...errors, ...warnings];
+  return [...errors, ...warnings.map((w) => ({ ...w, key: warningKey(w, warningFacts(w, bill, ctx)) }))];
+}
+
+/**
+ * What a warning is about, for its key (lib/bills/ticks), where the sentence itself is not the right measure: facts
+ * that stay the same while the warning is the same warning and change when it has become another one.
+ *   * A possible duplicate is about the other bills it points at, whichever state each of them is in today.
+ *   * An old invoice date is about the date, not about how many days ago that was this morning.
+ * Every other warning is told apart by how it reads (undefined here), so a warning whose figures changed is a new one.
+ */
+function warningFacts(warning: Issue, bill: BillWithLines, ctx: ValidateContext): string | undefined {
+  if (warning.code === "duplicate_in_app") {
+    const { exact, alike } = likelyDuplicates(bill, ctx.duplicates);
+    return [...exact, ...alike].map((d) => d.id).sort().join(",");
+  }
+  if (warning.code === "invoice_date_old") return String(bill.invoice_date ?? "");
+  return undefined;
 }
 
 /**
@@ -666,8 +832,12 @@ export function billErrors(bill: BillWithLines, ctx: BillCheckContext): Issue[] 
   return inspect(bill, { refData: ctx.refData, settings: ctx.settings, supplierSettings: null, duplicates: [], today: "" }).errors;
 }
 
-/** A bill may be approved when nothing blocks it and the reviewer has ticked off every kind of warning it carries. */
+/**
+ * A bill may be approved when nothing blocks it and the reviewer has ticked off every warning it carries, each one as
+ * it now stands: `acknowledged` holds warning keys (Issue.key), and a tick given for a different warning with the
+ * same code does not count.
+ */
 export function canApprove(issues: Issue[], acknowledged: string[]): boolean {
   const ticked = new Set(acknowledged);
-  return issues.every((i) => (i.level === "error" ? false : ticked.has(i.code)));
+  return issues.every((i) => (i.level === "error" ? false : ticked.has(tickKey(i))));
 }

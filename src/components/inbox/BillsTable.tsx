@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import StatusPill from "@/components/ui/StatusPill";
+import { CHECK_IN_RECKON_HINT, needsCheckInReckon } from "@/lib/bills/inReckon";
 import { formatAuDate } from "@/lib/dates";
 import { formatMoney } from "@/lib/money";
 import { billHref, billNote, billRef, supplierLabel } from "./format";
@@ -120,7 +121,10 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
                   <td className="num text-ink-2 whitespace-nowrap">{bill.invoice_date ? formatAuDate(bill.invoice_date) : <Dash />}</td>
                   <td className="num text-right font-medium whitespace-nowrap">{formatMoney(bill.total_cents) || <Dash />}</td>
                   <td className={note ? "min-w-[13rem] max-w-[26rem]" : "whitespace-nowrap"}>
-                    <StatusPill status={bill.status} />
+                    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <StatusPill status={bill.status} explanation={needsCheckInReckon(bill) ? CHECK_IN_RECKON_HINT : undefined} />
+                      {needsCheckInReckon(bill) && <CheckInReckonTag />}
+                    </span>
                     {note && <div className={`text-xs leading-snug mt-0.5 ${note.tone === "danger" ? "text-ink-2" : "text-muted"}`}>{note.text}</div>}
                   </td>
                   {rowActions && <td><div className="flex items-center justify-end gap-1.5">{rowActions(bill)}</div></td>}
@@ -177,7 +181,8 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
                     {ref ? `Ref No. ${ref}` : "No Ref No."}{bill.invoice_date ? ` · ${formatAuDate(bill.invoice_date)}` : ""}
                   </span>
                   <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <StatusPill status={bill.status} />
+                    <StatusPill status={bill.status} explanation={needsCheckInReckon(bill) ? CHECK_IN_RECKON_HINT : undefined} />
+                    {needsCheckInReckon(bill) && <CheckInReckonTag />}
                     <Tags bill={bill} inline />
                   </span>
                   {note && <span className={`block text-xs leading-snug mt-1 ${note.tone === "danger" ? "text-ink-2" : "text-muted"}`}>{note.text}</span>}
@@ -194,6 +199,21 @@ export default function BillsTable({ bills, tabId, caption, selection, rowAction
 
 function Dash() {
   return <span className="text-muted"><span aria-hidden="true">–</span><span className="sr-only">none</span></span>;
+}
+
+/**
+ * The red label beside "In Reckon" for a bill that was created in Reckon but still needs a person to check it there
+ * (Reckon's total is not the bill's, say). The grey sentence under the status says what; this is what catches the eye.
+ */
+function CheckInReckonTag() {
+  return (
+    <span
+      className="inline-flex items-center rounded border border-danger/55 bg-danger/10 px-1.5 text-[.72rem] font-semibold uppercase tracking-wide leading-5 text-danger whitespace-nowrap"
+      title={CHECK_IN_RECKON_HINT}
+    >
+      Check in Reckon
+    </span>
+  );
 }
 
 /** The small labels under a supplier: a credit note, and a supplier that has not been matched to Reckon yet. */

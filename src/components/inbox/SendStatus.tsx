@@ -5,10 +5,9 @@ import Link from "next/link";
 import { Loader2, type LucideIcon, type LucideProps } from "lucide-react";
 import Banner, { type BannerKind } from "@/components/ui/Banner";
 import { useToast } from "@/components/ui/Toast";
-import type { PostResult } from "@/lib/api/types";
-import { BILL_STATUS } from "@/lib/status";
 import { billHref, count, formatClock } from "./format";
-import { dismissSend, useSendJob, type SendJob, type SentBill } from "./sendStore";
+import { outcomeDetail, outcomeWords, summarise } from "./sendSummary";
+import { dismissSend, useSendJob, type SendJob } from "./sendStore";
 import { inboxTabHref } from "./tabs";
 
 /** The banner's icon while a send is running: the usual circle, turning. */
@@ -18,22 +17,6 @@ const Turning: LucideIcon = forwardRef<SVGSVGElement, LucideProps>(function Turn
 
 /** How many bills the outcome lists one by one before it points to the tab instead. */
 const LISTED = 8;
-
-interface Outcome { bill: SentBill; result: PostResult | null }
-
-/** One bill's outcome in words, from where the server says it ended up. */
-function outcomeWords(result: PostResult | null): string {
-  if (!result) return "No answer came back for this one. Check where it is before sending it again";
-  switch (result.status) {
-    case "posted": return BILL_STATUS.posted.label;
-    case "posting": return "Reckon is still working on it";
-    case "post_unknown": return "Being checked with Reckon";
-    case "post_failed": return "Not sent";
-    case "approved": return "Not sent yet";
-    case "needs_review": return "Not sent: it is back in To check";
-    case "discarded": return "Not sent: it has been discarded";
-  }
-}
 
 /**
  * The strip at the top of the inbox for the send this browser tab started: "Sending" for as long as Reckon takes
@@ -59,7 +42,8 @@ export default function SendStatus() {
     }
     const sum = summarise(job);
     toast({
-      kind: sum.notSent > 0 ? "error" : sum.stillGoing > 0 ? "info" : "ok",
+      // a bill that is in Reckon but needs checking there is not good news: it is said as loudly as one that was not sent
+      kind: sum.kind === "danger" ? "error" : sum.kind,
       text: sum.others.length > 0 ? `${sum.title}. The details are at the top of the inbox.` : `${sum.title}.`,
     });
   }, [job, stage, toast]);
@@ -98,26 +82,14 @@ function Failed({ job }: { job: SendJob }) {
   );
 }
 
-/** A finished send in numbers: how many bills are in Reckon, were not sent, or are still with Reckon. */
-function summarise(job: SendJob) {
-  const byId = new Map(job.results.map((r) => [r.bill_id, r]));
-  const outcomes: Outcome[] = job.bills.map((bill) => ({ bill, result: byId.get(bill.id) ?? null }));
-  const n = outcomes.length;
-  const inReckon = outcomes.filter((o) => o.result?.status === "posted").length;
-  const stillGoing = outcomes.filter((o) => o.result?.status === "posting" || o.result?.status === "post_unknown").length;
-  const notSent = n - inReckon - stillGoing;
-  /** Every bill that is not in Reckon, in the order it was sent. */
-  const others = outcomes.filter((o) => o.result?.status !== "posted");
-  const title =
-    inReckon === n ? (n === 1 ? "The bill is in Reckon" : `All ${n} bills are in Reckon`)
-    : n === 1 ? (notSent ? "The bill was not sent" : "Reckon is still working on the bill")
-    : [inReckon ? `${inReckon} in Reckon` : null, notSent ? `${notSent} not sent` : null, stillGoing ? `${stillGoing} still with Reckon` : null].filter(Boolean).join(", ");
-  return { n, inReckon, stillGoing, notSent, others, title };
-}
-
+/**
+ * How the send went (the counting is sendSummary's). "Nothing more to do" is said only when every bill is in Reckon
+ * and none of them needs checking there; a bill Reckon created with a different total is listed, in red, with what
+ * to check.
+ */
 function Done({ job }: { job: SendJob }) {
-  const { n, stillGoing, notSent, others, title } = summarise(job);
-  const kind: BannerKind = notSent > 0 ? "danger" : stillGoing > 0 ? "info" : "ok";
+  const { n, needCheck, stillGoing, notSent, others, title, kind: summaryKind } = summarise(job);
+  const kind: BannerKind = summaryKind;
 
   return (
     <Banner
@@ -130,13 +102,20 @@ function Done({ job }: { job: SendJob }) {
       {others.length > 0 && (
         <>
           {stillGoing > 0 && notSent === 0 && <span className="block">The app keeps checking with Reckon and will not send anything twice. This page updates by itself.</span>}
+          {needCheck > 0 && (
+            <span className="block">
+              {needCheck === 1 ? "One bill is in Reckon, but something about it needs checking there" : `${needCheck} bills are in Reckon, but something about each needs checking there`}.
+              {" "}Open {needCheck === 1 ? "it" : "each one"} below for what to do. {needCheck === 1 ? "It stays" : "They stay"} under Sending and problems until someone
+              marks {needCheck === 1 ? "it" : "them"} as checked.
+            </span>
+          )}
           <ul className="mt-1 space-y-1">
             {others.slice(0, LISTED).map(({ bill, result }) => (
               <li key={bill.id}>
                 <Link href={billHref(bill.id)} className="link">{bill.supplier}{bill.ref ? `, Ref No. ${bill.ref}` : ""}</Link>
                 {": "}
                 {outcomeWords(result)}
-                {result?.message ? `. ${result.message}` : "."}
+                {outcomeDetail(result) ? `. ${outcomeDetail(result)}` : "."}
               </li>
             ))}
           </ul>
