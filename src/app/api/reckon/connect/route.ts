@@ -4,17 +4,17 @@
  *
  * Remembers the sign-in's `state` and PKCE verifier in a ten-minute httpOnly cookie and sends the browser on to
  * Reckon. This is a page the browser navigates to, so a "no" is not answered with JSON: it goes back to Settings
- * with a sentence to show (?reckon_error=...), the same way /api/reckon/callback reports a failure.
+ * with the code of a sentence to show (?reckon_error=..., see ../connectNotices), the same way /api/reckon/callback
+ * reports a failure.
  */
 import { NextResponse } from "next/server";
-import { requireAdmin, sentenceFor } from "@/lib/api/server";
+import { requireAdmin } from "@/lib/api/server";
 import { serverCtx } from "@/lib/app/ctx";
 import { beginConnect } from "@/lib/reckon/session";
+import { connectNoticeFor } from "../connectNotices";
 import { OAUTH_COOKIE, OAUTH_COOKIE_SECONDS, oauthCookieOptions, packOauth, settingsUrl } from "../oauthCookie";
 
 export const runtime = "nodejs";
-
-const COULD_NOT_START = "The sign-in with Reckon could not be started. Try again; if it keeps happening, let whoever looks after the app know.";
 
 export async function GET(request: Request): Promise<Response> {
   try {
@@ -25,9 +25,9 @@ export async function GET(request: Request): Promise<Response> {
     response.headers.set("Cache-Control", "no-store");
     return response;
   } catch (e) {
-    const sentence = sentenceFor(e);
-    if (!sentence) console.error("GET /api/reckon/connect: could not start the sign-in", e instanceof Error ? `${e.name}: ${e.message}` : typeof e);
-    const response = NextResponse.redirect(settingsUrl(request, { error: sentence ?? COULD_NOT_START }), 302);
+    const notice = connectNoticeFor(e, "could_not_start");
+    if (notice === "could_not_start") console.error("GET /api/reckon/connect: could not start the sign-in", e instanceof Error ? `${e.name}: ${e.message}` : typeof e);
+    const response = NextResponse.redirect(settingsUrl(request, { error: notice }), 302);
     response.headers.set("Cache-Control", "no-store");
     return response;
   }

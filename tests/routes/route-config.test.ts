@@ -96,10 +96,10 @@ function reaching(target: string): Set<string> {
 describe("how the API routes are run", () => {
   const all = routes();
 
-  it("every route runs on Node, except the one that only looks an email up", () => {
+  it("every route runs on Node", () => {
     expect(all.length).toBeGreaterThan(25);
     const notNode = all.filter((r) => declared(r.source, "runtime") !== "nodejs").map((r) => r.path);
-    expect(notNode).toEqual(["/api/allowlist"]); // no runtime named: Next's default, which is Node
+    expect(notNode).toEqual([]);
     for (const r of all) expect(declared(r.source, "runtime"), r.path).not.toBe("edge");
   });
 

@@ -22,6 +22,7 @@ import { listCompanyFiles, MAX_FILE_USERNAME_LENGTH, NOT_SENT, POLL_TIMEOUT_MS, 
 import { reckonConfigFromEnv } from "@/lib/reckon/config";
 import { buildAuthorizeUrl, createPkcePair, createState, exchangeCode, refreshTokens } from "@/lib/reckon/oauth";
 import { companyQueryRq, parseQbxml, serializeQbxml, toCompany, validateRequest } from "@/lib/reckon/qbxml";
+import { missedSyncJob } from "@/lib/reckon/schedule";
 import type { QbxmlResponse, XmlNode } from "@/lib/reckon/qbxml/types";
 import { ReckonAuthError, ReckonConfigError, type CompanyFile, type FileCredentials, type RahErrorCode, type RahOutcome, type ReckonConfig, type TokenSet } from "@/lib/reckon/types";
 import type { ReckonConnection, ReckonLogEntry } from "@/lib/types";
@@ -109,6 +110,21 @@ const SECRETS_KEY_MESSAGE =
   "This app cannot keep the Reckon sign-in safe yet because its SECRETS_KEY setting is missing or not usable. Ask whoever looks after the app to set it, then try again.";
 const UNREADABLE_SECRET_MESSAGE =
   "The app could not read its saved Reckon sign-in details. Ask whoever looks after the app to check its SECRETS_KEY setting. If that key has changed, an admin needs to connect to Reckon again and re-enter the company file password in Settings.";
+const NO_OFFLINE_ACCESS_MESSAGE =
+  "Reckon signed you in but did not give this app permission to stay connected, so the connection was not saved. Connect again and allow the access it asks for.";
+
+/**
+ * Every sentence beginConnect and completeConnect can fail with from this module, by a short name (the ones from the
+ * sign-in itself are lib/reckon/oauth's OAUTH_SENTENCES). The Settings screen is sent the name, never the sentence:
+ * see app/api/reckon/connectNotices.
+ */
+export const CONNECT_SENTENCES = {
+  ...NOT_READY,
+  secrets_key: SECRETS_KEY_MESSAGE,
+  unreadable_secret: UNREADABLE_SECRET_MESSAGE,
+  no_offline_access: NO_OFFLINE_ACCESS_MESSAGE,
+} as const;
+
 const OUT_OF_TIME_MESSAGE = "There was not enough time left to send this to Reckon safely, so nothing was sent. Try again.";
 const OUT_OF_TIME_TO_ASK_MESSAGE = "There was not enough time left to ask Reckon for its answer this time. It will be asked again shortly.";
 const INVALID_DOCUMENT_MESSAGE =
@@ -274,6 +290,9 @@ export async function getStatus(ctx: Ctx): Promise<ReckonStatusResponse> {
     last_sync_at: conn.last_sync_at,
     last_sync_error: conn.last_sync_error,
     sync_in_progress: conn.pending_request_id !== null && conn.pending_request_purpose === "sync",
+    last_sync_job_at: conn.last_sync_job_at,
+    // only once Reckon is connected: before that the scheduled copy has nothing to copy, and nothing is overdue
+    sync_job_missed_at: conn.refresh_token_enc !== null ? missedSyncJob(ctx.now(), conn.last_sync_job_at, conn.connected_at) : null,
     paused_until: isPaused(conn, ctx.now().getTime()) ? conn.paused_until : null,
     last_error: conn.last_error,
     refresh_token_obtained_at: conn.refresh_token_obtained_at,
@@ -324,10 +343,7 @@ export async function completeConnect(ctx: Ctx, p: { code: string; codeVerifier:
   }
   const refreshToken = tokens.refreshToken;
   if (!refreshToken) {
-    throw new ReckonCallError(
-      "failed",
-      "Reckon signed you in but did not give this app permission to stay connected, so the connection was not saved. Connect again and allow the access it asks for.",
-    );
+    throw new ReckonCallError("failed", NO_OFFLINE_ACCESS_MESSAGE);
   }
   const now = ctx.now().toISOString();
   await withTokenLock(ctx, async () => {

@@ -95,12 +95,15 @@ export function verifyJwt(token, { secret = env.DEV_JWT_SECRET, now = Date.now()
 const KEY_ISSUED = 1767225600; // 2026-01-01T00:00:00Z
 const KEY_EXPIRES = 2082758400; // 2036-01-01T00:00:00Z
 
-/** NEXT_PUBLIC_SUPABASE_ANON_KEY for the local stack. */
+/**
+ * NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY for the local stack. A JWT in the style of Supabase's legacy anon key, not an
+ * sb_publishable_ key: the gateway only understands JWTs, and the app accepts either kind (src/lib/supabase/keys.ts).
+ */
 export function anonKey() {
   return signJwt({ iss: "gt-bills-dev-stack", role: "anon", iat: KEY_ISSUED, exp: KEY_EXPIRES });
 }
 
-/** SUPABASE_SERVICE_ROLE_KEY for the local stack (bypasses row-level security, as the real one does). */
+/** SUPABASE_SECRET_KEY for the local stack (bypasses row-level security, as the real one does). A legacy-style JWT, as above. */
 export function serviceKey() {
   return signJwt({ iss: "gt-bills-dev-stack", role: "service_role", iat: KEY_ISSUED, exp: KEY_EXPIRES });
 }

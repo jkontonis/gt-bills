@@ -392,7 +392,8 @@ describe("POST /api/cron", () => {
   it("runs the housekeeping and then copies the lists for the job 'sync'", async () => {
     const response = await cron({ job: "sync" });
     expect(response.status).toBe(200);
-    expect(await read(response)).toEqual({ job: "sync", tick: TICKED, sync: SYNCED });
+    // (log_removed: D-4, the old Reckon log entries cleared after the copy; none are old here)
+    expect(await read(response)).toEqual({ job: "sync", tick: TICKED, sync: SYNCED, log_removed: 0 });
     expect(h.order).toEqual(["tick", "sync"]);
     // X-2: one deadline for both. The refresh is planned against what the housekeeping left of the request's
     // 270 seconds, not against a fresh 270 of its own (which would run past the 300 the route is allowed).
@@ -454,7 +455,7 @@ describe("POST /api/cron", () => {
     h.syncReferenceData.mockResolvedValue(failed);
     const response = await cron({ job: "sync" });
     expect(response.status).toBe(200);
-    expect(await read(response)).toEqual({ job: "sync", tick: TICKED, sync: failed });
+    expect(await read(response)).toEqual({ job: "sync", tick: TICKED, sync: failed, log_removed: 0 });
     expect(h.tick).toHaveBeenCalledTimes(1); // the housekeeping still ran first
   });
 
@@ -463,5 +464,85 @@ describe("POST /api/cron", () => {
     const body = await refused(await cron({ job: "sync" }), 500);
     expect(body.error).not.toMatch(/connection terminated/);
     expect(h.syncReferenceData).not.toHaveBeenCalled();
+  });
+
+  // D-5. The database calls this route and reports success as soon as the call is queued, so a call turned away for a
+  // wrong secret was seen nowhere. The arrival of the morning copy is written down, once the secret has been checked.
+  describe("writing down that the scheduled copy of the lists arrived", () => {
+    const arrived = async () => (await h.world.repo.getConnection()).last_sync_job_at;
+
+    it("records the time when the 'sync' job gets in (200)", async () => {
+      expect(await arrived()).toBeNull();
+      const response = await cron({ job: "sync" });
+      expect(response.status).toBe(200);
+      expect(await arrived()).toBe(h.world.ctx.now().toISOString());
+    });
+
+    it("records nothing for a call turned away for its secret (401), however it is sent", async () => {
+      for (const authorization of [null, "Bearer wrong", `Bearer ${CRON_SECRET}x`, CRON_SECRET]) {
+        expect((await cron({ job: "sync" }, authorization)).status).toBe(401);
+      }
+      vi.stubEnv("CRON_SECRET", "");
+      expect((await cron({ job: "sync" })).status).toBe(401);
+      expect(await arrived()).toBeNull();
+    });
+
+    it("records nothing for the housekeeping job, which only calls when something is in flight", async () => {
+      expect((await cron({ job: "tick" })).status).toBe(200);
+      expect(await arrived()).toBeNull();
+    });
+
+    it("records nothing for a body it cannot read", async () => {
+      expect((await cron({ job: "SYNC" })).status).toBe(400);
+      expect(await arrived()).toBeNull();
+    });
+
+    it("records the arrival even when the copy itself then fails: the job arrived, and the copy's own error says the rest", async () => {
+      h.syncReferenceData.mockRejectedValue(new Error("connection terminated unexpectedly"));
+      expect((await cron({ job: "sync" })).status).toBe(500);
+      expect(await arrived()).toBe(h.world.ctx.now().toISOString());
+      const later = new Date(h.world.ctx.now().getTime() + 86_400_000);
+      h.world.tick(86_400_000);
+      h.syncReferenceData.mockResolvedValue(SYNCED);
+      await cron({ job: "sync" });
+      expect(await arrived()).toBe(later.toISOString());
+    });
+  });
+
+  // D-4. The Reckon log grew without limit: a copy of the lists stores the whole of Reckon's answer, every weekday.
+  describe("clearing old entries from the Reckon log", () => {
+    const DAY = 86_400_000;
+    const entry = (n: number) => ({ purpose: "sync" as const, batch_id: null, request_xml: `<QBXML><!-- ${n} --></QBXML>`, http_status: 200, request_id: `req-${n}`, response_xml: "<QBXML/>", error: null, duration_ms: 900 });
+
+    it("deletes what is more than 180 days old after the morning copy, and keeps the rest", async () => {
+      await h.world.repo.logReckonCall(entry(1)); // will be 181 days old
+      h.world.tick(DAY);
+      await h.world.repo.logReckonCall(entry(2)); // will be exactly 180 days old: kept
+      h.world.tick(100 * DAY);
+      await h.world.repo.logReckonCall(entry(3));
+      h.world.tick(80 * DAY);
+      await h.world.repo.logReckonCall(entry(4));
+
+      const response = await cron({ job: "sync" });
+      expect(response.status).toBe(200);
+      expect((await read<{ log_removed: number }>(response)).log_removed).toBe(1);
+      expect((await h.world.repo.listReckonLog(500)).map((e) => e.request_id).sort()).toEqual(["req-2", "req-3", "req-4"]);
+      expect(h.order).toEqual(["tick", "sync"]); // after the copy, never instead of it
+    });
+
+    it("leaves the log alone on the housekeeping job and on a refused call", async () => {
+      await h.world.repo.logReckonCall(entry(1));
+      h.world.tick(400 * DAY);
+      await cron({ job: "tick" });
+      await cron({ job: "sync" }, "Bearer wrong");
+      expect(await h.world.repo.listReckonLog(500)).toHaveLength(1);
+    });
+
+    it("still answers 200 with the copy's result when the clearing fails, and says so", async () => {
+      vi.spyOn(h.world.repo, "deleteReckonLogBefore").mockRejectedValue(new Error("statement timeout"));
+      const response = await cron({ job: "sync" });
+      expect(response.status).toBe(200);
+      expect(await read(response)).toEqual({ job: "sync", tick: TICKED, sync: SYNCED, log_removed: null });
+    });
   });
 });

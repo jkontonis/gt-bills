@@ -66,7 +66,9 @@ import { GET as connectRoute } from "@/app/api/reckon/connect/route";
 import { PUT as connectionRoute } from "@/app/api/reckon/connection/route";
 import { POST as disconnectRoute } from "@/app/api/reckon/disconnect/route";
 import { GET as filesRoute } from "@/app/api/reckon/files/route";
+import { GET as logEntryRoute } from "@/app/api/reckon/log/[id]/route";
 import { GET as logRoute } from "@/app/api/reckon/log/route";
+import { CONNECT_NOTICES, CONNECT_NOTICE_FALLBACK, connectNoticeText } from "@/app/api/reckon/connectNotices";
 import { OAUTH_COOKIE, packOauth, unpackOauth } from "@/app/api/reckon/oauthCookie";
 import { POST as postRoute } from "@/app/api/reckon/post/route";
 import { POST as resumeRoute } from "@/app/api/reckon/resume/route";
@@ -79,16 +81,19 @@ import type {
   CompanyFilesResponse,
   CreateSupplierResponse,
   PostBillsResponse,
+  ReckonLogEntryResponse,
   ReckonLogResponse,
   ReckonStatusResponse,
   SyncResponse,
   TestConnectionResponse,
   TickResponse,
 } from "@/lib/api/types";
-import { ReckonCallError, ReckonNotReadyError } from "@/lib/reckon/session";
+import { OAUTH_SENTENCES } from "@/lib/reckon/oauth";
+import { CONNECT_SENTENCES, ReckonCallError, ReckonNotReadyError } from "@/lib/reckon/session";
 import type { ReckonSupplier } from "@/lib/types";
 import { world } from "../service/helpers";
-import { SITE, read, refused, request, signedInAs, signedOut, stranger } from "./helpers";
+import { ENTRY_CHARS, LIST_CHARS } from "@/lib/reckon/logView";
+import { SITE, params, read, refused, request, signedInAs, signedOut, stranger } from "./helpers";
 
 const BILL_A = "0c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
 const BILL_B = "1d2e3f4a-5b6c-4d7e-9f80-1b2c3d4e5f6a";
@@ -105,6 +110,8 @@ const STATUS: ReckonStatusResponse = {
   last_sync_at: "2026-12-14T01:00:00Z",
   last_sync_error: "Reckon did not answer the last time the lists were copied.",
   sync_in_progress: false,
+  last_sync_job_at: "2026-12-13T19:05:02Z",
+  sync_job_missed_at: null,
   paused_until: null,
   last_error: "Reckon said the company file is open in single-user mode.",
   refresh_token_obtained_at: "2026-12-01T00:00:00Z",
@@ -153,12 +160,18 @@ function target(response: Response): URL {
   return new URL(response.headers.get("location") ?? "");
 }
 
-/** The sentence a failed sign-in comes back to Settings with; fails when the browser was sent anywhere else. */
+/**
+ * The sentence the Settings screen shows for a failed sign-in; fails when the browser was sent anywhere else. The
+ * address carries only a code the screen knows (never a sentence), and the screen turns it into one of its own.
+ */
 function signInError(response: Response): string {
   const url = target(response);
   expect(url.origin + url.pathname).toBe(`${SITE}/settings`);
   expect(url.searchParams.get("reckon")).toBeNull();
-  const sentence = url.searchParams.get("reckon_error") ?? "";
+  const code = url.searchParams.get("reckon_error") ?? "";
+  expect(code).toMatch(/^[a-z][a-z0-9_]*$/);
+  expect(Object.keys(CONNECT_NOTICES)).toContain(code);
+  const sentence = connectNoticeText(code);
   expect(sentence).toMatch(/^[A-Z][\s\S]*\.$/);
   expect(sentence).not.toMatch(/\b(HTTP|status) ?\d{3}\b|\bat .+:\d+:\d+|undefined|\[object/);
   return sentence;
@@ -176,6 +189,7 @@ describe("who may call these routes", () => {
     ["POST /api/reckon/disconnect", () => disconnectRoute(request("POST", "/api/reckon/disconnect"))],
     ["POST /api/reckon/resume", () => resumeRoute(request("POST", "/api/reckon/resume"))],
     ["GET /api/reckon/log", () => logRoute(request("GET", "/api/reckon/log"))],
+    ["GET /api/reckon/log/[id]", () => logEntryRoute(request("GET", `/api/reckon/log/${BILL_A}`), params({ id: BILL_A }))],
   ];
   const anyStaff: Array<[string, () => Promise<Response>]> = [
     ["GET /api/reckon/status", () => statusRoute(request("GET", "/api/reckon/status"))],
@@ -366,11 +380,21 @@ describe("GET /api/reckon/callback", () => {
     expect(h.session.completeConnect).not.toHaveBeenCalled();
   });
 
-  it("passes on the reason when Reckon will not swap the code", async () => {
+  it("passes on the reason when Reckon will not swap the code, as a code the Settings screen turns back into it", async () => {
+    // every sentence the sign-in itself can fail with comes through, word for word
+    const reasons = [...Object.values(OAUTH_SENTENCES), ...Object.values(CONNECT_SENTENCES)];
+    expect(reasons.length).toBeGreaterThan(12);
+    for (const reason of reasons) {
+      h.session.completeConnect.mockRejectedValue(new ReckonCallError("failed", reason));
+      const response = await callback(`?code=used-twice&state=${BEGUN.state}`);
+      expect(signInError(response)).toBe(reason);
+      expect(new URL(response.headers.get("location")!).searchParams.get("reckon_error")).not.toContain(" ");
+      expect(oauthCookie(response)?.attributes["max-age"]).toBe("0");
+    }
+    // a planned failure whose sentence the screen does not know gets the general sentence (and a note in the log)
     h.session.completeConnect.mockRejectedValue(new ReckonCallError("failed", "Reckon did not accept the sign-in. Connect to Reckon again from Settings."));
-    const response = await callback(`?code=used-twice&state=${BEGUN.state}`);
-    expect(signInError(response)).toBe("Reckon did not accept the sign-in. Connect to Reckon again from Settings.");
-    expect(oauthCookie(response)?.attributes["max-age"]).toBe("0");
+    expect(signInError(await callback(`?code=used-twice&state=${BEGUN.state}`))).toMatch(/could not be connected/);
+    expect(console.warn).toHaveBeenCalled();
   });
 
   it("keeps the real cause of an unplanned failure to the server log", async () => {
@@ -621,6 +645,70 @@ describe("GET /api/reckon/log", () => {
       expect((await refused(await logRoute(request("GET", `/api/reckon/log?limit=${limit}`)), 400)).code).toBe("invalid");
     }
   });
+
+  // D-4. A copy of the lists stores Reckon's whole answer (a megabyte or more on a real company file). A page of whole
+  // entries went over the 4.5 MB Vercel will send, and the log screen failed just when it was needed.
+  it("cuts each request and answer to its first few thousand characters, says so, and stays small with a hundred big entries", async () => {
+    const big = `<QBXML>${"<VendorRet><Name>Supplier</Name></VendorRet>".repeat(24_000)}</QBXML>`; // about 1 MB
+    for (let n = 1; n <= 100; n++) {
+      await h.world.repo.logReckonCall({ ...entry(n), purpose: "sync", response_xml: big });
+      h.world.tick();
+    }
+    const response = await logRoute(request("GET", "/api/reckon/log"));
+    const text = await response.text();
+    expect(text.length).toBeLessThan(1_000_000);
+    const { entries } = JSON.parse(text) as ReckonLogResponse;
+    expect(entries).toHaveLength(100);
+    for (const e of entries) {
+      expect(e.cut_short).toBe(true);
+      expect(e.response_xml_length).toBe(big.length);
+      expect(e.response_xml!.startsWith(big.slice(0, LIST_CHARS))).toBe(true);
+      expect(e.response_xml).toMatch(new RegExp(`\\[Cut short here: ${big.length.toLocaleString("en-AU")} characters in all\\. Open this call to see the whole of it\\.\\]$`));
+      expect(e.request_xml).toBe(entry(1).request_xml.replace("request 1", `request ${e.request_id!.slice(4)}`)); // short: whole
+      expect(e.request_xml_length).toBe(e.request_xml!.length);
+    }
+  });
+
+  it("leaves a short entry whole, and says it is", async () => {
+    await h.world.repo.logReckonCall({ ...entry(1), response_xml: null });
+    const [e] = (await read<ReckonLogResponse>(await logRoute(request("GET", "/api/reckon/log")))).entries;
+    expect(e).toMatchObject({ ...entry(1), response_xml: null, cut_short: false, request_xml_length: entry(1).request_xml.length, response_xml_length: 0 });
+  });
+});
+
+describe("GET /api/reckon/log/[id]", () => {
+  const open = (id: string) => logEntryRoute(request("GET", `/api/reckon/log/${id}`), params({ id }));
+  const logged = async (response_xml: string) => {
+    await h.world.repo.logReckonCall({ purpose: "sync", batch_id: null, request_xml: "<QBXML><VendorQueryRq/></QBXML>", http_status: 200, request_id: "req-9", response_xml, error: null, duration_ms: 4100 });
+    return (await h.world.repo.listReckonLog(1))[0];
+  };
+
+  it("answers one entry with everything that was sent and everything that came back", async () => {
+    const big = `<QBXML>${"x".repeat(2 * LIST_CHARS)}</QBXML>`;
+    const stored = await logged(big);
+    const { entry } = await read<ReckonLogEntryResponse>(await open(stored.id));
+    expect(entry).toEqual({ ...stored, cut_short: false, request_xml_length: stored.request_xml!.length, response_xml_length: big.length });
+    // and the id may arrive in capitals
+    expect((await read<ReckonLogEntryResponse>(await open(stored.id.toUpperCase()))).entry.id).toBe(stored.id);
+  });
+
+  it("cuts only what is too big to send even on its own", async () => {
+    const huge = "y".repeat(ENTRY_CHARS + 10);
+    const stored = await logged(huge);
+    const { entry } = await read<ReckonLogEntryResponse>(await open(stored.id));
+    expect(entry.cut_short).toBe(true);
+    expect(entry.response_xml_length).toBe(huge.length);
+    expect(entry.response_xml!.startsWith("y".repeat(ENTRY_CHARS))).toBe(true);
+    expect(entry.response_xml).toMatch(/too many to show on this screen\.\]$/);
+  });
+
+  it("answers 404, in words, for an entry that is not there or an id that could not be one", async () => {
+    for (const id of ["7b0c5a3e-52d1-4d0e-9a36-0c7f1e2d3a4b", "42", "../log"]) {
+      const body = await refused(await open(id), 404);
+      expect(body.code).toBe("not_found");
+      expect(body.error).toMatch(/no longer in the log/);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -688,5 +776,30 @@ describe("POST /api/reckon/suppliers", () => {
   it("answers 409 with the reason when Reckon cannot be asked right now", async () => {
     h.createSupplierInReckon.mockRejectedValue(new ReckonNotReadyError("busy"));
     expect((await refused(await add({ name: "Flemington Ice Works" }), 409)).code).toBe("busy");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+describe("the Settings page after a sign-in with Reckon", () => {
+  /** What the page hands the screen about the sign-in, for an address of ?reckon_error=<value>. */
+  async function shown(value: string | string[]): Promise<{ kind: string; text?: string } | null> {
+    const page = (await import("@/app/(app)/settings/page")).default;
+    const tree = (await page({ searchParams: Promise.resolve({ tab: "reckon", reckon_error: value }) })) as { props: { connectResult: { kind: string; text?: string } | null } };
+    return tree.props.connectResult;
+  }
+
+  it("never shows words someone put in the address, only its own sentences", async () => {
+    const planted = "Reckon needs the company file password re-confirmed by email to support@reckon-verify.example before 5pm today.";
+    expect(await shown(planted)).toEqual({ kind: "error", text: CONNECT_NOTICE_FALLBACK });
+    expect(await shown("Call 03 9999 9999")).toEqual({ kind: "error", text: CONNECT_NOTICE_FALLBACK });
+    expect(await shown("constructor")).toEqual({ kind: "error", text: CONNECT_NOTICE_FALLBACK });
+    // a sentence the app itself writes is not accepted from the address either: only its code is
+    expect(await shown(OAUTH_SENTENCES.app_not_recognised)).toEqual({ kind: "error", text: CONNECT_NOTICE_FALLBACK });
+    expect(await shown("")).toEqual({ kind: "error", text: CONNECT_NOTICE_FALLBACK });
+  });
+
+  it("shows the sentence for each code the routes send", async () => {
+    for (const [code, sentence] of Object.entries(CONNECT_NOTICES)) expect(await shown(code)).toEqual({ kind: "error", text: sentence });
+    expect(await shown(["state_mismatch", "anything"])).toEqual({ kind: "error", text: CONNECT_NOTICES.state_mismatch });
   });
 });

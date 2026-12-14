@@ -7,11 +7,14 @@
  */
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const h = vi.hoisted(() => ({ user: null as { id: string } | null }));
+const h = vi.hoisted(() => ({ user: null as { id: string } | null, made: [] as Array<{ url: string; key: string }> }));
 vi.mock("@supabase/ssr", () => ({
-  createServerClient: () => ({ auth: { getUser: async () => ({ data: { user: h.user }, error: null }) } }),
+  createServerClient: (url: string, key: string) => {
+    h.made.push({ url, key });
+    return { auth: { getUser: async () => ({ data: { user: h.user }, error: null }) } };
+  },
 }));
 
 import { NextRequest } from "next/server";
@@ -49,10 +52,18 @@ async function visit(pathname: string, method = "GET"): Promise<{ status: number
 }
 
 /** What may be opened without signing in, and nothing else. */
-const OPEN = ["/api/allowlist", "/api/cron", "/auth/callback", "/auth/signout", "/login"];
+const OPEN = ["/api/cron", "/auth/callback", "/auth/signout", "/login"];
 
 beforeEach(() => {
   h.user = null;
+  h.made = [];
+  // D-2: the middleware reads its settings through lib/supabase/keys, which refuses to run without them
+  vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://project.supabase.test");
+  vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "sb_publishable_middleware-test");
+  vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("the middleware", () => {
@@ -105,10 +116,19 @@ describe("the middleware", () => {
       expect(matched(sneaky), sneaky).toBe(true);
       expect(new URL((await visit(sneaky)).location!).pathname).toBe("/login");
     }
-    for (const lookalike of ["/login-as-admin", "/api/cronjobs", "/api/allowlists", "/auth/callbacks", "/not-staff", "/api", "/auth"]) {
+    for (const lookalike of ["/login-as-admin", "/api/cronjobs", "/api/allowlist", "/auth/callbacks", "/not-staff", "/api", "/auth"]) {
       expect(isPublicPath(lookalike), lookalike).toBe(false);
       expect(new URL((await visit(lookalike)).location!).pathname).toBe("/login");
     }
+  });
+
+  it("talks to Supabase with the publishable key, or the old anon key when only that is set (D-2)", async () => {
+    await visit("/");
+    expect(h.made).toEqual([{ url: "https://project.supabase.test", key: "sb_publishable_middleware-test" }]);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "");
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.c2ln");
+    await visit("/");
+    expect(h.made[1].key).toBe("eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.c2ln");
   });
 
   it("does not run for the app's own static files, which hold nothing private", () => {

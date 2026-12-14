@@ -71,6 +71,7 @@ import {
   checkedLineRule,
   checkedLines,
   checkedLock,
+  checkedTimestamp,
   checkedLockSeconds,
   checkedLogEntry,
   checkedNewAttempt,
@@ -679,6 +680,21 @@ export function createSupabaseRepo(client: SupabaseClient): Repo {
         pageNumber(limit, 100, "limit"),
       );
       return rows.map(toLogEntry);
+    },
+
+    async getReckonLogEntry(id) {
+      if (!isUuid(id)) return null;
+      const what = "Could not read the Reckon log entry";
+      const { data, error } = await db.from("reckon_log").select("*").eq("id", id).maybeSingle();
+      if (error) fail(what, error);
+      return data ? toLogEntry(asRow(data, what)) : null;
+    },
+
+    async deleteReckonLogBefore(before) {
+      const cutoff = checkedTimestamp(before, "before");
+      const { count, error } = await db.from("reckon_log").delete({ count: "exact" }).lt("created_at", cutoff);
+      if (error) fail("Could not clear old entries from the Reckon log", error);
+      return count ?? 0;
     },
 
     // --- reference data copied from Reckon --------------------------------------------------------------------------

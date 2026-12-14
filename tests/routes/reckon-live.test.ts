@@ -48,6 +48,7 @@ import { PUT as connectionRoute } from "@/app/api/reckon/connection/route";
 import { POST as disconnectRoute } from "@/app/api/reckon/disconnect/route";
 import { GET as filesRoute } from "@/app/api/reckon/files/route";
 import { GET as logRoute } from "@/app/api/reckon/log/route";
+import { connectNoticeText } from "@/app/api/reckon/connectNotices";
 import { OAUTH_COOKIE } from "@/app/api/reckon/oauthCookie";
 import { POST as postRoute } from "@/app/api/reckon/post/route";
 import { GET as statusRoute } from "@/app/api/reckon/status/route";
@@ -252,12 +253,12 @@ describe("connecting to Reckon through the routes", () => {
     const forged = new URL(back);
     forged.searchParams.set("state", "state-from-someone-else");
     const refusedSignIn = await finishSignIn(forged.search, cookie);
-    expect(new URL(refusedSignIn.headers.get("location")!).searchParams.get("reckon_error")).toMatch(/did not match the sign-in this browser started/);
+    expect(connectNoticeText(new URL(refusedSignIn.headers.get("location")!).searchParams.get("reckon_error"))).toMatch(/did not match the sign-in this browser started/);
 
     // a cookie from one sign-in does not let another sign-in's answer through either
     const second = await startSignIn();
     const crossed = await finishSignIn(second.back.search, cookie);
-    expect(new URL(crossed.headers.get("location")!).searchParams.get("reckon_error")).toMatch(/did not match/);
+    expect(connectNoticeText(new URL(crossed.headers.get("location")!).searchParams.get("reckon_error"))).toMatch(/did not match/);
 
     expect(tokenSwaps()).toBe(0);
     expect((await repo.getConnection()).refresh_token_enc).toBeNull();
@@ -268,7 +269,7 @@ describe("connecting to Reckon through the routes", () => {
     await finishSignIn(back.search, cookie);
     await disconnectRoute(request("POST", "/api/reckon/disconnect"));
     const again = await finishSignIn(back.search, cookie); // the browser's Back button, or a replayed link
-    const sentence = new URL(again.headers.get("location")!).searchParams.get("reckon_error") ?? "";
+    const sentence = connectNoticeText(new URL(again.headers.get("location")!).searchParams.get("reckon_error"));
     expect(sentence).toMatch(/^[A-Z][\s\S]*\.$/);
     expect(sentence).not.toMatch(/invalid_grant|\b400\b/);
     expect((await repo.getConnection()).refresh_token_enc).toBeNull();

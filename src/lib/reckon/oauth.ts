@@ -55,6 +55,26 @@ const SERVICE_TROUBLE_MESSAGE = "Reckon's sign-in service is having trouble righ
 const UNREACHABLE_MESSAGE = "Couldn't reach Reckon's sign-in service. Check the internet connection and try again in a few minutes.";
 const TOO_SLOW_MESSAGE = "Reckon's sign-in service took too long to answer. Try again in a few minutes.";
 const UNREADABLE_MESSAGE = "Reckon's sign-in service sent back an answer we couldn't read. Try again in a few minutes.";
+const NO_CODE_MESSAGE = "Reckon didn't send back a sign-in code. Go to Settings and connect to Reckon again.";
+const REFUSED_MESSAGE =
+  "Reckon's sign-in service refused the request. Try again in a few minutes; if it keeps happening, let whoever looks after the app know.";
+
+/**
+ * Every sentence a ReckonAuthError from this module can carry, by a short name. After a sign-in with Reckon the
+ * browser goes back to Settings with the name only (app/api/reckon/connectNotices), never the sentence itself, so
+ * nobody can put words of their own on that page by sending an admin a link.
+ */
+export const OAUTH_SENTENCES = {
+  reconnect: RECONNECT_MESSAGE,
+  sign_in_refused: SIGN_IN_REFUSED_MESSAGE,
+  app_not_recognised: APP_NOT_RECOGNISED_MESSAGE,
+  service_trouble: SERVICE_TROUBLE_MESSAGE,
+  unreachable: UNREACHABLE_MESSAGE,
+  too_slow: TOO_SLOW_MESSAGE,
+  unreadable: UNREADABLE_MESSAGE,
+  no_code: NO_CODE_MESSAGE,
+  refused: REFUSED_MESSAGE,
+} as const;
 
 /**
  * A fresh PKCE verifier and its S256 challenge (RFC 7636). Keep the verifier on the server (for example in an
@@ -102,7 +122,7 @@ export function buildAuthorizeUrl(cfg: ReckonConfig, p: { state: string; codeCha
 
 /** Swaps the code Reckon sent to the callback address for an access token and a refresh token. */
 export async function exchangeCode(cfg: ReckonConfig, p: { code: string; codeVerifier: string }, opts: OAuthCallOptions = {}): Promise<TokenSet> {
-  if (!p.code) throw new ReckonAuthError("Reckon didn't send back a sign-in code. Go to Settings and connect to Reckon again.", true, "no code");
+  if (!p.code) throw new ReckonAuthError(NO_CODE_MESSAGE, true, "no code");
   if (!p.codeVerifier) throw new ReckonAuthError(SIGN_IN_REFUSED_MESSAGE, true, "no PKCE verifier for this sign-in");
   const startedAt = (opts.now?.() ?? new Date()).getTime();
   const json = await requestTokens(
@@ -195,11 +215,7 @@ async function requestTokens(
   // refresh token may still be good, so this is not a reconnect.
   if (error === "invalid_client" || error === "unauthorized_client" || status === 401) throw new ReckonAuthError(APP_NOT_RECOGNISED_MESSAGE, false, detail);
   if (status >= 500) throw new ReckonAuthError(SERVICE_TROUBLE_MESSAGE, false, detail);
-  throw new ReckonAuthError(
-    "Reckon's sign-in service refused the request. Try again in a few minutes; if it keeps happening, let whoever looks after the app know.",
-    false,
-    detail,
-  );
+  throw new ReckonAuthError(REFUSED_MESSAGE, false, detail);
 }
 
 function toTokenSet(json: Record<string, unknown>, startedAtMs: number, refreshTokenInUse: string | null): TokenSet {

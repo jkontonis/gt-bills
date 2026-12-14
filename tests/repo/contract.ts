@@ -54,7 +54,7 @@ const ATTEMPT_KEYS = [
 const LOG_KEYS = ["batch_id", "created_at", "duration_ms", "error", "http_status", "id", "purpose", "request_id", "request_xml", "response_xml"];
 const CONNECTION_KEYS = [
   "access_token_enc", "access_token_expires_at", "company_name", "connected_at", "connected_by", "consecutive_errors", "file_password_enc",
-  "file_path", "file_username", "id", "last_error", "last_sync_at", "last_sync_error", "paused_until", "pending_request_id",
+  "file_path", "file_username", "id", "last_error", "last_sync_at", "last_sync_error", "last_sync_job_at", "paused_until", "pending_request_id",
   "pending_request_purpose", "pending_request_started_at", "refresh_token_enc", "refresh_token_obtained_at", "updated_at",
 ];
 const ALL_STATUSES: BillStatus[] = ["needs_review", "approved", "posting", "posted", "post_failed", "post_unknown", "discarded"];
@@ -1598,6 +1598,38 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         await expect(repo.logReckonCall({ purpose: "gossip" as never, batch_id: null, request_xml: null, http_status: null, request_id: null, response_xml: null, error: null, duration_ms: null })).rejects.toBeInstanceOf(RepoInputError);
         expect(await repo.listReckonLog()).toHaveLength(3);
       });
+
+      it("hands back one log entry in full by its id", async () => {
+        const xml = `<QBXML>${"<ItemRet/>".repeat(2000)}🐔</QBXML>`;
+        await repo.logReckonCall({ purpose: "sync", batch_id: null, request_xml: "<QBXML/>", http_status: 202, request_id: "req-9", response_xml: xml, error: null, duration_ms: 40 });
+        const [listed] = await repo.listReckonLog();
+        const one = await repo.getReckonLogEntry(listed.id);
+        expect(one).toEqual(listed);
+        expect(one?.response_xml).toBe(xml);
+        expect(await repo.getReckonLogEntry(listed.id.toUpperCase())).toEqual(listed);
+        expect(await repo.getReckonLogEntry(MISSING)).toBeNull();
+        expect(await repo.getReckonLogEntry("not-an-id")).toBeNull();
+        expect(await repo.getReckonLogEntry("")).toBeNull();
+      });
+
+      it("clears log entries older than a cut-off, and only those", async () => {
+        expect(await repo.deleteReckonLogBefore("2099-01-01T00:00:00Z")).toBe(0);
+        await repo.logReckonCall({ purpose: "poll", batch_id: null, request_xml: null, http_status: 200, request_id: "req-1", response_xml: null, error: null, duration_ms: 5 });
+        await repo.logReckonCall({ purpose: "sync", batch_id: null, request_xml: null, http_status: 200, request_id: "req-2", response_xml: null, error: null, duration_ms: 5 });
+        const [newest, oldest] = await repo.listReckonLog();
+
+        // a cut-off before every entry clears nothing; an entry made exactly at the cut-off is kept
+        expect(await repo.deleteReckonLogBefore("2000-01-01T00:00:00Z")).toBe(0);
+        expect(await repo.deleteReckonLogBefore(oldest.created_at)).toBe(0);
+        expect(await repo.listReckonLog()).toHaveLength(2);
+
+        expect(await repo.deleteReckonLogBefore(new Date(moment(newest.created_at) + 60_000).toISOString())).toBe(2);
+        expect(await repo.listReckonLog()).toEqual([]);
+
+        for (const bad of ["six months ago", "", "2026-12-14 13:00"]) {
+          await expect(repo.deleteReckonLogBefore(bad)).rejects.toBeInstanceOf(RepoInputError);
+        }
+      });
     });
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -1912,6 +1944,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
           company_name: null,
           last_sync_at: null,
           last_sync_error: null,
+          last_sync_job_at: null,
           pending_request_id: null,
           pending_request_purpose: null,
           pending_request_started_at: null,
@@ -1953,6 +1986,13 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
 
         expect(await repo.saveConnection({})).toEqual(cleared);
         expect(await repo.saveConnection({ file_username: undefined })).toEqual(cleared);
+        expect(cleared.last_sync_job_at).toBeNull();
+
+        // when the daily scheduled job last arrived, kept apart from when the lists were last copied
+        const arrived = await repo.saveConnection({ last_sync_job_at: "2026-12-14T06:05:01+11:00" });
+        expect(moment(arrived.last_sync_job_at)).toBe(Date.parse("2026-12-13T19:05:01Z"));
+        expect(moment(arrived.last_sync_at)).toBe(Date.parse("2026-12-14T02:30:00Z"));
+        expect((await repo.saveConnection({ last_sync_job_at: null })).last_sync_job_at).toBeNull();
         // the row's id and the timestamp the database keeps are not the caller's to set
         const stray = await repo.saveConnection({ id: 2, updated_at: "2001-01-01T00:00:00Z", company_name: "Renamed Pty Ltd" } as never);
         expect(stray).toMatchObject({ id: 1, company_name: "Renamed Pty Ltd" });
@@ -1983,6 +2023,7 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
           { pending_request_purpose: "gossip" },
           { paused_until: "in ten minutes" },
           { connected_at: "2026-12-14 13:00" },
+          { last_sync_job_at: "this morning" },
           { connected_by: "not-an-id" },
           { file_path: 7 },
         ];

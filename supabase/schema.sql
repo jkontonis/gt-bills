@@ -75,24 +75,33 @@ drop trigger if exists auth_user_gate on auth.users;
 create trigger auth_user_gate before insert on auth.users
   for each row execute function public.auth_user_gate();
 
+-- Only a sign-in whose email address is confirmed is linked to a staff row. The app creates every sign-in already
+-- confirmed and with no password (POST /api/staff, which also links it); an unconfirmed one can only come from a
+-- sign-up the app never asked for (a password sign-up with the public key while "Allow new users to sign up" is
+-- still on), and it must never take over a staff row. One confirmed later is linked then, on that update.
 create or replace function public.auth_user_link()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
+  if new.email_confirmed_at is null then
+    return new;
+  end if;
   update public.staff set user_id = new.id where email = lower(new.email) and user_id is null;
   return new;
 end $$;
 
 drop trigger if exists auth_user_link on auth.users;
-create trigger auth_user_link after insert on auth.users
+create trigger auth_user_link after insert or update of email_confirmed_at on auth.users
   for each row execute function public.auth_user_link();
 
--- when a staff row is added for an email that already has an auth user (e.g. the owner), link them
+-- when a staff row is added for an email that already has a confirmed sign-in (e.g. the owner), link them
 create or replace function public.staff_link_existing_user()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
   new.email := lower(trim(new.email));
   if new.user_id is null then
-    select id into new.user_id from auth.users where lower(email) = new.email limit 1;
+    select id into new.user_id from auth.users
+     where lower(email) = new.email and email_confirmed_at is not null
+     limit 1;
   end if;
   return new;
 end $$;
@@ -512,6 +521,9 @@ create table if not exists public.reckon_connection (
   company_name               text,                        -- the company name Reckon reported when the connection was last tested
   last_sync_at               timestamptz,
   last_sync_error            text,
+  -- When the scheduled weekday copy of the lists (supabase/cron.sql) last reached the app with the right secret.
+  -- Settings and the inbox warn when one that was due has not arrived.
+  last_sync_job_at           timestamptz,
   -- A request other than a bill send that Reckon is still working on. Nothing else may be sent to Reckon until its
   -- answer has been collected; the purpose says what to do with the answer.
   pending_request_id         text,
@@ -528,6 +540,7 @@ alter table public.reckon_connection add column if not exists company_name      
 alter table public.reckon_connection add column if not exists pending_request_id         text;
 alter table public.reckon_connection add column if not exists pending_request_purpose    text;
 alter table public.reckon_connection add column if not exists pending_request_started_at timestamptz;
+alter table public.reckon_connection add column if not exists last_sync_job_at           timestamptz;
 
 alter table public.reckon_connection drop constraint if exists reckon_connection_single_row;
 alter table public.reckon_connection add constraint reckon_connection_single_row check (id = 1);

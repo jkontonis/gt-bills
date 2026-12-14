@@ -8,12 +8,13 @@
  *
  *   import { createMemoryRepo } from "@/lib/repo/memory";
  */
+import { missingSupabaseSettings } from "@/lib/supabase/keys";
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { createSupabaseRepo } from "./supabase";
 import type { Repo } from "./types";
 
 /**
- * The Repo on the real database, using the service-role key. Server only. It bypasses row-level security, so the
+ * The Repo on the real database, using the secret (service-role) key. Server only. It bypasses row-level security, so the
  * caller must already have checked the signed-in staff member (currentStaff in lib/supabase/server).
  */
 export function serverRepo(): Repo {
@@ -21,7 +22,7 @@ export function serverRepo(): Repo {
     throw new Error("serverRepo() was called in the browser. It holds the service-role key and only ever runs on the server.");
   }
   // Said here by name, because supabase-js would only say "supabaseUrl is required" (the values are never printed).
-  const missing = ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"].filter((name) => !process.env[name]);
+  const missing = missingSupabaseSettings();
   if (missing.length) {
     throw new Error(`The server cannot reach the database: ${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} not set.`);
   }

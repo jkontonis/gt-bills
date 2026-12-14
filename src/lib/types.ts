@@ -228,6 +228,18 @@ export interface PostAttempt {
 }
 
 /** Raw request/response log, admin only. Never contains the company-file password or tokens. */
+/**
+ * A Reckon log entry as a screen gets it: request_xml and response_xml may be only the start of what was recorded
+ * (the list sends the first few thousand characters of each; GET /api/reckon/log/[id] sends one entry in full).
+ */
+export interface ReckonLogEntryShown extends ReckonLogEntry {
+  /** True when request_xml or response_xml here stops short of what was recorded. */
+  cut_short: boolean;
+  /** How many characters were recorded, whether or not all of them are here. */
+  request_xml_length: number;
+  response_xml_length: number;
+}
+
 export interface ReckonLogEntry {
   id: string;
   purpose: "post" | "duplicate_check" | "reconcile" | "sync" | "test" | "poll";
@@ -375,6 +387,12 @@ export interface ReckonConnection {
   last_sync_at: string | null;
   last_sync_error: string | null;
   /**
+   * When the scheduled 6:05 am weekday copy of the lists (supabase/cron.sql, POST /api/cron {job: "sync"}) last
+   * reached the app with the right secret, whatever became of the copy itself. Recorded so that a scheduled job that
+   * has stopped arriving (a wrong secret or address in cron.sql) can be noticed.
+   */
+  last_sync_job_at: string | null;
+  /**
    * A request other than a bill send that Reckon is still working on (HTTP 202). Nothing else may be sent to Reckon
    * until it has been collected; `pending_request_purpose` says what to do with the answer.
    */
@@ -398,6 +416,13 @@ export interface ReckonConnectionStatus {
   last_sync_at: string | null;
   last_sync_error: string | null;
   sync_in_progress: boolean;
+  /** When the scheduled weekday copy of the lists last arrived (see ReckonConnection.last_sync_job_at). */
+  last_sync_job_at: string | null;
+  /**
+   * The scheduled weekday 6:05 am copy of the lists that should have arrived by now and did not: the time it was
+   * due. null when the latest one arrived, or when it is not yet worth a warning (see lib/reckon/schedule).
+   */
+  sync_job_missed_at: string | null;
   paused_until: string | null;
   last_error: string | null;
   refresh_token_obtained_at: string | null;

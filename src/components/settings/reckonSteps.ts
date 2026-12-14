@@ -102,36 +102,3 @@ export function describeCounts(counts: NonNullable<SyncResponse["counts"]>): str
   ];
   return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
-
-/** What standard sign-in refusals mean, for when the address carries a short code and not a sentence. */
-const CONNECT_ERRORS: Record<string, string> = {
-  access_denied: "The sign-in at Reckon was cancelled, so nothing was connected. Press Connect to Reckon to try again.",
-  cancelled: "The sign-in at Reckon was cancelled, so nothing was connected. Press Connect to Reckon to try again.",
-  state: "The sign-in took too long or was started in another window, so it was not accepted. Press Connect to Reckon and finish signing in within a few minutes.",
-  state_mismatch: "The sign-in took too long or was started in another window, so it was not accepted. Press Connect to Reckon and finish signing in within a few minutes.",
-  invalid_state: "The sign-in took too long or was started in another window, so it was not accepted. Press Connect to Reckon and finish signing in within a few minutes.",
-  expired: "The sign-in took too long, so it was not accepted. Press Connect to Reckon and finish signing in within a few minutes.",
-  invalid_grant: "Reckon did not accept the sign-in (it may have taken too long or been used already). Press Connect to Reckon to try again.",
-  server_error: "Reckon's sign-in service is having trouble right now. Try again in a few minutes.",
-  temporarily_unavailable: "Reckon's sign-in service is having trouble right now. Try again in a few minutes.",
-  not_configured: "The app is missing its Reckon keys, so it could not connect. They are added in the hosting settings (step 1).",
-  forbidden: "Only an admin can connect the app to Reckon.",
-  not_admin: "Only an admin can connect the app to Reckon.",
-};
-
-const CONNECT_ERROR_FALLBACK = "Reckon was not connected. Press Connect to Reckon to try again. If it keeps failing, the Reckon log tab shows what Reckon answered.";
-
-/**
- * The sentence to show for `?reckon_error=...` after Reckon sends the admin back. The server normally puts a complete
- * sentence there, which is shown as it is; a bare code is put into words, and anything unrecognised gets a general
- * message (a code is never shown).
- */
-export function describeConnectError(value: string | null | undefined): string {
-  const text = (value ?? "").replace(/\s+/g, " ").trim();
-  if (!text) return CONNECT_ERROR_FALLBACK;
-  const known = CONNECT_ERRORS[text.toLowerCase()];
-  if (known) return known;
-  // a sentence has spaces in it; a code does not
-  if (text.includes(" ") && text.length >= 12) return text.slice(0, 400);
-  return CONNECT_ERROR_FALLBACK;
-}

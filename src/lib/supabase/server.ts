@@ -1,14 +1,15 @@
 import { createServerClient } from "@supabase/ssr";
 import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
+import { publishableKey, secretKey, supabaseUrl } from "./keys";
 import { whoIsThis, type Who } from "./who";
 
 /** Session-bound client for server components and route handlers (respects RLS). */
 export async function supabaseServer() {
   const cookieStore = await cookies();
   return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    supabaseUrl(),
+    publishableKey(),
     {
       cookies: {
         getAll() {
@@ -26,9 +27,12 @@ export async function supabaseServer() {
   );
 }
 
-/** Service-role client: bypasses RLS. Server only. Use sparingly (allow-list check, document reading). */
+/**
+ * Client with the secret key: bypasses RLS. Server only. Use sparingly (allow-list check, document reading).
+ * (A secret key is refused by Supabase when the request looks like it came from a browser; this one never does.)
+ */
 export function supabaseAdmin() {
-  return createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
+  return createClient(supabaseUrl(), secretKey(), {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }

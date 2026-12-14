@@ -6,8 +6,8 @@ import Banner from "@/components/ui/Banner";
 import EmptyState from "@/components/ui/EmptyState";
 import Spinner from "@/components/ui/Spinner";
 import { api, apiErrorMessage, isAbortError } from "@/lib/api/client";
-import type { ReckonLogResponse } from "@/lib/api/types";
-import type { ReckonLogEntry } from "@/lib/types";
+import type { ReckonLogEntryResponse, ReckonLogResponse } from "@/lib/api/types";
+import type { ReckonLogEntry, ReckonLogEntryShown } from "@/lib/types";
 import { count, formatDuration, formatWhen } from "./when";
 
 /** What each call to Reckon was for, in words. */
@@ -34,6 +34,9 @@ function resultOf(e: ReckonLogEntry): Result {
 
 const TONE_COLOUR: Record<Result["tone"], string> = { ok: "var(--ok)", wait: "var(--warn)", bad: "var(--danger)" };
 
+/** The whole of one long call, fetched when its row is opened. */
+type Full = { state: "loading" } | { state: "done"; entry: ReckonLogEntryShown } | { state: "failed"; text: string };
+
 /**
  * Settings, "Reckon log": every call the app has made to Reckon, newest first (GET /api/reckon/log), for sorting out
  * a problem with Reckon support. Each row says when, what the call was for, how it ended and how long it took;
@@ -41,12 +44,18 @@ const TONE_COLOUR: Record<Result["tone"], string> = { ok: "var(--ok)", wait: "va
  *
  * The list is fetched when the tab opens and again with Refresh. It never contains the company-file password or the
  * sign-in tokens (the server leaves them out before anything is logged).
+ *
+ * To keep the page small, the list carries only the start of what was sent and what came back (a copy of the lists
+ * can bring back megabytes). Opening a row that was cut short fetches that one call in full
+ * (GET /api/reckon/log/[id]); until it arrives the start is shown and the copy buttons wait, so what is copied for
+ * Reckon support is the whole of it. Calls older than six months are cleared out by the daily copy of the lists.
  */
 export default function ReckonLogTab() {
-  const [entries, setEntries] = useState<ReckonLogEntry[] | null>(null);
+  const [entries, setEntries] = useState<ReckonLogEntryShown[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [full, setFull] = useState<ReadonlyMap<string, Full>>(new Map());
   const mounted = useRef(true);
   const fetchNo = useRef(0);
 
@@ -76,12 +85,27 @@ export default function ReckonLogTab() {
     };
   }, [load]);
 
-  const toggle = (id: string) => setOpen((was) => {
-    const next = new Set(was);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    return next;
-  });
+  const fetchFull = useCallback(async (id: string) => {
+    setFull((was) => new Map(was).set(id, { state: "loading" }));
+    try {
+      const res = await api<ReckonLogEntryResponse>(`/api/reckon/log/${encodeURIComponent(id)}`);
+      if (mounted.current) setFull((was) => new Map(was).set(id, { state: "done", entry: res.entry }));
+    } catch (e) {
+      if (mounted.current) setFull((was) => new Map(was).set(id, { state: "failed", text: apiErrorMessage(e, "The whole of this call could not be fetched. Try again.") }));
+    }
+  }, []);
+
+  const toggle = (e: ReckonLogEntryShown) => {
+    const opening = !open.has(e.id);
+    setOpen((was) => {
+      const next = new Set(was);
+      if (next.has(e.id)) next.delete(e.id);
+      else next.add(e.id);
+      return next;
+    });
+    const got = full.get(e.id)?.state;
+    if (opening && e.cut_short && got !== "done" && got !== "loading") void fetchFull(e.id);
+  };
 
   const refresh = (
     <button type="button" className="btn btn-sm" onClick={() => void load()} disabled={loading} aria-busy={loading || undefined}>
@@ -93,7 +117,7 @@ export default function ReckonLogTab() {
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <p className="text-sm text-muted flex-1 min-w-[16rem] max-w-3xl">
-          Every call the app has made to Reckon, newest first. If Reckon support asks what was sent, open the row and copy it for them. Passwords and sign-in keys are never recorded here.
+          Every call the app has made to Reckon in the last six months, newest first. If Reckon support asks what was sent, open the row and copy it for them. Passwords and sign-in keys are never recorded here.
         </p>
         {entries !== null && <span className="text-sm text-ink-2 num" role="status" aria-live="polite">{entries.length === 0 ? "" : `Showing the latest ${count(entries.length, "call")}`}</span>}
         {refresh}
@@ -129,14 +153,17 @@ export default function ReckonLogTab() {
                 const isOpen = open.has(e.id);
                 const result = resultOf(e);
                 const detailId = `log-${e.id}`;
+                const got = full.get(e.id);
+                const whole = got?.state === "done" ? got.entry : e;
+                const fetching = e.cut_short && got?.state !== "done" && got?.state !== "failed";
                 return (
                   <Fragment key={e.id}>
-                    <tr className="cursor-pointer" onClick={() => toggle(e.id)}>
+                    <tr className="cursor-pointer" onClick={() => toggle(e)}>
                       <td className="w-10 pr-0">
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm px-1.5"
-                          onClick={(ev) => { ev.stopPropagation(); toggle(e.id); }}
+                          onClick={(ev) => { ev.stopPropagation(); toggle(e); }}
                           aria-expanded={isOpen}
                           aria-controls={detailId}
                           aria-label={`${isOpen ? "Hide" : "Show"} what was sent and what came back, ${formatWhen(e.created_at, { seconds: true })}`}
@@ -163,9 +190,26 @@ export default function ReckonLogTab() {
                               <div className="flex gap-1.5"><dt>Answer code:</dt><dd className="font-mono text-ink-2">{e.http_status ?? "none"}</dd></div>
                               {e.batch_id && <div className="flex gap-1.5"><dt>Batch:</dt><dd className="font-mono text-ink-2 break-all">{e.batch_id}</dd></div>}
                             </dl>
+                            {fetching && (
+                              <p className="text-xs text-muted inline-flex items-center gap-2" role="status" aria-live="polite">
+                                <Spinner size={12} /> This call is long, so only the start is shown below. Fetching the whole of it…
+                              </p>
+                            )}
+                            {got?.state === "failed" && (
+                              <Banner
+                                kind="warn"
+                                title="Only the start of this call is shown"
+                                action={<button type="button" className="btn btn-sm" onClick={() => void fetchFull(e.id)}><RotateCw size={14} aria-hidden="true" /> Try again</button>}
+                              >
+                                {got.text}
+                              </Banner>
+                            )}
+                            {got?.state === "done" && got.entry.cut_short && (
+                              <p className="text-xs text-muted">This call is too long to show in full on this screen, so the end of it has been left off.</p>
+                            )}
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                              <RawBox title="What was sent" text={e.request_xml} empty="Nothing was recorded for this call." />
-                              <RawBox title="What came back" text={e.response_xml} empty="Nothing came back." />
+                              <RawBox title="What was sent" text={whole.request_xml} empty="Nothing was recorded for this call." waiting={fetching} />
+                              <RawBox title="What came back" text={whole.response_xml} empty="Nothing came back." waiting={fetching} />
                             </div>
                           </div>
                         </td>
@@ -182,8 +226,8 @@ export default function ReckonLogTab() {
   );
 }
 
-/** One of the two scrollable boxes in an open row, with a button that copies its text. */
-function RawBox({ title, text, empty }: { title: string; text: string | null; empty: string }) {
+/** One of the two scrollable boxes in an open row, with a button that copies its text (once the whole of it is here). */
+function RawBox({ title, text, empty, waiting = false }: { title: string; text: string | null; empty: string; waiting?: boolean }) {
   const [copied, setCopied] = useState<"yes" | "failed" | null>(null);
   const timer = useRef<number | null>(null);
   useEffect(() => () => { if (timer.current !== null) window.clearTimeout(timer.current); }, []);
@@ -207,7 +251,7 @@ function RawBox({ title, text, empty }: { title: string; text: string | null; em
       <div className="relative flex items-center justify-between gap-2 mb-1">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">{title}</h3>
         {text && (
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()} aria-label={`Copy ${title.toLowerCase()}`}>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copy()} disabled={waiting} aria-label={`Copy ${title.toLowerCase()}`}>
             {copied === "yes" ? <Check size={14} className="text-ok" aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
             {copied === "yes" ? "Copied" : copied === "failed" ? "Could not copy: select the text instead" : "Copy"}
           </button>

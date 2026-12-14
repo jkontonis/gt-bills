@@ -160,9 +160,10 @@ begin
     (gt_test.staff_admin(), 'admin@gt.test', 'Ada Admin', 'admin'),
     (gt_test.staff_user(),  'user@gt.test',  'Una User',  'user');
   insert into public.staff (email, full_name) values ('gone@gt.test', 'Ian Inactive'), ('outsider@gt.test', 'Olly Outsider');
-  insert into auth.users (id, email) values
-    (gt_test.uid_admin(), 'admin@gt.test'), (gt_test.uid_user(), 'user@gt.test'),
-    (gt_test.uid_inactive(), 'gone@gt.test'), (gt_test.uid_outsider(), 'outsider@gt.test');
+  -- (sign-ins as the app makes them: confirmed when created, so the trigger links each to its staff row)
+  insert into auth.users (id, email, email_confirmed_at) values
+    (gt_test.uid_admin(), 'admin@gt.test', now()), (gt_test.uid_user(), 'user@gt.test', now()),
+    (gt_test.uid_inactive(), 'gone@gt.test', now()), (gt_test.uid_outsider(), 'outsider@gt.test', now());
   update public.staff set active = false where email = 'gone@gt.test';
   delete from public.staff where email = 'outsider@gt.test';
 

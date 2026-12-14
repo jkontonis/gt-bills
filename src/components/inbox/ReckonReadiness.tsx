@@ -8,7 +8,7 @@ import Banner from "@/components/ui/Banner";
 import Spinner from "@/components/ui/Spinner";
 import { api, isAbortError } from "@/lib/api/client";
 import type { ReckonStatusResponse } from "@/lib/api/types";
-import { formatClock, formatWhen } from "./format";
+import { formatClock, formatDay, formatWhen } from "./format";
 
 /**
  * Whether bills can be sent to Reckon right now, from GET /api/reckon/status.
@@ -21,7 +21,7 @@ import { formatClock, formatWhen } from "./format";
  */
 export type Readiness =
   | { phase: "checking" }
-  | { phase: "ready" }
+  | { phase: "ready"; /** When a weekday's automatic copy of the lists was due and never came: worth knowing, not in the way. */ missedCopy?: string }
   | { phase: "unknown" }
   | { phase: "blocked"; title: string; body: string; /** Settings is where it gets fixed. */ inSettings: boolean; lastError: string | null };
 
@@ -53,7 +53,7 @@ export function judgeReadiness(s: ReckonStatusResponse, now: number): Readiness 
       lastError: s.last_error?.trim() || null,
     };
   }
-  return { phase: "ready" };
+  return s.sync_job_missed_at ? { phase: "ready", missedCopy: s.sync_job_missed_at } : { phase: "ready" };
 }
 
 /**
@@ -114,6 +114,18 @@ export function ReckonNotReady({ readiness, recheck, rechecking }: {
       {readiness.inSettings && (admin ? " You can sort this out in Settings." : " Ask an admin to sort this out in Settings.")}
       {/* what Reckon itself said is for the person who can act on it */}
       {admin && readiness.lastError && <span className="block mt-1 text-muted">The last thing Reckon said: {readiness.lastError}</span>}
+    </Banner>
+  );
+}
+
+/** Shown above the send button when the automatic morning copy of the lists from Reckon did not happen. Sending still works. */
+export function ReckonCopyMissed({ due }: { due: string }) {
+  const admin = useStaff().role === "admin";
+  return (
+    <Banner kind="warn" title="The automatic morning copy from Reckon did not happen" action={admin ? <Link href="/settings" className="btn btn-sm text-[15px] font-normal">Open Settings</Link> : undefined}>
+      The app copies suppliers, accounts and tax codes from Reckon by itself at 6:05 am each weekday, and the copy due on {formatDay(due)} did not happen.
+      Bills can still be sent, but anything added in Reckon since the last copy is not in the app yet.
+      {admin ? " Copy the lists again in Settings, and ask whoever set up the app to check its scheduled jobs." : " Ask an admin to copy the lists again in Settings."}
     </Banner>
   );
 }

@@ -33,6 +33,7 @@ The same things as npm scripts, for when the paths are hard to remember:
 
 ## Good to know
 
+- The two Supabase keys in `.env.local.example` (`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`) are tokens in the style of Supabase's legacy anon and service_role keys, because the gateway only understands those. The real project uses the new `sb_publishable_...` and `sb_secret_...` keys under the same names (see `.env.example`); the app takes either kind. An older `.env.local` with `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` still works.
 - Ports: gateway 54321 (the "Supabase URL"), Postgres 54322 (user `postgres`, password `postgres`, database `gtbills`), PostgREST 54330, fake Anthropic 54340.
 - The database, uploads and logs live outside the project (`~/.local/state/gt-bills-dev-stack`, or `/var/tmp/gt-bills-dev-stack` when run as root). Inside the project, every database write makes `npm run dev` rebuild and some requests fail. Set `DEV_STACK_DATA` to move it.
 - To rehearse failures, upload a file named `busy.pdf` (Anthropic overloaded), `refusal.pdf` or `garbled.pdf`.

@@ -235,6 +235,13 @@ function optTimestamp(v: unknown, name: string): string | null {
   return v as string;
 }
 
+/** A timestamp that has to be given, held to the same rules as optTimestamp. */
+export function checkedTimestamp(v: unknown, name: string): string {
+  const at = optTimestamp(v, name);
+  if (at === null) bad(`${name} must be an ISO timestamp with a time zone, like 2026-12-14T02:00:00Z.`);
+  return at;
+}
+
 function textList(v: unknown, name: string): string[] {
   if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) bad(`${name} must be a list of text.`);
   return (v as string[]).map((x) => storable(x, name));
@@ -774,6 +781,7 @@ export function checkedConnectionPatch(patch: ConnectionPatch): ConnectionPatch 
     company_name: optText,
     last_sync_at: optTimestamp,
     last_sync_error: optText,
+    last_sync_job_at: optTimestamp,
     pending_request_id: optText,
     pending_request_purpose: optional(PENDING_PURPOSES),
     pending_request_started_at: optTimestamp,

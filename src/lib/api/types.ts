@@ -19,7 +19,7 @@ import type {
   NewBillLine,
   PostAttempt,
   ReckonConnectionStatus,
-  ReckonLogEntry,
+  ReckonLogEntryShown,
   ReckonSupplier,
   SupplierLineRule,
   SupplierSettings,
@@ -244,9 +244,13 @@ export interface SyncResponse {
 }
 // POST /api/reckon/disconnect — forgets the tokens and company-file password. Admin only. 204.
 // POST /api/reckon/resume — clears a pause after repeated errors. Admin only. 204.
-/** GET /api/reckon/log */
+/** GET /api/reckon/log — request_xml and response_xml cut to their first few thousand characters (cut_short says so). */
 export interface ReckonLogResponse {
-  entries: ReckonLogEntry[];
+  entries: ReckonLogEntryShown[];
+}
+/** GET /api/reckon/log/[id] — one entry in full (cut only if it is too big to send at all). Admin only. */
+export interface ReckonLogEntryResponse {
+  entry: ReckonLogEntryShown;
 }
 /** POST /api/reckon/suppliers — creates a supplier in Reckon and in the local list. */
 export interface CreateSupplierBody {

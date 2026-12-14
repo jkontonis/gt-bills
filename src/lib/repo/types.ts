@@ -179,6 +179,10 @@ export interface Repo {
   listAttemptsByOutcome(outcomes: AttemptOutcome[]): Promise<PostAttempt[]>; // oldest first
   logReckonCall(entry: Omit<ReckonLogEntry, "id" | "created_at">): Promise<void>;
   listReckonLog(limit?: number): Promise<ReckonLogEntry[]>; // newest first
+  /** One entry of the Reckon log, in full; null when there is no such entry (or `id` could not be one). */
+  getReckonLogEntry(id: string): Promise<ReckonLogEntry | null>;
+  /** Deletes the Reckon log entries written before `before` (a timestamp). Answers how many went. */
+  deleteReckonLogBefore(before: string): Promise<number>;
 
   // --- reference data copied from Reckon -----------------------------------------------------------------------------
   /**

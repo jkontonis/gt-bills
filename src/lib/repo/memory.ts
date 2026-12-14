@@ -57,6 +57,7 @@ import {
   checkedLineRule,
   checkedLines,
   checkedLock,
+  checkedTimestamp,
   checkedLockSeconds,
   checkedLogEntry,
   checkedNewAttempt,
@@ -199,6 +200,7 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       company_name: null,
       last_sync_at: null,
       last_sync_error: null,
+      last_sync_job_at: null,
       pending_request_id: null,
       pending_request_purpose: null,
       pending_request_started_at: null,
@@ -515,6 +517,19 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
         .map(copy);
     },
 
+    async getReckonLogEntry(id) {
+      const found = state.reckonLog.find((e) => key(e.id) === key(id));
+      return found ? copy(found) : null;
+    },
+
+    async deleteReckonLogBefore(before) {
+      const cutoff = Date.parse(checkedTimestamp(before, "before"));
+      const kept = state.reckonLog.filter((e) => Date.parse(e.created_at) >= cutoff);
+      const removed = state.reckonLog.length - kept.length;
+      state.reckonLog = kept;
+      return removed;
+    },
+
     // --- reference data copied from Reckon --------------------------------------------------------------------------
     async syncSuppliers(rows, complete) {
       sync(state.suppliers, checkedSuppliers(rows), complete);
@@ -636,7 +651,7 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
       const p = checkedConnectionPatch(patch);
       if (Object.keys(p).length === 0) return copy(state.connection);
       const next: ReckonConnection = { ...state.connection, ...p, updated_at: now() };
-      for (const column of ["access_token_expires_at", "refresh_token_obtained_at", "connected_at", "last_sync_at", "pending_request_started_at", "paused_until"] as const) {
+      for (const column of ["access_token_expires_at", "refresh_token_obtained_at", "connected_at", "last_sync_at", "last_sync_job_at", "pending_request_started_at", "paused_until"] as const) {
         if (p[column] !== undefined) next[column] = stamp(p[column]);
       }
       state.connection = next;

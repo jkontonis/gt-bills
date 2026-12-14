@@ -5,8 +5,8 @@
  *   node tools/dev-stack/mint-session.mjs                      keys, and a session for the seeded admin
  *   node tools/dev-stack/mint-session.mjs user@gtbills.test    keys, and a session for that staff member
  *   node tools/dev-stack/mint-session.mjs --json [email]       the same as JSON (for scripts)
- *   node tools/dev-stack/mint-session.mjs --anon-key           only the anon key
- *   node tools/dev-stack/mint-session.mjs --service-key        only the service-role key
+ *   node tools/dev-stack/mint-session.mjs --anon-key           only the anon key (NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)
+ *   node tools/dev-stack/mint-session.mjs --service-key        only the service-role key (SUPABASE_SECRET_KEY)
  *   node tools/dev-stack/mint-session.mjs --url http://localhost:54321 [email]
  *                                                              when the app's NEXT_PUBLIC_SUPABASE_URL is spelt that
  *                                                              way (the cookie's name comes from the URL's host)
@@ -94,8 +94,8 @@ async function main(argv) {
   console.log(
     [
       `Supabase URL       ${supabaseUrl}`,
-      `Anon key           ${anonKey()}`,
-      `Service-role key   ${serviceKey()}`,
+      `Anon key           ${anonKey()}   (NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)`,
+      `Service-role key   ${serviceKey()}   (SUPABASE_SECRET_KEY)`,
       "",
       `Session for ${minted.email} (the access token runs out at ${expires}; the app then renews it by itself while the gateway is running)`,
       ...minted.cookies.flatMap((c) => [`Cookie name        ${c.name}`, `Cookie value       ${c.value}`]),

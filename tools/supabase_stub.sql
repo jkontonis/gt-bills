@@ -34,6 +34,11 @@ create table if not exists auth.users (
   email      text unique,
   created_at timestamptz default now()
 );
+-- The columns of Supabase's own auth.users that the schema's triggers and the local gateway read. Added separately so
+-- a database made before they were here picks them up too.
+alter table auth.users add column if not exists email_confirmed_at timestamptz;
+alter table auth.users add column if not exists last_sign_in_at timestamptz;
+alter table auth.users add column if not exists banned_until timestamptz;
 
 -- PostgREST puts the verified token's claims in the request.jwt.claims setting as JSON. Older versions set one
 -- setting per claim (request.jwt.claim.sub), which is still read as a fallback, as Supabase's own functions do.

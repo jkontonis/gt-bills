@@ -53,10 +53,13 @@ export function sameText(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-/** Where a sign-in ends: the Settings screen, told how it went. */
+/**
+ * Where a sign-in ends: the Settings screen, told how it went. A failure is told by its code from ./connectNotices
+ * (never a sentence: the page shows only its own sentences for whatever its address says).
+ */
 export function settingsUrl(request: Request, outcome: { connected: true } | { error: string }): URL {
   const url = new URL("/settings", request.url);
   if ("connected" in outcome) url.searchParams.set("reckon", "connected");
-  else url.searchParams.set("reckon_error", outcome.error);
+  else url.searchParams.set("reckon_error", /^[a-z][a-z0-9_]{0,60}$/.test(outcome.error) ? outcome.error : "could_not_finish");
   return url;
 }

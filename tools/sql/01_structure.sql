@@ -117,9 +117,14 @@ begin
     (select id = 1 and access_token_enc is null and refresh_token_enc is null and file_path is null and file_username is null
         and file_password_enc is null and connected_by is null and company_name is null and consecutive_errors = 0
         and paused_until is null and pending_request_id is null and pending_request_purpose is null
-        and pending_request_started_at is null
+        and pending_request_started_at is null and last_sync_job_at is null
        from public.reckon_connection),
     'reckon_connection starts empty');
+  -- D-5: the time the scheduled copy of the lists last arrived is a moment in time, and the app alone records it
+  perform gt_test.same(
+    (select data_type::text from information_schema.columns where table_schema = 'public' and table_name = 'reckon_connection' and column_name = 'last_sync_job_at'),
+    'timestamp with time zone'::text,
+    'reckon_connection.last_sync_job_at is a timestamp with a time zone');
   perform gt_test.same(gt_test.state_of($q$insert into public.app_settings (id) values (2)$q$), '23514', 'app_settings cannot have a second row');
   perform gt_test.same(gt_test.state_of($q$insert into public.reckon_connection (id) values (2)$q$), '23514', 'reckon_connection cannot have a second row');
 

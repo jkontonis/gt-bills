@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import type { ConnectResult } from "@/components/settings/ReckonConnectionTab";
-import { describeConnectError } from "@/components/settings/reckonSteps";
 import SettingsScreen from "@/components/settings/SettingsScreen";
 import { settingsTab } from "@/components/settings/tabs";
+import { connectNoticeText } from "@/app/api/reckon/connectNotices";
 import { serverRepo } from "@/lib/repo";
 import { currentStaff, supabaseServer } from "@/lib/supabase/server";
 import type { AppSettings, Staff } from "@/lib/types";
@@ -18,7 +18,8 @@ const first = (v: Param) => (Array.isArray(v) ? v[0] : v);
  * Settings, at "/settings": admins only. Anyone else who is signed in is sent to the inbox.
  *
  * The address holds the open tab (?tab=reckon | bills | staff | log; Reckon connection when there is none) and, right
- * after a sign-in at Reckon, its result (?reckon=connected or ?reckon_error=...). This page checks who is asking,
+ * after a sign-in at Reckon, its result (?reckon=connected or ?reckon_error=<code>). The code is looked up in the
+ * page's own sentences (app/api/reckon/connectNotices): text in the address is never shown. This page checks who is asking,
  * fetches what the open tab needs and hands it to SettingsScreen (components/settings):
  *
  *   Bills   the app settings, read fresh (the copy every screen shares was loaded when the page frame was)
@@ -50,7 +51,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
 
   const failed = first(sp.reckon_error);
   const connectResult: ConnectResult | null =
-    failed !== undefined ? { kind: "error", text: describeConnectError(failed) }
+    failed !== undefined ? { kind: "error", text: connectNoticeText(failed) }
     : first(sp.reckon) === "connected" ? { kind: "connected" }
     : null;
 

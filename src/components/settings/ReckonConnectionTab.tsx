@@ -269,6 +269,13 @@ export default function ReckonConnectionTab({ connectResult, onDismissConnectRes
       {!paused && lastError && (
         <Banner kind="warn" title="The last problem Reckon reported">{lastError}</Banner>
       )}
+      {status.sync_job_missed_at && (
+        <Banner kind="warn" title="The automatic morning copy from Reckon did not happen">
+          The app copies the lists from Reckon by itself at 6:05 am each weekday, but the copy due at 6:05 am on {formatDay(status.sync_job_missed_at)} never
+          reached the app, so the lists may be out of date. Bills can still be sent. Use Copy lists again (step 5) to bring them up to date now, and ask
+          whoever set up the app to check its scheduled jobs in Supabase. The setup notes say how.
+        </Banner>
+      )}
       {allDone(states) && !paused && (
         <Banner kind="ok" title="Reckon is set up">
           Bills go to {companyName ?? "the company file below"}. The lists were last copied {formatWhen(status.last_sync_at)}.
@@ -423,6 +430,12 @@ export default function ReckonConnectionTab({ connectResult, onDismissConnectRes
                 {lists.busy ? "Copying from Reckon. This can take a minute or two, so leave this page open." : "Do this again whenever suppliers or accounts are added or changed in Reckon."}
               </span>
             </div>
+            {status.connected && (
+              <p className="text-xs text-muted">
+                The app also copies the lists by itself at 6:05 am each weekday.{" "}
+                {status.last_sync_job_at ? `The last automatic copy started ${formatWhen(status.last_sync_job_at)}.` : "It has not done one yet."}
+              </p>
+            )}
             {syncPending && !lists.busy && (
               <Banner kind="info" title="Reckon is still working">
                 <span className="inline-flex items-center gap-2"><Spinner size={14} /> This page will update when the lists have been copied. You can leave it and come back.</span>
