@@ -398,3 +398,46 @@ describe("M-4: what a summary bill codes GST-free is pointed out unless the docu
     });
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The repair round: what two warnings say
+// ---------------------------------------------------------------------------------------------------------------------
+describe("repair: the words of the amount due and reading warnings", () => {
+  it("an amount due of $0.00 on a bill says plainly that it may already be paid", () => {
+    const b = derived(invoice({ subtotal_ex_gst: 300, gst_total: 30, total_inc_gst: 330, amount_due: 0, lines: [] }), "summary");
+    const issues = check(b);
+    expect(codes(issues)).toEqual(["warning:amount_due_differs"]);
+    expect(issues[0].message).toContain("The document shows nothing left to pay ($0.00): it may already be paid");
+    expect(issues[0].message).toContain("This bill goes into Reckon for the full $330.00.");
+    expect(issues[0].message).not.toMatch(/deposit|part payment/);
+    expect(canApprove(issues, [])).toBe(false);
+    expect(canApprove(issues, ticksFor(issues, "amount_due_differs"))).toBe(true);
+  });
+
+  it("on a credit note the words are a credit note's: nothing is owed on it", () => {
+    const nothing = check(derived(invoice({ kind: "credit_note", invoice_number: "CN-77", subtotal_ex_gst: 100, gst_total: 10, total_inc_gst: 110, amount_due: 0, lines: [] }), "summary"));
+    expect(codes(nothing)).toEqual(["warning:amount_due_differs"]);
+    expect(nothing[0].message).toContain("which is usual on a credit note");
+    expect(nothing[0].message).toContain("This credit note goes into Reckon for the full $110.00.");
+    expect(nothing[0].message).not.toMatch(/deposit|part payment|amount due/);
+    const other = check(derived(invoice({ kind: "credit_note", invoice_number: "CN-78", subtotal_ex_gst: 100, gst_total: 10, total_inc_gst: 110, amount_due: 40, lines: [] }), "summary"));
+    expect(other[0].message).toContain("less than the total of this credit note ($110.00)");
+    expect(other[0].message).not.toMatch(/deposit|part payment/);
+  });
+
+  it("a subtotal and a total that are the claimed GST apart: one tick for one fact, not two", () => {
+    // default NCG, the document prints subtotal $1,000.00 and total $1,100.00 with no GST line, and one ex-GST line
+    const inv = invoice({ subtotal_ex_gst: 1000, gst_total: null, total_inc_gst: 1100, lines: [exLine({ description: "Herbs", amount: 1000 })] });
+    const b = derived(inv, "summary", { default_tax_code: "NCG" });
+    expect(money(b)).toEqual([[100000, 10000, "NCG"]]);
+    const issues = check(b, { supplierSettings: usual("summary", { default_tax_code: "NCG" }) });
+    // it used to be reading_lines_mismatch ("no GST is entered", beside a line with $100.00 of GST) and this as well
+    expect(codes(issues)).toEqual([NOT_ON_DOCUMENT]);
+    expect(issues[0].message).toContain("are $100.00 apart, which agrees with it");
+    // a total the document's own figures do not stand behind is still held against the lines read
+    const noSubtotal = derived(invoice({ ...inv, subtotal_ex_gst: null }), "summary", { default_tax_code: "NCG" });
+    expect(codes(check(noSubtotal, { supplierSettings: usual("summary", { default_tax_code: "NCG" }) }))).toEqual(["warning:reading_lines_mismatch", NOT_ON_DOCUMENT]);
+    const misread = derived(invoice({ ...inv, total_inc_gst: 1700 }), "summary", { default_tax_code: "NCG" });
+    expect(codes(check(misread, { supplierSettings: usual("summary", { default_tax_code: "NCG" }) }))).toContain("warning:reading_lines_mismatch");
+  });
+});
