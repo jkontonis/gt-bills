@@ -1,16 +1,16 @@
 "use client";
 
-import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { Loader2, Mail, KeyRound, ArrowLeft } from "lucide-react";
 import { supabaseBrowser } from "@/lib/supabase/client";
 
 type Step = "email" | "sent";
 
-export default function LoginForm() {
-  const params = useSearchParams();
-  const next = params.get("next") || "/";
-  const urlError = params.get("error");
+/**
+ * `next` and `urlError` come from the page address, read on the server (page.tsx), so the form is part of the page
+ * the server sends rather than appearing only once the browser has loaded the app's scripts.
+ */
+export default function LoginForm({ next, urlError }: { next: string; urlError: string | null }) {
 
   const [step, setStep] = useState<Step>("email");
   const [email, setEmail] = useState("");
