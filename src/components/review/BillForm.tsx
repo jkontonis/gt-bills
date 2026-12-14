@@ -38,14 +38,18 @@ export default function BillForm({ editor, disabled, onAddSupplier }: {
   const printedDiffers = !!printedNumber && printedNumber !== cleanText(draft.ref_number);
   const credit = draft.doc_type === "credit";
 
-  // what the reader itself found on the document (null: this bill was not made from a reading)
+  // What the reader itself found on the document (null: this bill was not made from a reading). The server works it
+  // out and sends it beside the bill (detail.figures_read), because the page leaves the reading itself on the server:
+  // a bill opened from the page has no extraction here. The reading is the fallback for a copy that carries it.
+  const sent = detail.figures_read;
   const read = useMemo(() => {
+    if (sent) return sent;
     try {
       return figuresRead(bill.extraction);
     } catch {
       return null;
     }
-  }, [bill.extraction]);
+  }, [sent, bill.extraction]);
   /** The note under a total's box when the reader did not find that figure on the document. */
   const notRead = (found: number | null | undefined, inBox: number | null): string | null => {
     if (!read || found !== null) return null;

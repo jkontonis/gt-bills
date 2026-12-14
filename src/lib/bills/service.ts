@@ -22,7 +22,7 @@ import { melbourneToday } from "@/lib/dates";
 import { isCents } from "@/lib/money";
 import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPatch } from "@/lib/repo";
 import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
-import { deriveLines, summaryLinesAfterCorrection } from "./derive";
+import { deriveLines, figuresRead, summaryLinesAfterCorrection, type FiguresRead } from "./derive";
 import { billsToCheckAgainst } from "./duplicates";
 import { aliasFromBill, defaultsFromBill, rulesFromBill, type SupplierDefaults } from "./learn";
 import { duplicateInReckonIssue } from "./posting";
@@ -237,7 +237,17 @@ export async function getBillDetail(ctx: Ctx, store: DocStore, id: string): Prom
     attempts,
     events,
     next_id: nextId,
+    figures_read: figuresReadOf(bill),
   };
+}
+
+/** What the reader found on the document, for the screen (BillDetail.figures_read). Never throws. */
+function figuresReadOf(bill: Bill): FiguresRead | null {
+  try {
+    return figuresRead(bill.extraction);
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

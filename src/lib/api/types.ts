@@ -24,6 +24,7 @@ import type {
   SupplierLineRule,
   SupplierSettings,
 } from "@/lib/types";
+import type { FiguresRead } from "@/lib/bills/derive";
 import type { BillPatch } from "@/lib/repo/types";
 import type { CompanyFile } from "@/lib/reckon/types";
 
@@ -85,6 +86,12 @@ export interface BillDetail {
   attempts: PostAttempt[];
   events: BillEvent[];
   next_id: string | null; // the next bill waiting to be checked, for "approve and next"
+  /**
+   * The figures the reader itself found on the document (lib/bills/derive figuresRead), worked out on the server.
+   * The review screen marks a total box "Not read from the document" from these. The page sends the browser the bill
+   * without its reading (bill.extraction is null there), so the marks must not depend on it. Null: no reading.
+   */
+  figures_read: FiguresRead | null;
 }
 
 /**
