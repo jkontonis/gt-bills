@@ -13,7 +13,8 @@
  *
  * For the two seeded staff members the session is made right here (their auth user ids are fixed in seed.sql), so
  * the stack does not have to be running. For anyone else on the staff list the running gateway is asked, exactly as
- * the sign-in screen would ask it (code 000000).
+ * the sign-in screen would ask it (code 000000); that works once their sign-in has been made (adding them in Settings >
+ * Staff makes it, or "Set up sign-in" on their row), as on Supabase with sign-ups off.
  *
  * In a Playwright test:
  *   import { mintSession } from "../tools/dev-stack/mint-session.mjs";
@@ -52,7 +53,7 @@ export async function mintSession(email = env.DEV_ADMIN_EMAIL, { supabaseUrl = S
     }
     const body = await res.json().catch(() => ({}));
     if (!res.ok || !body.access_token) {
-      throw new Error(`The gateway would not sign ${clean} in (${body.msg || `HTTP ${res.status}`}). Only active people on the staff list can sign in.`);
+      throw new Error(`The gateway would not sign ${clean} in (${body.msg || `HTTP ${res.status}`}). Only active people on the staff list whose sign-in has been made (Settings > Staff) can sign in.`);
     }
     session = body;
   }

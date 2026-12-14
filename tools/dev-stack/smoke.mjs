@@ -10,8 +10,11 @@
  *
  * It checks that staff can read bills but not write them, that the Reckon connection is hidden from them, and that
  * a file can be uploaded by staff, downloaded by the server and opened through a signed link, and that the link in
- * the sign-in "email" (a line in the gateway's log) signs a staff member in. The one file it uploads is removed
- * again. Exit code 0 when every check passes.
+ * the sign-in "email" (a line in the gateway's log) signs a staff member in. It also checks sign-ins as Settings >
+ * Staff makes them (the admin user routes): a confirmed user with no password is linked to its staff row and can sign in
+ * with the code, a blocked one cannot, nobody can make a user by asking for a sign-in email, and an unconfirmed one is
+ * never linked. The one file it uploads, and the one person it adds, are removed again. Exit code 0 when every check
+ * passes.
  */
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -142,7 +145,7 @@ async function main() {
     },
   });
   const callback = "http://localhost:3000/auth/callback";
-  const asked = await browser.auth.signInWithOtp({ email: env.DEV_ADMIN_EMAIL, options: { emailRedirectTo: callback } });
+  const asked = await browser.auth.signInWithOtp({ email: env.DEV_ADMIN_EMAIL, options: { emailRedirectTo: callback, shouldCreateUser: false } });
   check("a staff member can ask for a sign-in email", !asked.error, reason(asked.error));
   const logFile = join(dataDir(), "logs", "gateway.log");
   let emailLink = null;
@@ -160,8 +163,56 @@ async function main() {
   const second = emailLink ? await fetch(emailLink, { redirect: "manual" }) : null;
   const secondBack = second?.headers.get("location") ? new URL(second.headers.get("location")) : null;
   check("the link works once only", secondBack?.searchParams.get("error_code") === "otp_expired", secondBack?.searchParams.get("error_description") ?? "no answer");
-  const stranger = await browser.auth.signInWithOtp({ email: "stranger@example.com", options: { emailRedirectTo: callback } });
-  check("an email that is not on the staff list gets no sign-in email", Boolean(stranger.error), reason(stranger.error));
+  const stranger = await browser.auth.signInWithOtp({ email: "stranger@example.com", options: { emailRedirectTo: callback, shouldCreateUser: false } });
+  check("an email with no sign-in gets no sign-in email (as the app asks: shouldCreateUser false)", stranger.error?.code === "otp_disabled", reason(stranger.error));
+  const signUp = await browser.auth.signInWithOtp({ email: "stranger@example.com", options: { emailRedirectTo: callback } });
+  check("asking for one with shouldCreateUser left on makes no user either (sign-ups are off)", signUp.error?.code === "signup_disabled", reason(signUp.error));
+
+  // --- sign-ins as Settings > Staff makes them (POST /api/staff calls these) ------------------------------------------
+  const newcomer = `smoke-${randomUUID().slice(0, 8)}@gtbills.test`;
+  const notStaff = await server.auth.admin.createUser({ email: newcomer, email_confirm: true });
+  check("a user cannot be made for an address that is not on the staff list", Boolean(notStaff.error) && !notStaff.data?.user, reason(notStaff.error));
+  const noKey = await signedOut.auth.admin.createUser({ email: newcomer, email_confirm: true });
+  check("the publishable key cannot make users", Boolean(noKey.error), reason(noKey.error));
+
+  const added = await server.from("staff").insert({ email: newcomer, full_name: "Smoke Test" }).select("id").single();
+  const made = await server.auth.admin.createUser({ email: newcomer, email_confirm: true });
+  const madeUser = made.data?.user;
+  check("a user is made, confirmed, for someone on the staff list", !made.error && Boolean(madeUser?.email_confirmed_at) && !madeUser?.last_sign_in_at, made.error ? reason(made.error) : madeUser?.id);
+  const linkedRow = await server.from("staff").select("user_id").eq("email", newcomer).maybeSingle();
+  check("and linked to the staff row", Boolean(madeUser) && linkedRow.data?.user_id === madeUser.id, linkedRow.data?.user_id ?? reason(linkedRow.error));
+  const twice = await server.auth.admin.createUser({ email: newcomer, email_confirm: true });
+  check("a second user for the same address is refused as email_exists", twice.error?.code === "email_exists", reason(twice.error));
+
+  const freshClient = () => createClient(SUPABASE_URL, anonKey(), { auth: { persistSession: false, autoRefreshToken: false } });
+  const newcomerAsks = await freshClient().auth.signInWithOtp({ email: newcomer, options: { shouldCreateUser: false } });
+  const newcomerIn = await freshClient().auth.verifyOtp({ email: newcomer, token: "000000", type: "email" });
+  check("they can ask for a sign-in email and sign in with the code", !newcomerAsks.error && Boolean(newcomerIn.data?.session), reason(newcomerAsks.error ?? newcomerIn.error));
+  const listed = await server.auth.admin.listUsers({ page: 1, perPage: 1000 });
+  const seen = listed.data?.users?.find((u) => u.email === newcomer);
+  check("the user list shows they have signed in", Boolean(seen?.last_sign_in_at), listed.error ? reason(listed.error) : seen?.last_sign_in_at ?? "not shown");
+
+  const banned = madeUser ? await server.auth.admin.updateUserById(madeUser.id, { ban_duration: "876000h" }) : { error: { message: "no user" } };
+  const refusedIn = await freshClient().auth.verifyOtp({ email: newcomer, token: "000000", type: "email" });
+  check("switched off (blocked), they cannot sign in", !banned.error && refusedIn.error?.code === "user_banned", reason(banned.error ?? refusedIn.error));
+  const renewed = newcomerIn.data?.session ? await freshClient().auth.refreshSession({ refresh_token: newcomerIn.data.session.refresh_token }) : { error: { message: "no session" } };
+  check("nor renew the session they had", Boolean(renewed.error), reason(renewed.error));
+  const unbanned = madeUser ? await server.auth.admin.updateUserById(madeUser.id, { ban_duration: "none" }) : { error: { message: "no user" } };
+  const backIn = await freshClient().auth.verifyOtp({ email: newcomer, token: "000000", type: "email" });
+  check("switched back on, they can", !unbanned.error && Boolean(backIn.data?.session), reason(unbanned.error ?? backIn.error));
+
+  const removed = madeUser ? await server.auth.admin.deleteUser(madeUser.id) : { error: { message: "no user" } };
+  const afterRemoval = await freshClient().auth.signInWithOtp({ email: newcomer, options: { shouldCreateUser: false } });
+  check("with the user deleted, no sign-in email is sent", !removed.error && afterRemoval.error?.code === "otp_disabled", reason(removed.error ?? afterRemoval.error));
+
+  const unconfirmed = await server.auth.admin.createUser({ email: newcomer });
+  const unlinked = await server.from("staff").select("user_id").eq("email", newcomer).maybeSingle();
+  const noEmail = await freshClient().auth.signInWithOtp({ email: newcomer, options: { shouldCreateUser: false } });
+  check("a user made unconfirmed (as a sign-up from outside would be) is not linked and gets no sign-in email", !unconfirmed.error && unlinked.data?.user_id === null && noEmail.error?.code === "signup_disabled", reason(unconfirmed.error ?? noEmail.error));
+  if (unconfirmed.data?.user) await server.auth.admin.deleteUser(unconfirmed.data.user.id);
+  if (added.data?.id) await server.from("staff").delete().eq("id", added.data.id);
+  const settings = await (await fetch(`${SUPABASE_URL}/auth/v1/settings`, { headers: { apikey: anonKey() } })).json();
+  check("the sign-in settings say sign-ups are off", settings.disable_signup === true, JSON.stringify(settings.disable_signup));
 
   console.log(failed === 0 ? "\nAll checks passed." : `\n${failed} check(s) FAILED.`);
   process.exit(failed === 0 ? 0 : 1);

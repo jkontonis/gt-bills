@@ -9,8 +9,10 @@
  *   node tools/dev-stack/app-check.mjs --app http://localhost:3001  when the app is not on port 3000
  *
  * Needs running: tools/dev-stack/start.sh, the app (npm run dev) and, for --full, npm run mock:reckon.
- * It signs in through the gateway with the same two calls the sign-in screen makes (signInWithOtp, then verifyOtp
- * with the code 000000) and keeps the cookies those calls write, so the cookie the app reads is the real thing.
+ * It signs in through the gateway with the same two calls the sign-in screen makes (signInWithOtp with
+ * shouldCreateUser false, then verifyOtp with the code 000000) and keeps the cookies those calls write, so the cookie
+ * the app reads is the real thing. --full also adds a person in Settings > Staff, signs them in with the code and
+ * switches them off again.
  * --full leaves what it made in the local database (tools/dev-stack/reset.sh wipes it). Exit code 0 when every step passed.
  */
 import { randomUUID } from "node:crypto";
@@ -87,21 +89,20 @@ async function main() {
   const away = await app("/", { signedIn: false });
   report(away.status >= 300 && away.status < 400 && (away.location ?? "").includes("/login"), "signed out, the inbox sends you to the sign-in screen", `HTTP ${away.status} to ${away.location}`);
   const loginPage = await app("/login", { signedIn: false });
-  report(loginPage.status === 200 && /sign-in link/i.test(loginPage.text), "the sign-in screen opens", `HTTP ${loginPage.status}`);
-  const stranger = await app("/api/allowlist", { method: "POST", body: { email: "stranger@example.test" }, signedIn: false });
-  report(stranger.json?.allowed === false, "an email that is not on the staff list is turned away before any email is sent", short(stranger.json?.reason ?? stranger.text));
+  report(loginPage.status === 200 && /sign-in code/i.test(loginPage.text), "the sign-in screen opens", `HTTP ${loginPage.status}`);
+  const oldDoor = await app("/api/allowlist", { method: "POST", body: { email: EMAIL }, signedIn: false });
+  report(oldDoor.json?.allowed === undefined && !/Dev Admin/.test(oldDoor.text), "nothing tells a stranger who is on the staff list (/api/allowlist is gone)", `HTTP ${oldDoor.status}`);
 
   // --- sign in, as the sign-in screen does ----------------------------------------------------------------------------
-  const allowed = await app("/api/allowlist", { method: "POST", body: { email: EMAIL }, signedIn: false });
-  report(allowed.json?.allowed === true, `the staff list lets ${EMAIL} in`, short(allowed.json ?? allowed.text));
-
   const supabase = createServerClient(SUPABASE_URL, anonKey(), {
     cookies: {
       getAll: () => [...jar].map(([name, value]) => ({ name, value })),
       setAll: (list) => list.forEach(({ name, value }) => (value ? jar.set(name, value) : jar.delete(name))),
     },
   });
-  const otp = await supabase.auth.signInWithOtp({ email: EMAIL, options: { emailRedirectTo: `${APP}/auth/callback?next=%2F`, shouldCreateUser: true } });
+  const stranger = await supabase.auth.signInWithOtp({ email: "stranger@example.test", options: { shouldCreateUser: false } });
+  report(stranger.error?.code === "otp_disabled", "an email that is not on the staff list gets no sign-in email", stranger.error?.message ?? "an email was sent");
+  const otp = await supabase.auth.signInWithOtp({ email: EMAIL, options: { emailRedirectTo: `${APP}/auth/callback?next=%2F`, shouldCreateUser: false } });
   report(!otp.error, "the gateway takes the request for a sign-in email (signInWithOtp)", otp.error?.message ?? "the gateway log shows the request (tools/dev-stack/status.sh says where the logs are)");
   const verified = await supabase.auth.verifyOtp({ email: EMAIL, token: "000000", type: "email" });
   if (!report(!verified.error && Boolean(verified.data.session), "the code 000000 signs in (verifyOtp)", verified.error?.message ?? `cookies: ${[...jar.keys()].join(", ")}`)) return;
@@ -114,6 +115,25 @@ async function main() {
 
   if (!FULL) return;
   console.log("\nThe whole journey (--full):");
+
+  // --- Settings > Staff: a person added there can sign in with the code, and cannot once switched off ----------------
+  const newcomer = `app-check-${randomUUID().slice(0, 8)}@gtbills.test`;
+  const addedPerson = await app("/api/staff", { method: "POST", body: { email: newcomer, full_name: "App Check", role: "user" } });
+  report(addedPerson.status === 200 && addedPerson.json?.member?.sign_in === "ready" && !addedPerson.json?.warning, "Settings > Staff adds a person and makes their sign-in", short(addedPerson.json ?? addedPerson.text));
+  const theirJar = new Map();
+  const theirs = createServerClient(SUPABASE_URL, anonKey(), {
+    cookies: {
+      getAll: () => [...theirJar].map(([name, value]) => ({ name, value })),
+      setAll: (list) => list.forEach(({ name, value }) => (value ? theirJar.set(name, value) : theirJar.delete(name))),
+    },
+  });
+  const theirOtp = await theirs.auth.signInWithOtp({ email: newcomer, options: { shouldCreateUser: false } });
+  const theirCode = await theirs.auth.verifyOtp({ email: newcomer, token: "000000", type: "email" });
+  report(!theirOtp.error && Boolean(theirCode.data?.session), "they can sign in with the code straight away", (theirOtp.error ?? theirCode.error)?.message ?? "signed in");
+  const personId = addedPerson.json?.member?.id;
+  const switchedOff = personId ? await app(`/api/staff/${personId}`, { method: "PATCH", body: { active: false } }) : { status: 0, json: null, text: "no person" };
+  const offAgain = await theirs.auth.verifyOtp({ email: newcomer, token: "000000", type: "email" });
+  report(switchedOff.status === 200 && offAgain.error?.code === "user_banned", "switched off in Settings > Staff, they cannot sign in", offAgain.error?.message ?? short(switchedOff.json ?? switchedOff.text));
 
   // --- connect the pretend Reckon ------------------------------------------------------------------------------------
   if (status.json?.configured === false) {
