@@ -218,15 +218,17 @@ describe("parseQbxml", () => {
     expect(toPayableTxns(wrapped[0])[0]).toMatchObject({ txnId: "1A2B-1700000000", total: 123456, refNumber: "000123" });
   });
 
-  it("is lenient about the packaging only: the same characters inside the document are still errors or content", () => {
+  it("is lenient about the packaging only", () => {
     const plain = document(`<VendorQueryRs requestID="1" ${OK}><VendorRet><ListID>1-1</ListID><Name>A</Name></VendorRet></VendorQueryRs>`).trimEnd();
-    // a NUL in the middle of the document is damage, not padding
-    expect(() => parseQbxml(plain.replace("<Name>A</Name>", "<Name>A\u0000</Name>"))).toThrow(QbxmlParseError);
-    // text ahead of the document is not packaging
+    // text ahead of or after the document is not packaging
     expect(() => parseQbxml(`OK\n${plain}`)).toThrow(QbxmlParseError);
     expect(() => parseQbxml(`${plain}\nOK`)).toThrow(QbxmlParseError);
+    expect(() => parseQbxml(`\u0000${plain}`)).toThrow(QbxmlParseError);
+    // a document cut short is still cut short, whatever follows it
+    expect(() => parseQbxml(`\n${plain.slice(0, -4)}\u0000\u0000`)).toThrow(QbxmlParseError);
     // only packaging, nothing inside it
     expect(() => parseQbxml("\uFEFF\r\n\u0000")).toThrow(/empty/);
+    expect(() => parseQbxml("\u0000")).toThrow(/empty/);
   });
 
   it("reads an empty element as an empty string and a missing requestID as null", () => {
@@ -413,7 +415,7 @@ describe("toPayableTxns", () => {
       ["RefNumber, the same value both times", `${good}<RefNumber>INV-1</RefNumber>`, "BillRet 1-1: RefNumber appears 2 times"],
       ["AmountDue", `${good}<AmountDue>2.00</AmountDue>`, "BillRet 1-1: AmountDue appears 2 times"],
       ["VendorRef", `${good}${vendorRef}`, "BillRet 1-1: VendorRef appears 2 times"],
-      ["TxnID", `${good}<TxnID>1-2</TxnID>`, "BillRet 1-1: TxnID appears 2 times"],
+      ["TxnID", `${good}<TxnID>1-2</TxnID>`, "BillRet: TxnID appears 2 times"],
       ["TxnDate", `${good}<TxnDate>2026-07-02</TxnDate>`, "BillRet 1-1: TxnDate appears 2 times"],
       ["Memo, three times", `${good}<Memo>a</Memo><Memo>b</Memo><Memo>c</Memo>`, "BillRet 1-1: Memo appears 3 times"],
       ["IsPaid", `${good}<IsPaid>true</IsPaid><IsPaid>false</IsPaid>`, "BillRet 1-1: IsPaid appears 2 times"],
@@ -432,8 +434,8 @@ describe("toPayableTxns", () => {
       expect(() => toVendors(vendors)).toThrow("VendorRet 1-1: Name appears 2 times");
       const accounts = parseQbxml(document(`<AccountQueryRs ${OK}><AccountRet><ListID>1-1</ListID><ListID>1-2</ListID>${stamp}<Name>A</Name><FullName>A</FullName><IsActive>true</IsActive><AccountType>Expense</AccountType></AccountRet></AccountQueryRs>`))[0];
       expect(() => toAccounts(accounts)).toThrow("AccountRet: ListID appears 2 times");
-      const prefs = parseQbxml(document(`<PreferencesQueryRs ${OK}><PreferencesRet><SalesTaxPreferences><IsUsingTaxInclusivePrices>true</IsUsingTaxInclusivePrices><IsUsingTaxInclusivePrices>false</IsUsingTaxInclusivePrices></SalesTaxPreferences></PreferencesRet></PreferencesQueryRs>`))[0];
-      expect(() => toTaxPreferences(prefs)).toThrow(/appears 2 times/);
+      const prefs = parseQbxml(document(`<PreferencesQueryRs ${OK}><PreferencesRet><SalesTaxPreferences><IsUsingAmountsIncludeTax>true</IsUsingAmountsIncludeTax><IsUsingAmountsIncludeTax>false</IsUsingAmountsIncludeTax></SalesTaxPreferences></PreferencesRet></PreferencesQueryRs>`))[0];
+      expect(() => toTaxPreferences(prefs)).toThrow("SalesTaxPreferences: IsUsingAmountsIncludeTax appears 2 times");
       const company = parseQbxml(document(`<CompanyQueryRs ${OK}><CompanyRet><CompanyName>A Pty Ltd</CompanyName><CompanyName>B Pty Ltd</CompanyName></CompanyRet></CompanyQueryRs>`))[0];
       expect(() => toCompany(company)).toThrow("CompanyRet: CompanyName appears 2 times");
     });

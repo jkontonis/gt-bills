@@ -68,24 +68,56 @@ function fullYear(y: number, digits: number, today: string): number {
   return [1900 + y, 2000 + y, 2100 + y].sort((a, b) => Math.abs(a - now) - Math.abs(b - now) || a - b)[0];
 }
 
-/** With no year printed: the year that puts the date nearest today (an invoice from late December read in January is last year's). */
-function nearestYear(m: number, d: number, today: string): string | null {
-  const y = Number(today.slice(0, 4));
-  const options = [y - 1, y, y + 1].map((yy) => iso(yy, m, d)).filter((v): v is string => v !== null);
+/**
+ * How to choose the year of a date printed without one ("14/6", "1 March").
+ *   "nearest": the year that puts the date nearest today.
+ *   "past": the latest such date that is not in the future. This is the one for an invoice date: invoices are dated
+ *     on or before the day they arrive, so "14/6" read in December is last June, not next June. A date up to a week
+ *     ahead is allowed, for the supplier who dates an invoice for a delivery a few days off.
+ *   { after }: the first such date on or after another date. This is the one for a due date, which follows its
+ *     invoice date. A week's grace the other way keeps a due date printed just before the invoice date in the same
+ *     year, where it is caught as an error, instead of sending it a year ahead.
+ */
+export type YearHint = "nearest" | "past" | { after: string };
+
+/** How far past the line a guessed year may put a date (see YearHint). */
+const YEAR_GRACE_DAYS = 7;
+
+/** The earliest date a hint allows (null: no limit) and the latest (null: no limit). */
+function hintWindow(hint: YearHint, today: string): { from: string | null; to: string | null } {
+  if (hint === "past") return { from: null, to: addDays(today, YEAR_GRACE_DAYS) };
+  if (typeof hint === "object" && hint !== null && isIsoDate(hint.after)) return { from: addDays(hint.after, -YEAR_GRACE_DAYS), to: null };
+  return { from: null, to: null };
+}
+
+/** True when a date sits where the hint says a date of its kind can be. */
+function fitsHint(isoDate: string, hint: YearHint, today: string): boolean {
+  const { from, to } = hintWindow(hint, today);
+  return (from === null || isoDate >= from) && (to === null || isoDate <= to);
+}
+
+/** With no year printed: the year the hint calls for (see YearHint). Null when the day and month make no real date. */
+function guessYear(m: number, d: number, today: string, hint: YearHint): string | null {
+  const { from, to } = hintWindow(hint, today);
+  // the year the choice hangs on and the one either side; 29 February with no leap year among them is not guessed at
+  const anchor = Number((from ?? to ?? today).slice(0, 4));
+  const options = [anchor - 1, anchor, anchor + 1].map((y) => iso(y, m, d)).filter((v): v is string => v !== null);
   if (!options.length) return null;
+  if (from !== null) return options.find((v) => v >= from) ?? null; // the first one on or after
+  if (to !== null) return options.filter((v) => v <= to).pop() ?? null; // the last one on or before
   return options.sort((a, b) => Math.abs(daysBetween(today, a)) - Math.abs(daysBetween(today, b)) || (a < b ? -1 : 1))[0];
 }
 
 interface PrintedDate {
   iso: string;
-  yearGuessed: boolean; // no year was printed, so the year is the one nearest today
+  yearGuessed: boolean; // no year was printed, so the year was chosen by the hint
 }
 
 /**
  * Reads the one date in a piece of printed text. Null when there is no date, when the date is impossible read day
  * first, or when the text holds two different dates (a period such as "01/11/26 to 30/11/26" is not one date).
  */
-function readPrinted(text: string | null | undefined, today: string): PrintedDate | null {
+function readPrinted(text: string | null | undefined, today: string, hint: YearHint): PrintedDate | null {
   if (!isIsoDate(today)) throw new RangeError(`Not a yyyy-mm-dd date: ${String(today)}`);
   if (typeof text !== "string") return null;
   let s = text.toLowerCase().trim();
@@ -121,12 +153,12 @@ function readPrinted(text: string | null | undefined, today: string): PrintedDat
   // no year printed: "1 Dec", "Tue 1st December", or a bare "1/12" with nothing else around it
   let m = new RegExp(`(?:^|[^\\d])(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?[\\s./,-]*${MONTH_WORD}`).exec(s);
   if (m) {
-    const v = nearestYear(monthNumber(m[2]), Number(m[1]), today);
+    const v = guessYear(monthNumber(m[2]), Number(m[1]), today, hint);
     return v ? { iso: v, yearGuessed: true } : null;
   }
   m = /^(\d{1,2})\s*[/.]\s*(\d{1,2})$/.exec(s);
   if (m) {
-    const v = nearestYear(Number(m[2]), Number(m[1]), today);
+    const v = guessYear(Number(m[2]), Number(m[1]), today, hint);
     return v ? { iso: v, yearGuessed: true } : null;
   }
   return null;
@@ -134,22 +166,24 @@ function readPrinted(text: string | null | undefined, today: string): PrintedDat
 
 /**
  * Reads a date as printed on an Australian document and returns it as yyyy-mm-dd, or null when it cannot be read with
- * confidence. Numeric dates are day first ("03/04/26" is 3 April 2026); month names, two-digit years and a missing
- * year (taken as the year nearest `today`) are understood. Impossible dates ("31/02/2026", "12/25/2026") are refused.
+ * confidence. Numeric dates are day first ("03/04/26" is 3 April 2026); month names and two-digit years are
+ * understood. Impossible dates ("31/02/2026", "12/25/2026") are refused. When no year is printed, `hint` says which
+ * year to take: the one nearest `today` unless told otherwise (see YearHint).
  */
-export function parseAuDate(printed: string | null | undefined, today: string): string | null {
-  return readPrinted(printed, today)?.iso ?? null;
+export function parseAuDate(printed: string | null | undefined, today: string, hint: YearHint = "nearest"): string | null {
+  return readPrinted(printed, today, hint)?.iso ?? null;
 }
 
 /**
  * Settles one date from the document reader. The printed text wins whenever it can be read day first; the reader's own
  * yyyy-mm-dd is used when the printed text is missing or cannot be read; null when neither is usable.
- * When no year is printed, the reader's year is kept if its day and month agree with the printed ones.
+ * When no year is printed, the reader's year is kept if its day and month agree with the printed ones and the date it
+ * gives is one the hint allows; otherwise the year is chosen by the hint (see YearHint).
  */
-export function resolveReaderDate(printed: string | null | undefined, readerIso: string | null | undefined, today: string): string | null {
+export function resolveReaderDate(printed: string | null | undefined, readerIso: string | null | undefined, today: string, hint: YearHint = "nearest"): string | null {
   const given = isIsoDate(readerIso) ? readerIso : null;
-  const p = readPrinted(printed, today);
+  const p = readPrinted(printed, today, hint);
   if (!p) return given;
-  if (p.yearGuessed && given && given.slice(5) === p.iso.slice(5)) return given;
+  if (p.yearGuessed && given && given.slice(5) === p.iso.slice(5) && fitsHint(given, hint, today)) return given;
   return p.iso;
 }

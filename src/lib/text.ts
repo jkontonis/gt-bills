@@ -145,29 +145,71 @@ export function similarity(a: string | null | undefined, b: string | null | unde
   return Math.min(1, (best(wa, wb) + best(wb, wa)) / (wa.length + wb.length));
 }
 
-/** The name with spaces and "and" squeezed out, so "GT Chickens" and "G & T Chickens" compare equal. */
-const compact = (name: string) => name.split(" ").filter((t) => t !== "and").join("");
+/** The words of a normalised name that carry meaning ("and" is not one: "G and T" and "GT" are the same initials). */
+const nameWords = (name: string) => name.split(" ").filter((t) => t && t !== "and");
 
 /**
- * True when two business names plainly belong to different businesses: neither shares enough words with the other,
- * nor is one contained in the other. False when either name is missing (nothing to compare is not a difference).
- * Deliberately forgiving: it is a guard against a wild mismatch, not a test that two names are the same.
+ * Words that say what trade a business is in, or where it is, without saying which business it is. A name made only
+ * of these ("Melbourne", "Poultry Supplies") identifies nobody, so it is never enough to call two names the same.
+ * The list is short on purpose: it covers the trades and places this business deals with, not every possible word.
  */
-export function namesPlainlyDifferent(a: string | null | undefined, b: string | null | undefined): boolean {
+const GENERIC_NAME_WORDS = new Set([
+  "the", "of", "for", "and",
+  "chicken", "chickens", "poultry", "meat", "meats", "food", "foods", "farm", "farms", "fresh", "produce", "products", "quality",
+  "supplies", "supply", "suppliers", "services", "service", "group", "holdings", "trading", "enterprises", "industries", "wholesale", "wholesalers",
+  "distributors", "distribution", "transport", "freight", "logistics", "packaging", "cleaning", "plumbing", "electrical", "hire", "shop", "store",
+  "trust", "family", "trustee", "accounts", "payable", "receivable", "department", "office", "branch",
+  "australia", "australian", "australasia", "international", "national", "victoria", "victorian", "vic", "nsw", "qld", "melbourne", "sydney", "brisbane",
+]);
+
+/** True when the words are enough to say which business is meant: not just initials, and not only trade or place words. */
+function identifies(tokens: string[]): boolean {
+  return tokens.join("").length >= 4 && tokens.some((t) => !GENERIC_NAME_WORDS.has(t));
+}
+
+/** A near-identical spelling: a plural, a missing apostrophe-s, one mistyped letter. Two exact words of three is not that. */
+const SAME_SPELLING = 0.85;
+
+function sameNormalisedName(x: string, y: string): boolean {
+  const tx = nameWords(x);
+  const ty = nameWords(y);
+  if (!tx.length || !ty.length) return false;
+  if (tx.join("") === ty.join("")) return true; // "GT Chickens" and "G & T Chickens"
+  // one name is the other with more on the end: "Hazeldene's" for "Hazeldene's Chicken Farm", a branch in brackets
+  const [short, long] = tx.length <= ty.length ? [tx, ty] : [ty, tx];
+  if (short.length < long.length && short.every((t, i) => long[i] === t) && identifies(short)) return true;
+  return similarity(x, y) >= SAME_SPELLING;
+}
+
+/**
+ * True when two printed names can be taken as the same business: the same once normalised, one the start of the
+ * other ("G&T Chickens" and "G&T Chickens (Flemington)"), or the same but for spelling ("Hazeldene Chicken Farms").
+ * Either half of a "trading as" name counts. Sharing a word is not enough: "G&T Chickens" and "G&T Holdings" are two
+ * businesses, and so are "Melbourne Water" and "Melbourne Packaging". False when either name is missing, because no
+ * name is no evidence.
+ */
+export function sameBusinessName(a: string | null | undefined, b: string | null | undefined): boolean {
   const va = nameVariants(a);
   const vb = nameVariants(b);
-  if (!va.length || !vb.length) return false;
-  for (const x of va) {
-    for (const y of vb) {
-      if (similarity(x, y) >= 0.5) return false;
-      const cx = compact(x);
-      const cy = compact(y);
-      if (cx === cy) return false;
-      const [short, long] = cx.length <= cy.length ? [cx, cy] : [cy, cx];
-      if (short.length >= 4 && long.includes(short)) return false;
-    }
-  }
-  return true;
+  return va.some((x) => vb.some((y) => sameNormalisedName(x, y)));
+}
+
+/**
+ * Words found in the heading of a document rather than in anybody's name. A reader that cannot find the supplier's
+ * name sometimes hands back the heading instead ("TAX INVOICE"), and that must never be matched to, or remembered as,
+ * a supplier.
+ */
+const HEADING_WORDS = new Set([
+  "tax", "invoice", "invoices", "statement", "credit", "debit", "note", "adjustment", "remittance", "advice", "delivery", "docket", "purchase", "order",
+  "receipt", "quote", "quotation", "packing", "slip", "pro", "forma", "proforma", "copy", "original", "duplicate", "account", "sales", "customer",
+  "supplier", "vendor", "bill", "to", "from", "of", "the", "and", "abn", "page", "no", "number", "recipient", "created", "rcti",
+]);
+
+/** True for text that is only the heading of a document ("Tax Invoice", "STATEMENT", "Credit Note 1234"), not a name. */
+export function isDocumentHeading(s: string | null | undefined): boolean {
+  if (typeof s !== "string") return false;
+  const tokens = fold(s).replace(APOSTROPHES, "").replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean);
+  return tokens.some((t) => HEADING_WORDS.has(t)) && tokens.every((t) => HEADING_WORDS.has(t) || /^\d+$/.test(t));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

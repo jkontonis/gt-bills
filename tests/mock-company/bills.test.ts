@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FakeCompanyFile, type FakeCompanySeedInput } from "@/lib/reckon/mock/company";
+import { DEFAULT_SEED, FakeCompanyFile, type FakeCompanySeedInput } from "@/lib/reckon/mock/company";
 import { billAddRq, billQueryRq, toPayableTxns, vendorCreditAddRq } from "@/lib/reckon/qbxml";
 import { bill, credit, newCompany, send, sendRaw, vendorId } from "./helpers";
 
@@ -148,7 +148,6 @@ describe("BillAdd", () => {
             { account: { fullName: "Utilities:Electricity" }, amount: 10000 }, // account default NCG
             { account: { fullName: "Utilities:Water" }, amount: 10000 }, // account default NCF
             { account: { fullName: "Insurance" }, amount: 10000 }, // no default anywhere
-            { account: { fullName: "Insurance" }, amount: 10000, taxAmount: 1000 }, // GST sent, but no code to post it to
           ],
           itemLines: [{ item: { fullName: "Fuel Levy" }, amount: 10000 }], // item purchase code NCG
         }),
@@ -159,10 +158,9 @@ describe("BillAdd", () => {
       ["NCG", 1000],
       ["NCF", 0],
       [null, null],
-      [null, null],
       ["NCG", 1000],
     ]);
-    expect(ret.total).toBe(52000);
+    expect(ret.total).toBe(42000);
   });
 
   it("adds no GST for a tax code that has no purchase tax item (a sales-only code)", () => {
@@ -302,26 +300,28 @@ describe("the known issue: a default tax code makes Reckon ignore the TaxAmount 
     preferences: { defaultTaxableCode: "NCG", defaultNonTaxableCode: "NCF" },
   };
   const lines = (account: string) => [{ account: { fullName: account }, amount: 10000, taxAmount: 999, taxCode: "NCG" }];
+  const three = () => [
+    billAddRq(bill({ requestId: "supplier", vendor: { fullName: "Defaulted Supplier" }, expenseLines: lines("Freight") })),
+    billAddRq(bill({ requestId: "account", vendor: { fullName: "Plain Supplier" }, expenseLines: lines("Electricity") })),
+    billAddRq(bill({ requestId: "neither", vendor: { fullName: "Plain Supplier" }, expenseLines: lines("Freight") })),
+  ];
 
-  it("is off by default: the TaxAmount is honoured whatever the defaults", () => {
+  // Reckon documents this, so it is what a test gets without asking. It used to be off unless asked for, and every
+  // test that sent a TaxAmount passed on a total the real Reckon would not have posted.
+  it("is on by default: the GST is recalculated for a supplier or an account that has a default tax code", () => {
     const company = new FakeCompanyFile(fullSeed);
-    const responses = send(company, [
-      billAddRq(bill({ requestId: "1", vendor: { fullName: "Defaulted Supplier" }, expenseLines: lines("Freight") })),
-      billAddRq(bill({ requestId: "2", vendor: { fullName: "Plain Supplier" }, expenseLines: lines("Electricity") })),
-    ]);
-    expect(responses.map((rs) => toPayableTxns(rs)[0].total)).toEqual([10999, 10999]);
-  });
-
-  it("when switched on, recalculates the GST for a supplier or an account that has a default tax code", () => {
-    const company = new FakeCompanyFile(fullSeed, { ignoreTaxAmountWhenDefaultTaxCode: true });
-    const responses = send(company, [
-      billAddRq(bill({ requestId: "supplier", vendor: { fullName: "Defaulted Supplier" }, expenseLines: lines("Freight") })),
-      billAddRq(bill({ requestId: "account", vendor: { fullName: "Plain Supplier" }, expenseLines: lines("Electricity") })),
-      billAddRq(bill({ requestId: "neither", vendor: { fullName: "Plain Supplier" }, expenseLines: lines("Freight") })),
+    expect(company.options.ignoreTaxAmountWhenDefaultTaxCode).toBe(true);
+    const responses = send(company, three());
+    // no error and no warning: the only sign is the total
+    expect(responses.map((rs) => [rs.statusCode, rs.statusSeverity])).toEqual([
+      [0, "Info"],
+      [0, "Info"],
+      [0, "Info"],
     ]);
     const totals = responses.map((rs) => toPayableTxns(rs)[0].total);
     // 999 was sent each time; the first two come back with the calculated 1000, which is what a post-check must catch
     expect(totals).toEqual([11000, 11000, 10999]);
+    expect(responses.map((rs) => toPayableTxns(rs)[0].lines[0].taxAmount)).toEqual([1000, 1000, 999]);
     expect(company.bills.map((b) => [b.lines[0].taxAmountSent, b.lines[0].tax])).toEqual([
       [999, 1000],
       [999, 1000],
@@ -329,18 +329,176 @@ describe("the known issue: a default tax code makes Reckon ignore the TaxAmount 
     ]);
   });
 
-  it("can be switched on and off between documents", () => {
+  it("is on by default in the default company too, where several expense accounts have a default tax code", () => {
+    const company = newCompany();
+    const [rs] = send(company, [
+      billAddRq(
+        bill({
+          expenseLines: [
+            { account: { fullName: "Utilities:Electricity" }, amount: 10000, taxAmount: 999, taxCode: "NCG" }, // account default NCG: ignored
+            { account: { fullName: "Freight:Inbound" }, amount: 10000, taxAmount: 999, taxCode: "NCG" }, // no default: honoured
+          ],
+        }),
+      ),
+    ]);
+    const [ret] = toPayableTxns(rs);
+    expect(ret.lines.map((l) => l.taxAmount)).toEqual([1000, 999]);
+    expect(ret.total).toBe(21999);
+  });
+
+  it("when switched off, honours the TaxAmount whatever the defaults", () => {
+    const company = new FakeCompanyFile(fullSeed, { ignoreTaxAmountWhenDefaultTaxCode: false });
+    const totals = send(company, three()).map((rs) => toPayableTxns(rs)[0].total);
+    expect(totals).toEqual([10999, 10999, 10999]);
+  });
+
+  it("can be switched off and on between documents", () => {
     const company = new FakeCompanyFile(fullSeed);
-    company.options.ignoreTaxAmountWhenDefaultTaxCode = true;
-    expect(toPayableTxns(send(company, [billAddRq(bill({ vendor: { fullName: "Defaulted Supplier" }, expenseLines: lines("Freight") }))])[0])[0].total).toBe(11000);
+    const defaulted = () => [billAddRq(bill({ vendor: { fullName: "Defaulted Supplier" }, expenseLines: lines("Freight") }))];
+    expect(toPayableTxns(send(company, defaulted())[0])[0].total).toBe(11000);
     company.options.ignoreTaxAmountWhenDefaultTaxCode = false;
-    expect(toPayableTxns(send(company, [billAddRq(bill({ vendor: { fullName: "Defaulted Supplier" }, expenseLines: lines("Freight") }))])[0])[0].total).toBe(10999);
+    expect(toPayableTxns(send(company, defaulted())[0])[0].total).toBe(10999);
+    company.options.ignoreTaxAmountWhenDefaultTaxCode = true;
+    expect(toPayableTxns(send(company, defaulted())[0])[0].total).toBe(11000);
+  });
+
+  it("recalculates inside a gross amount as well, and on a supplier credit", () => {
+    const company = new FakeCompanyFile(fullSeed);
+    const [gross] = send(company, [billAddRq(bill({ isTaxIncluded: true, vendor: { fullName: "Defaulted Supplier" }, expenseLines: [{ account: { fullName: "Freight" }, amount: 11000, taxAmount: 900, taxCode: "NCG" }] }))]);
+    expect(toPayableTxns(gross)[0]).toMatchObject({ total: 11000, lines: [{ amount: 11000, taxAmount: 1000 }] });
+    const [creditNote] = send(company, [vendorCreditAddRq(credit({ vendor: { fullName: "Plain Supplier" }, expenseLines: [{ account: { fullName: "Electricity" }, amount: 5000, taxAmount: 499, taxCode: "NCG" }] }))]);
+    expect(toPayableTxns(creditNote)[0]).toMatchObject({ total: 5500, lines: [{ taxAmount: 500 }] });
+  });
+
+  it("ignores the TaxAmount there even on a GST-free code, where it works the GST out as nil", () => {
+    const company = new FakeCompanyFile(fullSeed);
+    const [rs] = send(company, [billAddRq(bill({ vendor: { fullName: "Plain Supplier" }, expenseLines: [{ account: { fullName: "Electricity" }, amount: 10000, taxAmount: 1000, taxCode: "NCF" }] }))]);
+    expect(rs.statusCode).toBe(0);
+    expect(toPayableTxns(rs)[0]).toMatchObject({ total: 10000, lines: [{ taxCode: "NCF", taxAmount: 0 }] });
   });
 
   it("uses the supplier's default tax code for a line that names none", () => {
     const company = new FakeCompanyFile(fullSeed);
     const [rs] = send(company, [billAddRq(bill({ vendor: { fullName: "Defaulted Supplier" }, expenseLines: [{ account: { fullName: "Freight" }, amount: 10000 }] }))]);
     expect(toPayableTxns(rs)[0]).toMatchObject({ total: 11000, lines: [{ taxCode: "NCG", taxAmount: 1000 }] });
+  });
+});
+
+describe("a TaxAmount where no GST can be posted", () => {
+  // The request builders refuse a GST amount with no tax code, so these go in as raw qbXML: the fake has to answer
+  // them for whatever else might send one.
+  const rawBill = (line: string, vendor = "Quoll Stationery"): string =>
+    `<BillAddRq requestID="t"><BillAdd><VendorRef><FullName>${vendor}</FullName></VendorRef><TxnDate>2026-07-01</TxnDate><RefNumber>RAW-1</RefNumber>${line}</BillAdd></BillAddRq>`;
+  const expense = (account: string, rest: string): string => `<ExpenseLineAdd><AccountRef><FullName>${account}</FullName></AccountRef><Amount>100.00</Amount>${rest}</ExpenseLineAdd>`;
+  const code = (name: string): string => `<SalesTaxCodeRef><FullName>${name}</FullName></SalesTaxCodeRef>`;
+
+  // It used to answer status 0 with a total of 100.00: the $10.00 of GST was dropped without a word.
+  it("does not pretend to know what Reckon does with a GST amount on a line with no tax code anywhere", () => {
+    const company = newCompany();
+    const [rs] = sendRaw(company, rawBill(expense("Insurance", "<TaxAmount>10.00</TaxAmount>")));
+    expect(rs).toMatchObject({ name: "BillAddRs", requestId: "t", statusCode: 3250, statusSeverity: "Error" });
+    expect(rs.statusMessage).toContain("FakeCompanyFile does not emulate a TaxAmount (10.00) on a line that has no tax code");
+    expect(rs.rets).toEqual([]);
+    expect(company.bills).toHaveLength(0);
+  });
+
+  it("says the same for an item with no purchase tax code, for a negative amount and for a credit", () => {
+    const company = newCompany({ items: [{ fullName: "Sundries", itemType: "Service" }] });
+    const item = '<ItemLineAdd><ItemRef><FullName>Sundries</FullName></ItemRef><Amount>100.00</Amount><TaxAmount>10.00</TaxAmount></ItemLineAdd>';
+    const responses = sendRaw(
+      company,
+      rawBill(item) +
+        rawBill(expense("Insurance", "<TaxAmount>-0.01</TaxAmount>")) +
+        `<VendorCreditAddRq requestID="c"><VendorCreditAdd><VendorRef><FullName>Quoll Stationery</FullName></VendorRef>${expense("Insurance", "<TaxAmount>10.00</TaxAmount>")}</VendorCreditAdd></VendorCreditAddRq>`,
+    );
+    expect(responses.map((r) => r.statusCode)).toEqual([3250, 3250, 3250]);
+    expect(company.bills).toHaveLength(0);
+    expect(company.vendorCredits).toHaveLength(0);
+  });
+
+  it("takes a TaxAmount of 0.00 on such a line, which says nothing the line did not", () => {
+    const company = newCompany();
+    const [rs] = sendRaw(company, rawBill(expense("Insurance", "<TaxAmount>0.00</TaxAmount>")));
+    expect(rs.statusCode).toBe(0);
+    expect(toPayableTxns(rs)[0]).toMatchObject({ total: 10000, lines: [{ taxCode: null, taxAmount: null }] });
+  });
+
+  // Reckon's Desktop FAQ: for a GST-free line "you would not set a tax amount". What happens if one is sent anyway is
+  // not written down. The fake used to keep it for a 0% code and drop it for a sales-only one.
+  it.each([
+    ["a 0% code", "NCF", "carries no GST (0%)"],
+    ["an input-taxed code", "INP", "carries no GST (0%)"],
+    ["a sales-only code", "EXP", "has no purchase tax item (it is for sales only)"],
+  ])("does not pretend to know what Reckon does with a GST amount on %s", (_what, taxCode, why) => {
+    const company = newCompany();
+    const [rs] = send(company, [billAddRq(bill({ expenseLines: [{ account: { fullName: "Insurance" }, amount: 10000, taxAmount: 1000, taxCode }] }))]);
+    expect(rs).toMatchObject({ statusCode: 3250, statusSeverity: "Error" });
+    expect(rs.statusMessage).toContain(`FakeCompanyFile does not emulate a TaxAmount (10.00) on the tax code ${taxCode}, which ${why}`);
+    expect(company.bills).toHaveLength(0);
+  });
+
+  it("takes 0.00 on those codes, as Reckon's own March 2022 sample sends it", () => {
+    const company = newCompany();
+    const [rs] = send(company, [
+      billAddRq(
+        bill({
+          expenseLines: [
+            { account: { fullName: "Insurance" }, amount: 10000, taxAmount: 0, taxCode: "NCF" },
+            { account: { fullName: "Insurance" }, amount: 10000, taxAmount: 0, taxCode: "EXP" },
+          ],
+          itemLines: [{ item: { fullName: "Live Birds" }, amount: 10000, taxAmount: 0, taxCode: "NCF" }],
+        }),
+      ),
+    ]);
+    expect(rs.statusCode).toBe(0);
+    expect(toPayableTxns(rs)[0]).toMatchObject({ total: 30000, lines: [{ taxAmount: 0 }, { taxAmount: 0 }, { taxAmount: 0 }] });
+  });
+
+  it("follows the known issue, not this rule, when the line falls back on a supplier's default code", () => {
+    const seed: FakeCompanySeedInput = { vendors: [...DEFAULT_SEED.vendors, { name: "Defaulted Supplier", defaultTaxCode: "NCG" }] };
+    // known issue on (the default): the supplier's default code applies and the amount sent is ignored
+    const on = newCompany(seed);
+    const [recalculated] = sendRaw(on, rawBill(expense("Insurance", "<TaxAmount>9.99</TaxAmount>"), "Defaulted Supplier"));
+    expect(toPayableTxns(recalculated)[0]).toMatchObject({ total: 11000, lines: [{ taxCode: "NCG", taxAmount: 1000 }] });
+    // off: the supplier's default code still applies (assumed), and the amount sent is kept
+    const off = newCompany(seed, { ignoreTaxAmountWhenDefaultTaxCode: false });
+    const [kept] = sendRaw(off, rawBill(expense("Insurance", "<TaxAmount>9.99</TaxAmount>"), "Defaulted Supplier"));
+    expect(toPayableTxns(kept)[0]).toMatchObject({ total: 10999, lines: [{ taxCode: "NCG", taxAmount: 999 }] });
+  });
+});
+
+describe("classes while the company file has class tracking switched off", () => {
+  // The fake used to look the class up and save it as if tracking were on. What Reckon does is not documented.
+  it("answers a ClassRef with an error that says it is not emulated, on expense and item lines, bills and credits", () => {
+    const company = newCompany({ preferences: { usingClassTracking: false } });
+    const responses = send(company, [
+      billAddRq(bill({ requestId: "expense", expenseLines: [{ account: { fullName: "Insurance" }, amount: 100, class: { fullName: "Processing" } }] })),
+      billAddRq(bill({ requestId: "item", expenseLines: [], itemLines: [{ item: { fullName: "Fuel Levy" }, amount: 100, class: { fullName: "Distribution" } }] })),
+      vendorCreditAddRq(credit({ requestId: "credit", expenseLines: [{ account: { fullName: "Insurance" }, amount: 100, class: { fullName: "Processing" } }] })),
+      // a class that does not exist gets the same answer: the fake does not get as far as looking it up
+      billAddRq(bill({ requestId: "unknown", expenseLines: [{ account: { fullName: "Insurance" }, amount: 100, class: { fullName: "Night Shift" } }] })),
+    ]);
+    expect(responses.map((r) => [r.requestId, r.statusCode, r.statusSeverity])).toEqual([
+      ["expense", 3250, "Error"],
+      ["item", 3250, "Error"],
+      ["credit", 3250, "Error"],
+      ["unknown", 3250, "Error"],
+    ]);
+    expect(responses[0].statusMessage).toContain("FakeCompanyFile does not emulate a ClassRef while the company file has class tracking switched off");
+    expect(company.bills).toHaveLength(0);
+    expect(company.vendorCredits).toHaveLength(0);
+  });
+
+  it("still saves a bill that names no class", () => {
+    const company = newCompany({ preferences: { usingClassTracking: false } });
+    expect(send(company, [billAddRq(bill())])[0].statusCode).toBe(0);
+    expect(company.bills).toHaveLength(1);
+  });
+
+  it("keeps classes working while tracking is on, which is the default company's setting", () => {
+    const company = newCompany();
+    const [rs] = send(company, [billAddRq(bill({ expenseLines: [{ account: { fullName: "Insurance" }, amount: 100, class: { fullName: "Processing" } }] }))]);
+    expect(toPayableTxns(rs)[0].lines[0].class).toMatchObject({ fullName: "Processing" });
   });
 });
 

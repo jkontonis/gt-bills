@@ -14,7 +14,7 @@ import type { ExtractedInvoice, ExtractedLine } from "@/lib/extract/types";
 import { dollarsToCents } from "@/lib/money";
 import { normaliseDescription } from "@/lib/text";
 import type { AppSettings, BillDocType, Cents, LineMode, NewBill, NewBillLine, RefData, SupplierLineRule, SupplierSettings } from "@/lib/types";
-import { findTaxCode, GST_RATE_PERCENT, gstAtRate, MAX_CENTS, rateFor, splitInclusive, spreadGst, taxableAmountForGst } from "./gst";
+import { findTaxCode, GST_RATE_PERCENT, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive, spreadGst, taxableAmountForGst } from "./gst";
 
 export interface DeriveContext {
   documentId: string | null;
@@ -69,10 +69,14 @@ function readHeader(inv: ExtractedInvoice): Header {
   let total = readCents(inv.total_inc_gst);
   const lineSum = sum(readableLines(inv).map((l) => readCents(l.amount) ?? 0));
 
-  // A credit is a document the reader calls a credit note, or one whose total is printed as a negative.
-  // Credits are stored as positive amounts, whichever way round the supplier printed them.
-  const lead = [total, subtotal].find((v) => v !== null && v !== 0) ?? null;
-  const isCredit = inv.kind === "credit_note" || (lead !== null ? lead < 0 : lineSum < 0);
+  // A credit is a document the reader calls a credit note, or one read as an invoice whose figures are all printed
+  // as negatives. Credits are stored as positive amounts, whichever way round the supplier printed them.
+  // One minus sign among positive figures is far more likely a misread than a credit, and taking it for one would turn
+  // money owed to a supplier into money owed by them. So when the total, the subtotal and the lines do not agree on
+  // the sign, the document stays a bill with its figures as read, and validation stops it (a total that is not above
+  // zero, or lines that do not add up) until a person has looked and set the type.
+  const signs = [total, subtotal, lineSum].filter((v): v is Cents => v !== null && v !== 0).map((v) => v < 0);
+  const isCredit = inv.kind === "credit_note" || (signs.length > 0 && signs.every(Boolean));
   let lineSign: 1 | -1 = 1;
   if (isCredit) {
     const printed = { subtotal, gst, total };
@@ -263,7 +267,6 @@ function attempt(raw: RawLine[], tax: Tax[], includes: boolean[], header: Header
   });
 
   const count = eligible.filter(Boolean).length;
-  const before = header.gst === null ? 0 : header.gst - sum(base);
   const { gst, residual } = spreadGst(
     base,
     raw.map((l) => l.amount),
@@ -283,8 +286,44 @@ function attempt(raw: RawLine[], tax: Tax[], includes: boolean[], header: Header
     totalOk = sum(ex) === header.subtotal;
     gap = Math.abs(sum(ex) - header.subtotal);
   }
-  // each line's GST is within half a cent of exact, and so is the printed total: anything beyond that is not rounding
-  return { ex, gst, residual, rounding: Math.abs(before) <= Math.floor((count + 1) / 2), totalOk, gap };
+  return { ex, gst, residual, rounding: withinRounding(raw, tax, includes, base, count, header.gst), totalOk, gap };
+}
+
+/**
+ * Whether the printed GST is what these lines would give, allowing only for where the supplier rounded.
+ *
+ * A supplier rounds GST either on each line or once on the total, and the two answers bracket anything rounding can
+ * produce. The printed GST has to sit within a cent of that bracket, and within half a cent a line of the line-by-line
+ * figure. Anything further out is a real difference: a GST-free charge among the lines, however small, or a misread.
+ * The half-cent-a-line allowance alone is not enough of a test: on a long invoice it adds up to many cents, and a
+ * $1.50 GST-free deposit among forty taxable lines would pass as rounding and be coded taxable.
+ */
+function withinRounding(raw: RawLine[], tax: Tax[], includes: boolean[], perLine: Cents[], taxableCount: number, printedGst: Cents | null): boolean {
+  if (printedGst === null) return true; // nothing printed to be out from
+  const lineByLine = sum(perLine);
+  if (Math.abs(printedGst - lineByLine) > Math.floor((taxableCount + 1) / 2)) return false;
+
+  // the same GST worked once on the total: lines at the same rate, printed the same way, added up first
+  const groups = new Map<string, { rate: number; inclusive: boolean; amount: Cents }>();
+  let onTotal: Cents = 0;
+  raw.forEach((l, i) => {
+    const rate = tax[i].rate;
+    if (rate <= 0) return;
+    if (l.printedGst !== null) {
+      onTotal += l.printedGst; // GST printed against a line is that line's GST, however the rest is rounded
+      return;
+    }
+    const key = `${rate}|${includes[i] ? "inc" : "ex"}`;
+    const g = groups.get(key) ?? { rate, inclusive: includes[i], amount: 0 };
+    g.amount += l.amount;
+    groups.set(key, g);
+  });
+  for (const g of groups.values()) {
+    // a sum too large to work GST out on exactly cannot be rounding's doing either
+    if (!isWorkableCents(g.amount)) return false;
+    onTotal += g.inclusive ? splitInclusive(g.amount, g.rate).gst : gstAtRate(g.amount, g.rate);
+  }
+  return printedGst >= Math.min(lineByLine, onTotal) - 1 && printedGst <= Math.max(lineByLine, onTotal) + 1;
 }
 
 function readLines(inv: ExtractedInvoice, header: Header, c: Coding): Reading {
@@ -520,6 +559,10 @@ export function deriveBill(inv: ExtractedInvoice, ctx: DeriveContext): { bill: N
   }
 
   const invoiceNumber = tidy(inv.invoice_number);
+  // With no year printed, an invoice date is the latest such date that is not in the future, and a due date is the
+  // first one on or after the invoice date. "Nearest to today" put a June invoice read in December into next June.
+  const invoiceDate = resolveReaderDate(inv.invoice_date_printed, inv.invoice_date, ctx.today, "past");
+  const dueDate = resolveReaderDate(inv.due_date_printed, inv.due_date, ctx.today, invoiceDate ? { after: invoiceDate } : "nearest");
   const bill: NewBill = {
     document_id: ctx.documentId,
     doc_type: header.docType,
@@ -529,8 +572,8 @@ export function deriveBill(inv: ExtractedInvoice, ctx: DeriveContext): { bill: N
     supplier_abn_printed: normaliseAbn(inv.supplier_abn),
     invoice_number: invoiceNumber,
     ref_number: invoiceNumber, // not shortened here: an over-long number is for a person to shorten, knowingly
-    invoice_date: resolveReaderDate(inv.invoice_date_printed, inv.invoice_date, ctx.today),
-    due_date: resolveReaderDate(inv.due_date_printed, inv.due_date, ctx.today),
+    invoice_date: invoiceDate,
+    due_date: dueDate,
     po_number: tidy(inv.po_number),
     memo: null,
     subtotal_cents: header.subtotal,
