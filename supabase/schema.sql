@@ -39,8 +39,11 @@
 --        - the app's settings are in Vercel, and production is deployed and opens at https://bills.gtchickens.com;
 --        - Authentication > URL Configuration: Site URL https://bills.gtchickens.com and the Redirect URL
 --          https://bills.gtchickens.com/**;
---        - Authentication > Emails > SMTP Settings: the company's own mail server; then Authentication > Rate Limits;
+--        - Authentication > Emails > SMTP Settings: the company's own mail server (SPF and DKIM set up for its
+--          domain); then Authentication > Rate Limits: emails at least 30 an hour;
 --        - Authentication > Emails > Templates > Magic Link: the email shows the code, {{ .Token }}, and no link.
+--      (If the dashboard's menus have moved, those pages' addresses end in /auth/url-configuration, /auth/smtp,
+--      /auth/rate-limits and /auth/templates.)
 --      Then open https://bills.gtchickens.com, ask for a sign-in code and type it in.
 --   4. Add everyone else in Settings > Staff. A row put in with SQL shows "Set up sign-in" there, which makes its
 --      sign-in.

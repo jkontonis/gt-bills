@@ -30,6 +30,7 @@ vi.mock("@supabase/ssr", async (original) => ({
 vi.mock("next/headers", () => ({ cookies: async () => ({ getAll: () => [], set: () => {} }) }));
 
 import {
+  BROWSER_SETTINGS,
   SupabaseSettingsError,
   holdsSecretKey,
   keyKind,
@@ -128,17 +129,44 @@ describe("publishableKey", () => {
 });
 
 describe("publicSettingsProblems", () => {
-  it("checks every NEXT_PUBLIC_ setting on its own and names each one holding a secret key", () => {
+  it("checks each setting built into the pages on its own, and names each one holding a secret key", () => {
     expect(publicSettingsProblems({ NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: PUBLISHABLE, NEXT_PUBLIC_SUPABASE_ANON_KEY: LEGACY_ANON, NEXT_PUBLIC_SUPABASE_URL: URL_ })).toEqual([]);
     const problems = publicSettingsProblems({
+      NEXT_PUBLIC_SUPABASE_URL: `${URL_}?apikey=${LEGACY_SERVICE}`,
       NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: PUBLISHABLE,
       NEXT_PUBLIC_SUPABASE_ANON_KEY: SECRET,
-      NEXT_PUBLIC_SUPABASE_SECRET_KEY: LEGACY_SERVICE,
       SUPABASE_SECRET_KEY: SECRET, // a server-only setting is where the secret key belongs
     });
     expect(problems).toHaveLength(2);
-    expect(problems[0]).toMatch(/^NEXT_PUBLIC_SUPABASE_ANON_KEY holds a SECRET key/);
-    expect(problems[1]).toMatch(/^NEXT_PUBLIC_SUPABASE_SECRET_KEY holds a SECRET key/);
+    expect(problems[0]).toMatch(/^NEXT_PUBLIC_SUPABASE_URL holds a SECRET key/);
+    expect(problems[1]).toMatch(/^NEXT_PUBLIC_SUPABASE_ANON_KEY holds a SECRET key/);
+  });
+
+  it("leaves alone the NEXT_PUBLIC_ settings the app never names, which are never built into the pages", () => {
+    expect(
+      publicSettingsProblems({
+        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: PUBLISHABLE,
+        NEXT_PUBLIC_VERCEL_GIT_COMMIT_MESSAGE: "Accept sb_secret_ keys in SUPABASE_SECRET_KEY",
+        NEXT_PUBLIC_VERCEL_ENV: "production",
+      }),
+    ).toEqual([]);
+  });
+
+  // Next.js builds in the value of every NEXT_PUBLIC_ setting the code spells out. If someone adds one and forgets
+  // the list, a secret key in it would be published without the build stopping, so this fails first.
+  it("lists exactly the NEXT_PUBLIC_ settings the code names", () => {
+    const SRC = join(__dirname, "..", "..", "src");
+    const files = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const full = join(dir, name);
+        return statSync(full).isDirectory() ? files(full) : /\.(tsx?|jsx?|mjs)$/.test(name) ? [full] : [];
+      });
+    const named = new Set<string>();
+    for (const file of files(SRC)) {
+      const code = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      for (const m of code.matchAll(/\bNEXT_PUBLIC_[A-Z0-9_]+/g)) named.add(m[0]);
+    }
+    expect([...named].sort()).toEqual([...BROWSER_SETTINGS].sort());
   });
 });
 
@@ -261,10 +289,18 @@ describe("the build refuses a secret key in the browser's setting", () => {
     expect(await load()).toBeTruthy();
   });
 
-  it("stops when any other NEXT_PUBLIC_ setting holds a secret key", async () => {
+  it("stops when the project address setting, also built into the pages, holds a secret key", async () => {
     vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE);
-    vi.stubEnv("NEXT_PUBLIC_SUPABASE_SECRET_KEY", SECRET);
-    await expect(load()).rejects.toThrow(/^NEXT_PUBLIC_SUPABASE_SECRET_KEY holds a SECRET key/);
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", `${URL_}?apikey=${SECRET}`);
+    await expect(load()).rejects.toThrow(/^NEXT_PUBLIC_SUPABASE_URL holds a SECRET key/);
+  });
+
+  // Vercel adds NEXT_PUBLIC_VERCEL_... settings to every build of a Next.js project, the commit message among them.
+  // The app never names them, so they are not built into the pages, and a commit about sb_secret_ keys must still deploy.
+  it("does not stop for a NEXT_PUBLIC_ setting the app never names, such as Vercel's commit message", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE);
+    vi.stubEnv("NEXT_PUBLIC_VERCEL_GIT_COMMIT_MESSAGE", "Accept sb_secret_ keys in SUPABASE_SECRET_KEY");
+    expect(await load()).toBeTruthy();
   });
 });
 

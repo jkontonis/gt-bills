@@ -2,8 +2,9 @@ import type { NextConfig } from "next";
 import { publicSettingsProblems } from "./src/lib/supabase/keys";
 
 // The browser's Supabase key is built into every page, and so is the old setting it falls back to, whether or not
-// the fallback is used. A secret key in either (or in any other NEXT_PUBLIC_ setting) would be published to anyone
-// who opens the app, so the build (and `next dev`) stops here instead, naming each setting to fix.
+// the fallback is used (and so is the project's address). A secret key in any of these would be published to anyone
+// who opens the app, so the build (and `next dev`) stops here instead, naming each setting to fix. NEXT_PUBLIC_
+// settings the code never names (Vercel adds some to every build) are not built in, and are left alone.
 const keyProblems = publicSettingsProblems(process.env);
 if (keyProblems.length > 0) throw new Error(keyProblems.join("\n"));
 

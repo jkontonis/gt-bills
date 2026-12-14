@@ -3,7 +3,7 @@
  * middleware, the browser and server clients, and the service-role Repo all come through this file).
  *
  *   NEXT_PUBLIC_SUPABASE_URL               the project's address
- *   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY   the publishable key, sb_publishable_... (Supabase: Settings > API Keys).
+ *   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY   the publishable key, sb_publishable_... (Supabase: Project Settings > API Keys).
  *                                          Safe in a browser: row-level security decides what it can reach.
  *   SUPABASE_SECRET_KEY                    a secret key, sb_secret_... (same page). Server only: it gets past
  *                                          row-level security.
@@ -63,23 +63,32 @@ export function holdsSecretKey(value: string | undefined): boolean {
  */
 export function publishableKeyProblem(key: string | undefined, setting = "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"): string | null {
   if (!holdsSecretKey(key)) return null;
-  return `${setting} holds a SECRET key, which would be sent to every browser. Take it out of that setting (the browser's setting takes only the publishable key, sb_publishable_...), and make a new secret key in Supabase (Settings > API Keys) because this one may have been seen.`;
+  return `${setting} holds a SECRET key, which would be sent to every browser. Take it out of that setting (the browser's setting takes only the publishable key, sb_publishable_...), and make a new secret key in Supabase (Project Settings > API Keys) because this one may have been seen.`;
 }
 
 /**
- * Every NEXT_PUBLIC_ setting that holds a secret or service-role key, one message each (empty when none does).
- * Next.js builds the value of every NEXT_PUBLIC_ setting the code names into the pages, and the app names two for
- * the browser's key: the new NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and, as a fallback, the old
- * NEXT_PUBLIC_SUPABASE_ANON_KEY. Both are built in even when only the first is used, so each one is checked on its
- * own, and so is every other NEXT_PUBLIC_ setting. next.config.ts passes process.env and stops the build (and
- * `next dev`) on any of these.
+ * The NEXT_PUBLIC_ settings the app's code names, which is every one Next.js builds into the pages: it writes in the
+ * value of each NEXT_PUBLIC_ setting the code spells out, and of no other. There are two for the browser's key, the
+ * new NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and, as a fallback, the old NEXT_PUBLIC_SUPABASE_ANON_KEY, and both are
+ * built in even when only the first is used. (tests/supabase/keys.test.ts fails if the code names one not listed.)
+ */
+export const BROWSER_SETTINGS = [
+  "NEXT_PUBLIC_SUPABASE_URL",
+  "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+  "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+] as const;
+
+/**
+ * Each setting that is built into the pages (BROWSER_SETTINGS) and holds a secret or service-role key, one message
+ * each, checked one by one, not only the one in use (empty when none does). next.config.ts passes process.env and
+ * stops the build (and `next dev`) on any of these. Other NEXT_PUBLIC_ settings are never built in, so they are not
+ * looked at: Vercel adds its own for every build, NEXT_PUBLIC_VERCEL_GIT_COMMIT_MESSAGE among them, and a commit
+ * message that mentions sb_secret_ must not stop a deployment.
  */
 export function publicSettingsProblems(settings: Record<string, string | undefined>): string[] {
-  return Object.keys(settings)
-    .filter((name) => name.startsWith("NEXT_PUBLIC_"))
-    .sort()
-    .map((name) => publishableKeyProblem(settings[name], name))
-    .filter((problem): problem is string => problem !== null);
+  return BROWSER_SETTINGS.map((name) => publishableKeyProblem(settings[name], name)).filter(
+    (problem): problem is string => problem !== null,
+  );
 }
 
 /** What is wrong with a value for the server's key, or null when nothing is. */
@@ -87,7 +96,7 @@ export function secretKeyProblem(key: string | undefined): string | null {
   if (!key) return null;
   const kind = keyKind(key);
   if (kind === "publishable" || kind === "anon") {
-    return "SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) holds the publishable key. The server needs a secret key (sb_secret_..., from Supabase Settings > API Keys).";
+    return "SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) holds the publishable key. The server needs a secret key (sb_secret_..., from Supabase Project Settings > API Keys).";
   }
   return null;
 }
