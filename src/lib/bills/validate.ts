@@ -16,7 +16,8 @@ import { formatMoney, isCents } from "@/lib/money";
 import { formatQuantity } from "@/lib/reckon/qbxml";
 import { sameBusinessName } from "@/lib/text";
 import type { AppSettings, Bill, BillLine, BillWithLines, Issue, RefData, SupplierLineRule, SupplierSettings } from "@/lib/types";
-import { figuresRead, gstFreeLinesOnDocument, gstFreeOnDocument, readingBearsOut, readingMismatch, rememberedLine, type FiguresRead, type ReadingMismatch } from "./derive";
+import { readsAsEarlierBalance } from "./balances";
+import { earlierBalancesRead, figuresRead, gstFreeLinesOnDocument, gstFreeOnDocument, readingBearsOut, readingMismatch, rememberedLine, type FiguresRead, type ReadingMismatch } from "./derive";
 import { findTaxCode, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive } from "./gst";
 import { checkItems } from "./inReckon";
 import { DUPLICATE_IN_APP, inAppDuplicateKey, tickKey, warningKey } from "./ticks";
@@ -45,19 +46,18 @@ export interface ValidateContext extends BillCheckContext {
   rules?: readonly SupplierLineRule[];
   /**
    * What is known of the supplier's bills among `duplicates` that went into Reckon for a total other than their own
-   * (lib/bills/duplicates reckonLandings): it tells a difference the supplier's tax code could have made from one that
-   * has another cause (see landedDifferently). Left out, every such bill whose note is still open counts.
+   * (lib/bills/duplicates reckonLandings): when staff last looked at the supplier in Reckon (see landedDifferently).
+   * Left out, every such bill whose note is still open counts.
    */
   landings?: ReckonLandings;
 }
 
 /** See ValidateContext.landings. */
 export interface ReckonLandings {
-  /** The lines of those bills, by bill id: a difference their accounts' default tax codes explain is not the supplier's. */
-  lines: ReadonlyMap<string, readonly BillLine[]>;
   /**
    * When a person marked each of those bills "Checked in Reckon" on the note that Reckon had worked the GST out
-   * itself, by bill id (an ISO time). Such a bill, and any of the supplier's bills sent before it was checked, no
+   * itself, by bill id (an ISO time), for the notes that did not put the difference down to the bill's accounts
+   * (inReckon totalsNoteIn "totals"). Such a bill, and any of the supplier's bills sent before it was checked, no
    * longer count: staff have looked at the supplier in Reckon since.
    */
   checkedAt: ReadonlyMap<string, string>;
@@ -583,19 +583,28 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     // reviewer is told the amount and has to look.
     const rateOf = (l: BillLine) => rateFor(l.tax_code, refData.taxCodes);
     const taxableEx = lines.reduce((a, l) => a + ((rateOf(l) ?? 0) > 0 ? l.amount_ex_cents : 0), 0);
-    if (summary && totalOk && linesGst > 0) {
+    // A row of the reading that reads as money carried over from another invoice (lib/bills/balances), where the
+    // reading's lines bear the total out, is inside this bill's total: that is put to the reviewer however the document
+    // marks the row, and on a bill that claims no GST at all as well (second repair round, LINES-GSTFREE).
+    const carriedRead = summary && totalOk ? balancesInTotal(bill, total, statedGst ?? linesGst, ctx) : [];
+    if (summary && totalOk && (linesGst > 0 || carriedRead.length > 0)) {
       const freeEx = lines.reduce((a, l) => a + (rateOf(l) === 0 ? l.amount_ex_cents : 0), 0);
       if (freeEx > 0) {
+        // (a row that reads as carried over never counts as marked: lib/bills/derive gstFreeLinesOnDocument)
         const marked = gstFreeMarked(bill, total, statedGst ?? linesGst, ctx);
-        if (marked !== freeEx) {
-          const said = marked > 0 ? `The lines read from the document mark ${formatMoney(marked)} as GST-free, not ${formatMoney(freeEx)}.` : "Nothing read from the document marks that amount as GST-free.";
-          warnings.push(
-            warning(
-              "gst_free_part_unexplained",
-              `${formatMoney(freeEx)} of this ${docWord} is treated as GST-free, because the GST (${formatMoney(linesGst)}) only covers ${formatMoney(taxableEx)}. ${said} A balance brought forward from an earlier invoice, or a total or GST that was misread, looks exactly the same. Check the document: correct the total or the GST if one is wrong, or tick this once you have seen that ${formatMoney(freeEx)} of it really is GST-free.`,
-              { field: "total_cents" },
-            ),
-          );
+        if (marked !== freeEx || carriedRead.length > 0) {
+          const because = linesGst > 0 ? `, because the GST (${formatMoney(linesGst)}) only covers ${formatMoney(taxableEx)}` : `: this ${docWord} claims no GST`;
+          let message: string;
+          if (carriedRead.length === 0) {
+            const said = marked > 0 ? `The lines read from the document mark ${formatMoney(marked)} as GST-free, not ${formatMoney(freeEx)}.` : "Nothing read from the document marks that amount as GST-free.";
+            message = `${formatMoney(freeEx)} of this ${docWord} is treated as GST-free${because}. ${said} A balance brought forward from an earlier invoice, or a total or GST that was misread, looks exactly the same. Check the document: correct the total or the GST if one is wrong, or tick this once you have seen that ${formatMoney(freeEx)} of it really is GST-free.`;
+          } else {
+            const rows = listed(carriedRead.map((r) => `"${r.description}" (${formatMoney(Math.abs(r.amountCents))})`));
+            const one = carriedRead.length === 1;
+            const besides = marked > 0 ? ` Apart from ${one ? "that row" : "those rows"}, the lines read from the document mark ${formatMoney(marked)} as GST-free.` : "";
+            message = `${formatMoney(freeEx)} of this ${docWord} is treated as GST-free${because}. Among the lines read from the document, ${rows} ${one ? "reads" : "read"} as ${CARRIED_OVER}, and the total here includes ${one ? "it" : "them"}. ${carriedNotThis(one, false)}${besides} Check the document: take ${one ? "that amount" : "those amounts"} off the total if ${one ? "it is" : "they are"} owed on an earlier invoice, or tick this once you have seen that ${formatMoney(freeEx)} of this ${docWord} really is GST-free and part of this invoice.`;
+          }
+          warnings.push(warning("gst_free_part_unexplained", message, { field: "total_cents" }));
         }
       }
     }
@@ -607,20 +616,43 @@ function inspect(bill: BillWithLines, ctx: ValidateContext): { errors: Issue[]; 
     // not mark GST-free, and that no person has coded GST-free before either (see codedGstFreeByAPerson). A supplier of
     // whole birds and cartons whose invoices mark only the cartons is the everyday case: once the birds are remembered
     // as GST-free, or the supplier's usual tax code is GST-free, their invoices go through with nothing to tick.
-    if (!summary && totalOk && linesGst > 0) {
-      const unmarked = gstFreeLinesNotMarked(bill, lines, total, statedGst ?? linesGst, rateOf, ctx).filter((l) => !codedGstFreeByAPerson(l, bill, ctx));
-      if (unmarked.length > 0) {
-        const one = unmarked.length === 1;
-        const named = listed(unmarked.map((l) => `${lineLabel(l)}, ${formatMoney(l.amount_ex_cents)}`), "; ");
-        const freeEx = unmarked.reduce((a, l) => a + l.amount_ex_cents, 0);
+    //
+    // A GST-free line that reads as money carried over from another invoice (lib/bills/balances: "Brought forward",
+    // "B/F", "Balance due", "Amount overdue", "Payment received" ...) is always put to a person: whether the document
+    // marks it, a remembered line or the supplier's usual tax code codes it GST-free, or the bill claims no GST at all
+    // (second repair round, LINES-GSTFREE).
+    if (!summary && totalOk) {
+      const gstFreeLine = (l: BillLine) => rateOf(l) === 0 && l.amount_ex_cents !== 0 && l.gst_cents === 0;
+      const carried = new Set(lines.filter((l) => gstFreeLine(l) && readsAsEarlierBalance(l.description)));
+      const unmarked = new Set(linesGst > 0 ? gstFreeLinesNotMarked(bill, lines, total, statedGst ?? linesGst, rateOf, ctx).filter((l) => !codedGstFreeByAPerson(l, bill, ctx)) : []);
+      const asked = lines.filter((l) => carried.has(l) || unmarked.has(l));
+      if (asked.length > 0) {
+        const one = asked.length === 1;
+        const named = listed(asked.map((l) => `${lineLabel(l)}, ${formatMoney(l.amount_ex_cents)}`), "; ");
+        const freeEx = asked.reduce((a, l) => a + l.amount_ex_cents, 0);
         const inAll = one ? "" : ` (${formatMoney(freeEx)} in all)`;
-        warnings.push(
-          warning(
-            "gst_free_part_unexplained",
-            `${named}${inAll}, ${one ? "is" : "are"} treated as GST-free because the GST (${formatMoney(linesGst)}) only covers ${formatMoney(taxableEx)}. Nothing read from the document marks ${one ? "that line" : "those lines"} as GST-free. A balance brought forward from an earlier invoice, or a total or GST that was misread, looks exactly the same. Check the document: remove the line or correct the figures if one is wrong, or tick this once you have seen that ${one ? "it really is" : "they really are"} GST-free.`,
-            { field: "total_cents", line: unmarked[0].position },
-          ),
-        );
+        const plain = asked.filter((l) => !carried.has(l));
+        const over = asked.filter((l) => carried.has(l));
+        const labels = (ls: BillLine[]) => listed(ls.map(lineLabel));
+        const parts = [
+          linesGst > 0
+            ? `${named}${inAll}, ${one ? "is" : "are"} treated as GST-free because the GST (${formatMoney(linesGst)}) only covers ${formatMoney(taxableEx)}.`
+            : `${named}${inAll}, ${one ? "is" : "are"} coded GST-free.`,
+        ];
+        if (plain.length > 0) parts.push(`Nothing read from the document marks ${over.length === 0 ? (one ? "that line" : "those lines") : labels(plain)} as GST-free.`);
+        if (over.length > 0) {
+          const who = plain.length === 0 ? (one ? "It reads" : "They read") : `${labels(over)} ${over.length === 1 ? "reads" : "read"}`;
+          parts.push(`${who} as ${CARRIED_OVER}. ${carriedNotThis(over.length === 1, true)}`);
+        }
+        if (plain.length > 0) {
+          parts.push("A balance brought forward from an earlier invoice, or a total or GST that was misread, looks exactly the same.");
+          parts.push(`Check the document: remove the line or correct the figures if one is wrong, or tick this once you have seen that ${one ? "it really is" : "they really are"} GST-free.`);
+        } else {
+          parts.push(
+            `Check the document: remove ${one ? "the line" : "those lines"} and take ${one ? "it" : "them"} off the total if ${one ? "it is" : "they are"} owed on an earlier invoice, or tick this once you have seen that ${one ? "it really is" : "they really are"} part of this invoice and GST-free.`,
+          );
+        }
+        warnings.push(warning("gst_free_part_unexplained", parts.join(" "), { field: "total_cents", line: asked[0].position }));
       }
     }
 
@@ -792,13 +824,17 @@ function recalculatedBy(
 
 /**
  * The supplier's bills among `others` that went into Reckon for a total other than their own and still say so in an
- * open note recorded because Reckon worked the GST out itself (`open`), and those whose note about that a person has
- * marked "Checked in Reckon" (`checked`). Newest sent first. lib/bills/duplicates reckonLandings asks this to know
- * what to look up; landedDifferently decides with what it found.
+ * open note recorded because Reckon worked the GST out itself (`open`), and those whose note a person has marked
+ * "Checked in Reckon" (`checked`). Newest sent first. lib/bills/duplicates reckonLandings asks this to know what to
+ * look up; landedDifferently decides with what it found.
  *
- * Only a note that is exactly the one recorded for Reckon's own GST (inReckon checkItems "totals") counts as open:
- * not a bill that went in on an earlier send before it was changed here (a send written off and made again: the
- * difference is that change), and not a bill Reckon holds twice.
+ * Only a note that is exactly the one recorded for Reckon's own GST with nothing to explain it (inReckon checkItems
+ * "totals") counts as open: not a bill that went in on an earlier send before it was changed here (a send written off
+ * and made again: the difference is that change), not a bill Reckon holds twice, and not a bill whose difference the
+ * default tax codes of its accounts explained to the cent when the note was written ("totals_account"; lib/bills/
+ * posting recordPosted). That last is decided once, with the lists as they were for the send, and never again against
+ * the accounts as they are today: staff who then remove the account's default tax code, as the note tells them to,
+ * have not made the bill evidence against the supplier (second repair round, R3-EVIDENCE, after the second attack).
  */
 export function reckonLandingCandidates(bill: Pick<Bill, "id" | "supplier_list_id">, others: readonly Bill[]): { open: Bill[]; checked: Bill[] } {
   const open: Bill[] = [];
@@ -820,40 +856,51 @@ export function reckonLandingCandidates(bill: Pick<Bill, "id" | "supplier_list_i
  * supplier (see recalculatedBy). `ctx.duplicates` holds the supplier's recent bills. Null when there is none. A bill
  * does not count:
  *   * when it is not among reckonLandingCandidates' `open`: its difference came from a change made here after an
- *     earlier send, or a person has marked it "Checked in Reckon";
- *   * when the default tax codes of its lines' accounts explain the difference to the cent (`ctx.landings.lines`);
+ *     earlier send, the default tax codes of its accounts explained it when it was sent, or a person has marked it
+ *     "Checked in Reckon";
  *   * when it was sent before a person last marked one of the supplier's such bills "Checked in Reckon"
- *     (`ctx.landings.checkedAt`), not counting a bill whose difference its accounts explain.
+ *     (`ctx.landings.checkedAt`, which holds only the checks of notes its accounts did not explain).
+ * Nothing here is worked out again from the lines of those bills against the accounts as they are today.
  */
 function landedDifferently(bill: Pick<Bill, "id" | "supplier_list_id">, ctx: ValidateContext): Bill | null {
   const { open, checked } = reckonLandingCandidates(bill, ctx.duplicates);
-  const known = ctx.landings;
-  const byAccounts = (b: Bill) => {
-    const lines = known?.lines.get(b.id);
-    return lines !== undefined && explainedByAccounts(b, lines, ctx);
-  };
   let lastChecked = "";
   for (const b of checked) {
-    const at = known?.checkedAt.get(b.id);
-    if (at && at > lastChecked && !byAccounts(b)) lastChecked = at;
+    const at = ctx.landings?.checkedAt.get(b.id);
+    if (at && at > lastChecked) lastChecked = at;
   }
   for (const b of open) {
     if (lastChecked && (b.posted_at ?? "") <= lastChecked) continue;
-    if (byAccounts(b)) continue;
     return b;
   }
   return null;
 }
 
 /**
- * True when Reckon's total for a bill is exactly what the default tax codes of its lines' accounts make of it: Reckon
- * worked the GST out on those lines (recalculatedBy, the account part) and nothing else changed. Amounts sent
- * including GST keep their total, so there the accounts explain no difference in totals.
+ * The accounts whose default tax codes explain, to the cent, why Reckon took a bill for `reckonTotal` and not its own
+ * total: Reckon worked the GST out itself on the lines coded to them (recalculatedBy, the account part), and nothing
+ * else changed. Their names in Reckon, in line order. Null when they do not explain it: the totals agree, no line's
+ * account has a default tax code, what those accounts would make of it is not Reckon's total, or amounts are sent
+ * including GST (the total is kept, so an account explains no difference in totals).
+ *
+ * lib/bills/posting recordPosted asks this once, when the note about the difference is written, with the lists as
+ * they are for the send, and the note keeps the answer (inReckon totalsByAccountsMessage). Never throws.
  */
-function explainedByAccounts(b: Bill, lines: readonly BillLine[], ctx: BillCheckContext): boolean {
-  if (ctx.settings.amounts_mode === "gross" || !isCents(b.total_cents) || !isCents(b.reckon_total_cents)) return false;
-  const { shift } = recalculatedBy(lines, ctx, null);
-  return shift !== 0 && b.total_cents + shift === b.reckon_total_cents;
+export function accountsExplainingTotal(bill: Pick<BillWithLines, "total_cents" | "lines">, reckonTotal: number, ctx: BillCheckContext): string[] | null {
+  try {
+    if (ctx.settings.amounts_mode === "gross" || !isCents(bill.total_cents) || !isCents(reckonTotal) || bill.total_cents === reckonTotal) return null;
+    const lines = bill.lines.slice().sort((a, b) => a.position - b.position);
+    const { lines: moved, shift } = recalculatedBy(lines, ctx, null);
+    if (shift === 0 || bill.total_cents + shift !== reckonTotal) return null;
+    const names: string[] = [];
+    for (const line of lines) {
+      const name = moved.get(line)?.account?.full_name;
+      if (name && !names.includes(name)) names.push(name);
+    }
+    return names.length > 0 ? names : null;
+  } catch {
+    return null;
+  }
 }
 
 function documentFigures(bill: Bill): FiguresRead | null {
@@ -896,6 +943,11 @@ function gstFreeLinesNotMarked(
   for (const line of lines) {
     // a GST-free code with GST on the line is an error of its own (line_gst_on_zero_rate)
     if (rateOf(line) !== 0 || line.amount_ex_cents === 0 || line.gst_cents !== 0) continue;
+    // a line that reads as carried over from another invoice is never answered for by a mark (lib/bills/balances)
+    if (readsAsEarlierBalance(line.description)) {
+      out.push(line);
+      continue;
+    }
     const at = marked.findIndex((amount) => amount === line.amount_ex_cents);
     if (at >= 0) marked.splice(at, 1);
     else out.push(line);
@@ -903,13 +955,27 @@ function gstFreeLinesNotMarked(
   return out;
 }
 
+/** How a row that reads as carried over from another invoice is described to the reviewer (lib/bills/balances). */
+const CARRIED_OVER = "money carried over from an earlier invoice (a balance brought forward, an amount overdue, or a payment)";
+/** Why such a row is put to the reviewer: `coded` when it is a line of the bill (it may have been coded before). */
+function carriedNotThis(one: boolean, coded: boolean): string {
+  const how = coded ? `${one ? "it is" : "they are"} marked or ${one ? "was" : "were"} coded before` : `the document marks ${one ? "it" : "them"}`;
+  return `${one ? "That is" : "Those are"} not part of this invoice, however ${how}: the earlier invoice's bill already has ${one ? "it" : "them"}, and entered here ${one ? "it" : "they"} would be in Reckon twice.`;
+}
+
 /**
- * Words that mark a line as money carried over from earlier invoices rather than something supplied on this one:
- * "Balance brought forward", "Bal b/f", "Previous balance", "Overdue amount", "Arrears". Such a line does not belong
- * on the bill at all, however it was coded before.
+ * The rows of a summary bill's reading that read as money carried over from another invoice, when the reading's lines
+ * bear the bill's total and GST out: the total then holds them. Empty otherwise (when the lines do not bear the total
+ * out, reading_lines_mismatch says so). Never throws.
  */
-const EARLIER_BALANCE =
-  /\b(?:balance|bal)\b.*(?:\b(?:brought|carried|forward|fwd|owing|outstanding|overdue|previous)\b|\b[bc]\/f\b)|\b(?:previous|prior|opening|overdue|outstanding|unpaid)\b.*\b(?:balance|invoices?|amount|account)\b|\barrears\b/i;
+function balancesInTotal(bill: Bill, total: number, gst: number | null, ctx: BillCheckContext): Array<{ description: string; amountCents: number }> {
+  try {
+    const rows = earlierBalancesRead(bill.extraction);
+    return rows.length > 0 && readingBearsOut(bill.extraction, { totalCents: total, gstCents: gst }, ctx) ? rows : [];
+  } catch {
+    return [];
+  }
+}
 
 /**
  * True when a person stands behind a GST-free line's tax code, so that it is not GST-free only because the sums need
@@ -921,7 +987,7 @@ const EARLIER_BALANCE =
  */
 function codedGstFreeByAPerson(line: BillLine, bill: Bill, ctx: ValidateContext): boolean {
   const description = typeof line.description === "string" ? line.description : "";
-  if (EARLIER_BALANCE.test(description)) return false;
+  if (readsAsEarlierBalance(description)) return false;
   const gstFree = (code: string | null | undefined) => !!code?.trim() && rateFor(code, ctx.refData.taxCodes) === 0;
   const supplier = ctx.supplierSettings && ctx.supplierSettings.supplier_list_id === bill.supplier_list_id ? ctx.supplierSettings : null;
   if (gstFree(supplier?.default_tax_code)) return true;

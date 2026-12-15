@@ -11,7 +11,7 @@ import { postBills } from "@/lib/bills/posting";
 import { reconcileBill } from "@/lib/bills/reconcile";
 import { billAnswer, Refusal } from "@/lib/bills/service";
 import type { BillWithLines } from "@/lib/types";
-import { accountId, approveAgain, approvedBill, closeWorlds, ELECTRICITY, enterInReckon, FREIGHT_IN, fresh, inReckon, isStaffSentence, line, MALLEE, processedWith, world, type World } from "./helpers";
+import { accountId, approveAgain, approvedBill, closeWorlds, copyLists, ELECTRICITY, enterInReckon, FREIGHT_IN, fresh, inReckon, isStaffSentence, line, MALLEE, processedWith, world, type World } from "./helpers";
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -37,6 +37,15 @@ async function landedForADifferentTotal(w: World): Promise<{ bill: BillWithLines
   const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
   expect(result.status).toBe("posted");
   expect(result.check_in_reckon).toBeTruthy();
+  return { bill: await fresh(w, bill.id), note: result.check_in_reckon! };
+}
+
+/** The same for an electricity bill with this Ref No. */
+async function landedForADifferentTotalAs(w: World, ref: string): Promise<{ bill: BillWithLines; note: string }> {
+  const bill = await electricityBill(w, { ref_number: ref });
+  const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+  expect(result.status).toBe("posted");
+  expect(result.check_in_reckon).toContain(`coded to ${ELECTRICITY},`);
   return { bill: await fresh(w, bill.id), note: result.check_in_reckon! };
 }
 
@@ -408,5 +417,116 @@ describe("before the next bill from a supplier whose last one landed with a diff
     expect(resent.check_in_reckon).toContain("went into Reckon on an earlier send");
     expect(totalsApart(await fresh(w, bill.id))).toEqual({ ours: 22000, reckons: 11000, over: -11000 });
     expect(await warned(w, next.id)).toEqual([]);
+  });
+
+  // -------------------------------------------------------------------------------------------------------------------
+  // After the second attack (R3-EVIDENCE): whether the accounts explain a difference is decided when the note is
+  // written, at the send, and kept on it. It used to be worked out each time from the bill's lines against today's
+  // account list, and only for the 20 newest such bills.
+  // -------------------------------------------------------------------------------------------------------------------
+  /** The default tax code of an account in Reckon (set the way an admin would there). */
+  const accountTaxCode = (w: World, fullName: string, code: string | null) => {
+    (w.company as unknown as { accountList: Array<{ fullName: string; taxCode: string | null }> }).accountList.find((a) => a.fullName === fullName)!.taxCode = code;
+  };
+
+  it("R3-EVIDENCE: the note says the account explains the difference, and names it", async () => {
+    const w = await recalculatingWorld();
+    const { note } = await landedForADifferentTotal(w);
+    expect(note).toBe(
+      "This bill is in Reckon, but the totals differ: Reckon has $110.00 and this bill is for $110.01. Open it in Reckon and check the GST on each line. " +
+        `The difference is exactly the GST Reckon works out itself on the lines coded to ${ELECTRICITY}, an account with a default tax code of its own in Reckon. ` +
+        "To stop that happening on the next bill, remove the default tax code from the account in Reckon, then refresh the lists in Settings.",
+    );
+    expect(isStaffSentence(note)).toBe(true);
+    // a difference the supplier's own tax code made is written as before
+    supplierCarriesATaxCode(w);
+    const byCode = await landedBySupplierCode(w, "BCE-500");
+    expect(byCode.post_error).toBe("This bill is in Reckon, but the totals differ: Reckon has $11.06 and this bill is for $11.05. Open it in Reckon and check the GST on each line.");
+  });
+
+  it("R3-EVIDENCE: once staff remove the account's default tax code as the note says, the bill still says nothing about the supplier", async () => {
+    const w = await recalculatingWorld();
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    const { bill: power } = await landedForADifferentTotal(w);
+    const next = await nextOne(w, "Bass Coast Energy", "BCE-600");
+    expect(await warned(w, next.id)).toEqual([]);
+    // "remove the default tax code from the account in Reckon, then refresh the lists in Settings"; the note stays open
+    accountTaxCode(w, ELECTRICITY, null);
+    await copyLists(w);
+    expect((await w.repo.getRefData({ includeInactive: true })).accounts.find((a) => a.full_name === ELECTRICITY)?.tax_code).toBeNull();
+    expect(needsCheckInReckon(await fresh(w, power.id))).toBe(true);
+    expect(await warned(w, next.id)).toEqual([]);
+    // the next electricity bill is not warned for its account either now: the account has no default tax code
+    const alsoPower = await electricityBill(w, { ref_number: "BCE-601", status: "needs_review", approved_by: null, approved_at: null, approved_version: null });
+    expect(await warned(w, alsoPower.id)).toEqual([]);
+  });
+
+  it("R3-EVIDENCE: however many of them are open, bills the accounts explained are never counted against the supplier", async () => {
+    const w = await recalculatingWorld();
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    for (let i = 0; i < 23; i++) {
+      w.advance(60_000);
+      await landedForADifferentTotalAs(w, `BCE-M${i}`);
+    }
+    const next = await nextOne(w, "Bass Coast Energy", "BCE-NEXT");
+    expect(await warned(w, next.id)).toEqual([]);
+    // nothing about those bills is looked up to know it: no bill is read again
+    const reads = vi.spyOn(w.repo, "getBill");
+    const events = vi.spyOn(w.repo, "listEvents");
+    await billAnswer(w.ctx, next.id);
+    expect(reads.mock.calls.map(([id]) => id)).toEqual([next.id]);
+    expect(events).not.toHaveBeenCalled();
+    // and a bill the supplier's own tax code landed differently, sent before all of them, is found behind them
+    const w2 = await recalculatingWorld();
+    await w2.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    bassCoastTaxCode(w2, "NCG");
+    const byCode = await landedBySupplierCode(w2, "BCE-OLD");
+    bassCoastTaxCode(w2, null);
+    for (let i = 0; i < 23; i++) {
+      w2.advance(60_000);
+      await landedForADifferentTotalAs(w2, `BCE-N${i}`);
+    }
+    const next2 = await nextOne(w2, "Bass Coast Energy", "BCE-NEXT");
+    expect((await warned(w2, next2.id))[0]?.message).toContain(`(Ref No. ${byCode.ref_number})`);
+  });
+
+  it("R3-EVIDENCE: marking a bill the accounts explained as checked does not clear the supplier's other bills", async () => {
+    const w = await recalculatingWorld();
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    supplierCarriesATaxCode(w);
+    const byCode = await landedBySupplierCode(w, "BCE-700");
+    bassCoastTaxCode(w, null);
+    w.advance(60_000);
+    const { bill: power, note } = await landedForADifferentTotalAs(w, "BCE-701");
+    const next = await nextOne(w, "Bass Coast Energy", "BCE-710");
+    expect((await warned(w, next.id))[0].message).toContain(`(Ref No. ${byCode.ref_number})`);
+    // the electricity bill is corrected in Reckon and marked checked: that is about the account, not the supplier
+    w.advance(60_000);
+    await markCheckedInReckon(w.ctx, power.id, note, w.staff.id);
+    expect(needsCheckInReckon(await fresh(w, power.id))).toBe(false);
+    expect((await warned(w, next.id))[0].message).toContain(`(Ref No. ${byCode.ref_number})`);
+    // marking the supplier's own bill checked does
+    w.advance(60_000);
+    await markCheckedInReckon(w.ctx, byCode.id, byCode.post_error!, w.staff.id);
+    expect(await warned(w, next.id)).toEqual([]);
+  });
+
+  it("R3-EVIDENCE: when the lists cannot be read at the send, the plain note is written and the bill counts", async () => {
+    const w = await recalculatingWorld();
+    await w.repo.saveSettings({ reckon_uses_supplier_tax_code: true });
+    const bill = await electricityBill(w, { ref_number: "BCE-800" });
+    const real = w.repo.getRefData.bind(w.repo);
+    let calls = 0;
+    // the first read of the lists after the bill is claimed (by the note) fails; everything before it works
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const spy = vi.spyOn(w.repo, "getRefData").mockImplementation(async (opts) => {
+      if (w.mock.calls.some((c) => c.qbxml?.includes("<BillAddRq")) && calls++ === 0) throw new Error("lists unavailable");
+      return real(opts);
+    });
+    const [result] = await postBills(w.ctx, [bill.id], { id: w.staff.id });
+    spy.mockRestore();
+    expect(result.check_in_reckon).toBe("This bill is in Reckon, but the totals differ: Reckon has $110.00 and this bill is for $110.01. Open it in Reckon and check the GST on each line.");
+    const next = await nextOne(w, "Bass Coast Energy", "BCE-810");
+    expect((await warned(w, next.id))[0].message).toContain("(Ref No. BCE-800)");
   });
 });

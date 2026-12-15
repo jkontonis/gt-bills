@@ -9,8 +9,8 @@
  * settings.reckon_uses_supplier_tax_code) and says what the bill would come to.
  */
 import { describe, expect, it } from "vitest";
-import { EARLIER_SEND, heldTwiceMessage, totalMismatchMessage } from "@/lib/bills/inReckon";
-import { canApprove, validateBill, type ReckonLandings, type ValidateContext } from "@/lib/bills/validate";
+import { EARLIER_SEND, checkItems, heldTwiceMessage, reckonCheckView, totalMismatchMessage, totalsByAccountsMessage, totalsNoteIn } from "@/lib/bills/inReckon";
+import { accountsExplainingTotal, canApprove, validateBill, type ReckonLandings, type ValidateContext } from "@/lib/bills/validate";
 import type { Bill, BillLine, BillWithLines, Issue } from "@/lib/types";
 import { ACC_POULTRY, ACC_TAXED, ITEM_CARTON, TODAY, bill, billLine, readingOf, refData, settings, ticksFor } from "./helpers";
 
@@ -195,7 +195,7 @@ describe("M-2: a bill Reckon would land with a different total is warned about b
 // when nothing else explains the difference and nobody has looked at it in Reckon since.
 describe("R3-EVIDENCE: which earlier bills count as evidence that Reckon works this supplier's GST out itself", () => {
   const b = billOf([{ ...centMoved, account_list_id: ACC_POULTRY }]);
-  const noLandings: ReckonLandings = { lines: new Map(), checkedAt: new Map() };
+  const noLandings: ReckonLandings = { checkedAt: new Map() };
   const warnedAbout = (duplicates: Bill[], landings: ReckonLandings = noLandings) =>
     check(b, { settings: bySupplier, duplicates, landings }).map((i) => /\(Ref No\. ([^)]*)\) went into Reckon/.exec(i.message)?.[1] ?? i.code);
 
@@ -221,29 +221,67 @@ describe("R3-EVIDENCE: which earlier bills count as evidence that Reckon works t
     expect(warnedAbout([resent, landedOut])).toEqual(["INV-0990"]);
   });
 
-  it("a difference the default tax codes of its accounts explain does not count: that is the account, not the supplier", () => {
+  // Changed after the second attack: whether the default tax codes of a bill's accounts explain its difference is
+  // decided when its note is written, at the send (accountsExplainingTotal, below), and kept on the note
+  // (totalsByAccountsMessage). It used to be worked out here, from the bill's lines against today's account list, so a
+  // bill stopped being explained once staff removed the account's default tax code as the app told them to.
+  it("a difference the note puts down to the bill's accounts does not count: that is the account, not the supplier", () => {
+    const byAccount: BillWithLines = { ...landedOut, post_error: totalsByAccountsMessage(landedOut, 11001, ["Packaging"]) };
+    expect(warnedAbout([byAccount])).toEqual([]);
+    // whatever the accounts are today: nothing is worked out again from them
+    expect(check(b, { settings: bySupplier, duplicates: [byAccount], refData: refData({ accounts: refData().accounts.map((a) => ({ ...a, tax_code: null })) }) }).map((i) => i.code)).toEqual([]);
+    // the plain note counts, and an older plain one is found behind an explained one
+    const older = landed({ id: "older-bill", ref_number: "INV-0980", total_cents: 5500, reckon_total_cents: 5501, posted_at: "2026-10-02T01:00:00.000Z" });
+    expect(warnedAbout([byAccount, older])).toEqual(["INV-0980"]);
+  });
+
+  it("accountsExplainingTotal: the accounts whose default tax codes make Reckon's total, to the cent, or null", () => {
     // $10.05 + $1.00 on Packaging (default tax code NCG: Reckon makes the GST $1.01), and $89.95 + $9.00 on Poultry
     const lines = [
       billLine({ id: "e-0", position: 0, description: "Cartons", account_list_id: ACC_TAXED, amount_ex_cents: 1005, gst_cents: 100 }),
       billLine({ id: "e-1", position: 1, description: "Whole birds", account_list_id: ACC_POULTRY, amount_ex_cents: 8995, gst_cents: 900 }),
     ];
-    const byAccount: ReckonLandings = { lines: new Map([[landedOut.id, lines]]), checkedAt: new Map() };
-    expect(warnedAbout([landedOut], byAccount)).toEqual([]);
-    // a cent more than the account explains: the supplier is the likely cause again
-    const further = landed({ id: landedOut.id, ref_number: "INV-0990", total_cents: 11000, reckon_total_cents: 11002, posted_at: landedOut.posted_at });
-    expect(warnedAbout([further], byAccount)).toEqual(["INV-0990"]);
-    // the lines on an account with no default tax code explain nothing
-    const plain: ReckonLandings = { lines: new Map([[landedOut.id, lines.map((l) => ({ ...l, account_list_id: ACC_POULTRY }))]]), checkedAt: new Map() };
-    expect(warnedAbout([landedOut], plain)).toEqual(["INV-0990"]);
+    const sent = { total_cents: 11000, lines };
+    const ctx = { refData: refData(), settings: settings() };
+    expect(accountsExplainingTotal(sent, 11001, ctx)).toEqual(["Packaging"]);
+    // a cent more than the account explains: not explained (the supplier is the likely cause again)
+    expect(accountsExplainingTotal(sent, 11002, ctx)).toBeNull();
+    // the totals agree, or no account has a default tax code: nothing to explain, or nothing that explains it
+    expect(accountsExplainingTotal(sent, 11000, ctx)).toBeNull();
+    expect(accountsExplainingTotal({ ...sent, lines: lines.map((l) => ({ ...l, account_list_id: ACC_POULTRY })) }, 11001, ctx)).toBeNull();
     // amounts sent including GST keep their total: nothing there is explained by an account
-    const gross = check(b, { settings: settings({ amounts_mode: "gross", reckon_uses_supplier_tax_code: true }), duplicates: [landedOut], landings: byAccount });
-    expect(gross.map((i) => i.code)).toEqual([]);
+    expect(accountsExplainingTotal(sent, 11001, { ...ctx, settings: settings({ amounts_mode: "gross" }) })).toBeNull();
+    // never throws
+    expect(accountsExplainingTotal({ total_cents: null, lines: [] }, 11001, ctx)).toBeNull();
+    expect(accountsExplainingTotal({ total_cents: 11000, lines: null as never }, 11001, ctx)).toBeNull();
+  });
+
+  it("the note that puts the difference down to the accounts: its words, its kind, and the steps on the bill's screen", () => {
+    const note = totalsByAccountsMessage(landedOut, 11001, ["Packaging"])!;
+    expect(note).toBe(
+      "This bill is in Reckon, but the totals differ: Reckon has $110.01 and this bill is for $110.00. Open it in Reckon and check the GST on each line. " +
+        "The difference is exactly the GST Reckon works out itself on the lines coded to Packaging, an account with a default tax code of its own in Reckon. " +
+        "To stop that happening on the next bill, remove the default tax code from the account in Reckon, then refresh the lists in Settings.",
+    );
+    expect(totalsByAccountsMessage(landedOut, 11001, ["Packaging", "Electricity"])).toContain("coded to Packaging and Electricity, accounts with a default tax code of their own in Reckon");
+    expect(totalsByAccountsMessage(landedOut, 11001, [])).toBe(totalMismatchMessage(landedOut, 11001));
+    expect(totalsByAccountsMessage(landedOut, 11000, ["Packaging"])).toBeNull();
+    const posted = { ...landedOut, post_error: note };
+    expect(checkItems(posted).map((i) => i.kind)).toEqual(["totals_account"]);
+    expect(checkItems({ ...posted, post_error: `${note} ${heldTwiceMessage(posted)}` }).map((i) => i.kind)).toEqual(["totals_account", "held_twice"]);
+    expect(checkItems(landedOut).map((i) => i.kind)).toEqual(["totals"]);
+    // the screen gives the steps to correct the GST in Reckon for it, as for the plain note
+    expect(reckonCheckView(posted, "Hazeldene's")?.gst?.steps.length).toBeGreaterThan(0);
+    // and it can be told apart inside a history entry that quotes it
+    expect(totalsNoteIn(posted, `Marked as checked in Reckon. What it said: ${note}`)).toBe("totals_account");
+    expect(totalsNoteIn(posted, `Marked as checked in Reckon. What it said: ${totalMismatchMessage(posted, 11001)}`)).toBe("totals");
+    expect(totalsNoteIn(posted, "Marked as checked in Reckon. What it said: something else")).toBeNull();
   });
 
   it("a bill marked Checked in Reckon does not count, nor any sent before it was checked; one sent after does", () => {
     // INV-0993 went in for a different total and a person has since marked it "Checked in Reckon"
     const checked = landed({ id: "checked-bill", ref_number: "INV-0993", total_cents: 5500, reckon_total_cents: 5501, posted_at: "2026-11-20T01:00:00.000Z", post_error: null });
-    const checkedOn = (at: string): ReckonLandings => ({ lines: new Map(), checkedAt: new Map([[checked.id, at]]) });
+    const checkedOn = (at: string): ReckonLandings => ({ checkedAt: new Map([[checked.id, at]]) });
     expect(warnedAbout([checked])).toEqual([]);
     expect(warnedAbout([checked], checkedOn("2026-11-25T03:00:00.000Z"))).toEqual([]);
     // the older bill's note is still open, but it was sent before the supplier was looked at in Reckon
@@ -253,9 +291,7 @@ describe("R3-EVIDENCE: which earlier bills count as evidence that Reckon works t
     // a bill that went in after the check, for a different total, counts again
     const after = landed({ id: "after-bill", ref_number: "INV-0996", total_cents: 3300, reckon_total_cents: 3301, posted_at: "2026-11-26T01:00:00.000Z" });
     expect(warnedAbout([after, checked, landedOut], checkedOn("2026-11-25T03:00:00.000Z"))).toEqual(["INV-0996"]);
-    // a check of a bill whose difference its accounts explain says nothing about the supplier
-    const accountLines = [billLine({ id: "c-0", position: 0, account_list_id: ACC_TAXED, amount_ex_cents: 1005, gst_cents: 100 }), billLine({ id: "c-1", position: 1, account_list_id: ACC_POULTRY, amount_ex_cents: 4000, gst_cents: 395 })];
-    const explained: ReckonLandings = { lines: new Map([[checked.id, accountLines]]), checkedAt: new Map([[checked.id, "2026-11-25T03:00:00.000Z"]]) };
-    expect(warnedAbout([checked, landedOut], explained)).toEqual(["INV-0990"]);
+    // (a check of a note that put the difference down to the bill's accounts says nothing about the supplier: such a
+    // check is not in `checkedAt` at all; lib/bills/duplicates reckonLandings, tests/app/reckon-total.test.ts)
   });
 });

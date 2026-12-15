@@ -22,11 +22,11 @@ import { checkedIsoDate, isUuid, refKey } from "@/lib/repo/checks";
 import type { BillSystemPatch } from "@/lib/repo";
 import type { AppSettings, Bill, BillStatus, BillWithLines, Issue, PostAttempt, ReckonDuplicate, ReckonHeldTxn, RefData } from "@/lib/types";
 import { billsToCheckAgainst } from "./duplicates";
-import { earlierSendNote, reckonCheckNote, totalMismatchMessage } from "./inReckon";
+import { earlierSendNote, reckonCheckNote, totalMismatchMessage, totalsByAccountsMessage } from "./inReckon";
 import { buildMemo, findMarker, makeMarker, MappingError, sentDescription, toBillAddInput, toVendorCreditAddInput } from "./mapping";
 import { ownBusinessFrom } from "./supplierMatch";
 import { DUPLICATE_IN_RECKON, reckonDuplicateKey, reckonDuplicateStands, tickKey } from "./ticks";
-import { validateBill } from "./validate";
+import { accountsExplainingTotal, validateBill } from "./validate";
 
 /** Reckon is given at most this many bills in one request document. */
 export const MAX_BILLS_PER_DOCUMENT = 25;
@@ -113,7 +113,9 @@ export function findByMarker(txns: PayableTxnRet[], attempts: PostAttempt[]): { 
  *   * the send that went in was made before the bill was changed here (a later version, or another supplier, Ref No.
  *     or kind of document than the attempt was sent as): Reckon has it as it was first sent, and where (see
  *     earlierSendNote). Any difference in totals is that change, so it is given as two figures and nothing more;
- *   * otherwise, Reckon's total differs from the bill's: it worked the GST out for itself (totalMismatchMessage).
+ *   * otherwise, Reckon's total differs from the bill's: it worked the GST out for itself (totalMismatchMessage). When
+ *     the default tax codes of the bill's accounts explain the difference to the cent, the note says so and names
+ *     them (totalsNote): that is decided here, once, with the lists as they are for this send.
  * Returns the bill when this call made the change, or null when it was no longer in one of `from`.
  */
 export async function recordPosted(
@@ -136,7 +138,7 @@ export async function recordPosted(
   const now = ctx.now().toISOString();
   const before = await repo.getBill(p.billId);
   const earlier = before && p.attempt ? await notSentAsItStands(ctx, before, p.attempt, p.txn) : null;
-  const warning = earlier ?? (before ? totalMismatchMessage(before, p.txn.total) : null);
+  const warning = earlier ?? (before ? await totalsNote(ctx, before, p.txn.total) : null);
   const moved = await repo.transitionBill(p.billId, p.from, "posted", {
     reckon_txn_id: p.txn.txnId,
     reckon_total_cents: p.txn.total,
@@ -157,6 +159,28 @@ export async function recordPosted(
   }
   if (moved) await addBillEvent(ctx, p.billId, p.actorId, p.event, warning ? `${p.detail} ${warning}` : p.detail);
   return moved;
+}
+
+/**
+ * The note for a bill Reckon took for a total other than its own (inReckon totalMismatchMessage), or null when the
+ * totals agree. When the default tax codes of the bill's accounts explain the difference to the cent
+ * (validate accountsExplainingTotal), with the account list and settings as they are now, at the send, the note says
+ * so and names the accounts (inReckon totalsByAccountsMessage). The note keeps that answer: the bill is then never
+ * taken for evidence that Reckon works the supplier's GST out itself, whatever is later done to those accounts in
+ * Reckon (second repair round, R3-EVIDENCE, after the second attack). When the lists cannot be read, the plain note
+ * is written: the bill then counts as such evidence, which can only bring a warning, never hide one.
+ */
+async function totalsNote(ctx: Ctx, bill: BillWithLines, reckonTotal: number): Promise<string | null> {
+  const plain = totalMismatchMessage(bill, reckonTotal);
+  if (plain === null) return null;
+  try {
+    const [refData, settings] = await Promise.all([ctx.repo.getRefData({ includeInactive: true }), ctx.repo.getSettings()]);
+    const accounts = accountsExplainingTotal(bill, reckonTotal, { refData, settings });
+    return accounts ? totalsByAccountsMessage(bill, reckonTotal, accounts) : plain;
+  } catch (e) {
+    console.error("recordPosted: the lists could not be read to tell whether the accounts explain the difference; the plain note is written", e instanceof Error ? e.message : e);
+    return plain;
+  }
 }
 
 /** Stands in for a send's marker in the memo of sentFingerprint: as long as any marker, so the memo is cut short the same way. */

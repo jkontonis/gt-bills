@@ -195,8 +195,14 @@ describe("M-4 through the routes: what a summary bill codes GST-free", () => {
     expect(codes(no.issues as Issue[])).toEqual(["warning:gst_free_part_unexplained"]);
     expect((no.issues as Issue[])[0].message).toContain("$400.00");
     // and a GST-free line the document does mark GST-free asks nothing
-    const marked = await open(hazeldene({ invoice_number: "M4-L-M", subtotal_ex_gst: null, gst_total: 30, total_inc_gst: 830, lines: [{ ...lines[0], gst_treatment: "gst_free" }, lines[1]] }));
+    const eggs = { ...lines[0], description: "Eggs 700g", gst_treatment: "gst_free" as const };
+    const marked = await open(hazeldene({ invoice_number: "M4-L-M", subtotal_ex_gst: null, gst_total: 30, total_inc_gst: 830, lines: [eggs, lines[1]] }));
     expect(marked.issues).toEqual([]);
+    // Changed in the second repair round (LINES-GSTFREE, after the second attack): this used to be the balance row itself,
+    // marked GST-free. A row that reads as carried over from an earlier invoice is asked about however it is marked.
+    const balanceMarked = await open(hazeldene({ invoice_number: "M4-L-B", subtotal_ex_gst: null, gst_total: 30, total_inc_gst: 830, lines: [{ ...lines[0], gst_treatment: "gst_free" }, lines[1]] }));
+    expect(codes(balanceMarked.issues)).toEqual(["warning:gst_free_part_unexplained"]);
+    expect(balanceMarked.issues?.[0].message).toContain("Line 1 (Balance brought forward), $500.00, is treated as GST-free");
   });
 
   it("an amount due that is not the total is pointed out before the bill can go", async () => {

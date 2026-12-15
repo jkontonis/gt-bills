@@ -65,6 +65,40 @@ export function totalMismatchMessage(bill: Pick<Bill, "doc_type" | "total_cents"
   return `This ${docWord(bill)} is in Reckon, but the totals differ: Reckon has ${formatMoney(reckonTotal)} and this ${docWord(bill)} is for ${formatMoney(bill.total_cents)}. Open it in Reckon and check the GST on each line.`;
 }
 
+/** How the account part of totalsByAccountsMessage begins: what tells that note from the plain one. */
+const BY_ACCOUNTS = "The difference is exactly the GST Reckon works out itself on the lines coded to";
+
+/**
+ * The note for a bill whose total in Reckon is not its own, when the default tax codes of its lines' accounts explain
+ * the difference to the cent (lib/bills/validate accountsExplainingTotal, asked when the note is written): the plain
+ * note (totalMismatchMessage), then which accounts did it and how to stop it. `accounts` are their names in Reckon.
+ * Null when the totals agree.
+ *
+ * It is kept apart from the plain note because it says nothing about the supplier: a later bill from the same supplier
+ * is not warned that Reckon works this supplier's GST out itself on account of it (lib/bills/validate
+ * reckonLandingCandidates), whatever is later done to those accounts in Reckon. That was decided when the note was
+ * written, with the lists as they were for the send (second repair round, R3-EVIDENCE).
+ */
+export function totalsByAccountsMessage(bill: Pick<Bill, "doc_type" | "total_cents">, reckonTotal: number, accounts: readonly string[]): string | null {
+  const plain = totalMismatchMessage(bill, reckonTotal);
+  const names = accounts.map((a) => a.trim()).filter((a) => a !== "");
+  if (plain === null || names.length === 0) return plain;
+  const one = names.length === 1;
+  const list = one ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return `${plain} ${BY_ACCOUNTS} ${list}, ${one ? "an account" : "accounts"} with a default tax code of ${one ? "its" : "their"} own in Reckon. To stop that happening on the next ${docWord(bill)}, remove the default tax code from ${one ? "the account" : "those accounts"} in Reckon, then refresh the lists in Settings.`;
+}
+
+/**
+ * Which note about Reckon's own GST `text` holds for this bill, given Reckon's total for it: "totals"
+ * (totalMismatchMessage), "totals_account" (totalsByAccountsMessage), or null for neither. `text` may hold more besides
+ * (the history entry of a "Checked in Reckon" quotes the note it cleared).
+ */
+export function totalsNoteIn(bill: Pick<Bill, "doc_type" | "total_cents" | "reckon_total_cents">, text: string): "totals" | "totals_account" | null {
+  const plain = typeof bill.reckon_total_cents === "number" ? totalMismatchMessage(bill, bill.reckon_total_cents) : null;
+  if (plain === null || !text.includes(plain)) return null;
+  return text.includes(`${plain} ${BY_ACCOUNTS} `) ? "totals_account" : "totals";
+}
+
 /** The note for a bill Reckon holds twice (lib/bills/reconcile). */
 export function heldTwiceMessage(bill: Pick<Bill, "doc_type" | "ref_number">): string {
   return `${HELD_TWICE} ${docWord(bill)} twice (Ref No. ${bill.ref_number ?? ""}). Open the supplier in Reckon and delete one of the two.`;
@@ -227,10 +261,12 @@ export function reckonFixSteps(bill: Pick<Bill, "doc_type" | "ref_number">, apar
 export interface CheckItem {
   /**
    * "totals": Reckon worked the GST out for itself and its total is not the bill's (totalMismatchMessage);
+   * "totals_account": the same, where the default tax codes of the bill's accounts explain the difference to the cent
+   * (totalsByAccountsMessage);
    * "earlier_send": it went in on an earlier send, before it was changed here (earlierSendNote);
    * "held_twice": Reckon has it twice (heldTwiceMessage); "other": anything else, such as a note from an older version.
    */
-  kind: "totals" | "earlier_send" | "held_twice" | "other";
+  kind: "totals" | "totals_account" | "earlier_send" | "held_twice" | "other";
   text: string;
 }
 
@@ -243,7 +279,15 @@ export function checkItems(bill: Pick<Bill, "status" | "post_error" | "doc_type"
   if (!note) return [];
   const gst = typeof bill.reckon_total_cents === "number" ? totalMismatchMessage(bill, bill.reckon_total_cents) : null;
   const kindOf = (text: string): CheckItem["kind"] =>
-    gst !== null && text === gst ? "totals" : text.includes(EARLIER_SEND) ? "earlier_send" : text.startsWith(HELD_TWICE) ? "held_twice" : "other";
+    gst !== null && text === gst
+      ? "totals"
+      : gst !== null && text.startsWith(`${gst} ${BY_ACCOUNTS} `)
+        ? "totals_account"
+        : text.includes(EARLIER_SEND)
+          ? "earlier_send"
+          : text.startsWith(HELD_TWICE)
+            ? "held_twice"
+            : "other";
   const items: CheckItem[] = [];
   const add = (text: string) => {
     const t = text.trim();
@@ -285,7 +329,7 @@ export function reckonCheckView(
   const items = checkItems(bill);
   if (items.length === 0) return null;
   const apart = totalsApart(bill);
-  const gstOnly = apart !== null && items.length === 1 && items[0].kind === "totals";
+  const gstOnly = apart !== null && items.length === 1 && (items[0].kind === "totals" || items[0].kind === "totals_account");
   return {
     title: gstOnly ? "In Reckon, but for a different total" : "In Reckon, but it needs checking there",
     items,

@@ -7,7 +7,8 @@
  */
 import { isValidAbn, normaliseAbn } from "@/lib/abn";
 import { isDocumentHeading, normaliseDescription, normaliseName, sameBusinessName } from "@/lib/text";
-import type { AppSettings, BillWithLines, SupplierAlias, SupplierLineRule, SupplierSettings } from "@/lib/types";
+import type { AppSettings, Bill, BillStatus, BillWithLines, SupplierAlias, SupplierLineRule, SupplierSettings } from "@/lib/types";
+import { rememberedLine } from "./derive";
 import type { OwnBusiness } from "./supplierMatch";
 
 export type NewLineRule = Omit<SupplierLineRule, "id" | "uses" | "updated_at">;
@@ -58,6 +59,74 @@ export function rulesFromBill(bill: BillWithLines): NewLineRule[] {
     }
   }
   return Array.from(rules.values());
+}
+
+/** The states of a bill whose approval stands: nobody has taken it back (to be checked again) or thrown the bill out. */
+const APPROVAL_STANDS: readonly BillStatus[] = ["approved", "posting", "post_unknown", "posted", "post_failed"];
+
+/** True when a person's approval of this bill still stands: approved, on its way to Reckon, in Reckon, or not taken by Reckon. */
+export function approvalStands(bill: Pick<Bill, "status">): boolean {
+  return APPROVAL_STANDS.includes(bill.status);
+}
+
+/** How many of the supplier's bills whose approval stands are looked through for the one behind a remembered line. */
+export const MOST_TEACHERS_LOOKED_AT = 25;
+
+/**
+ * The supplier's remembered lines (`rules`) less those that no approval standing today is behind, as far as `bill`
+ * needs to know. A remembered line is written when a bill is approved and is not taken back when that approval is:
+ * a bill approved with a "Sundry adjustment" coded GST-free, then taken back to be checked, or discarded, or approved
+ * again without that line, would otherwise go on vouching that a person codes such a line GST-free. Validation takes a
+ * GST-free line coded by a remembered line as a person's coding and does not ask about it again (lib/bills/validate
+ * codedGstFreeByAPerson), so only one that an approval still stands behind may count.
+ *
+ * Only the remembered lines that could excuse a line of `bill` are looked into: one with a GST-free tax code for the
+ * description of a GST-free line of the bill (`gstFree` says whether a tax code is GST-free). For each, the supplier's
+ * bills in `others` whose approval stands (approvalStands), most recently approved first and at most
+ * MOST_TEACHERS_LOOKED_AT of them, are looked up (`lookUp`) until one is found that, as it stands now, still teaches
+ * that line coded GST-free (rulesFromBill). One that none of them teaches is left out of the answer; every other
+ * remembered line is passed through as it is. Nothing is looked up when no line needs it, the everyday case for a
+ * supplier with no GST-free lines. (Second repair round, LINES-GSTFREE.)
+ *
+ * `others` is what the duplicate checks look at (lib/bills/duplicates billsToCheckAgainst): the supplier's bills that
+ * are not discarded, recent ones and those with the same Ref No. A line last approved on a bill older than that, or
+ * further back than the bills looked through, is asked about once more; approving it then teaches it again.
+ */
+export async function rulesStillTaught(
+  bill: Pick<BillWithLines, "id" | "supplier_list_id" | "lines">,
+  rules: readonly SupplierLineRule[],
+  others: readonly Bill[],
+  lookUp: (id: string) => Promise<BillWithLines | null>,
+  gstFree: (taxCode: string | null) => boolean,
+): Promise<SupplierLineRule[]> {
+  const supplier = bill.supplier_list_id;
+  if (!supplier) return [...rules];
+  const needed = new Set<string>();
+  for (const line of bill.lines) {
+    if (!gstFree(line.tax_code)) continue;
+    // the same remembered line validation would go by
+    const rule = rememberedLine(rules, supplier, line.description);
+    if (rule && gstFree(rule.tax_code)) needed.add(rule.match_text);
+  }
+  if (needed.size === 0) return [...rules];
+
+  const when = (b: Bill) => b.approved_at ?? b.posted_at ?? b.updated_at ?? "";
+  const teachers = others
+    .filter((b) => b.id !== bill.id && b.supplier_list_id === supplier && approvalStands(b))
+    .sort((a, b) => (when(a) < when(b) ? 1 : when(a) > when(b) ? -1 : 0))
+    .slice(0, MOST_TEACHERS_LOOKED_AT);
+  const backed = new Set<string>();
+  for (let at = 0; at < teachers.length && backed.size < needed.size; at += 5) {
+    const found = await Promise.all(teachers.slice(at, at + 5).map((b) => lookUp(b.id)));
+    for (const teacher of found) {
+      // looked up again: it may have been taken back or changed since `others` was read
+      if (!teacher || teacher.supplier_list_id !== supplier || !approvalStands(teacher)) continue;
+      for (const taught of rulesFromBill(teacher)) {
+        if (needed.has(taught.match_text) && gstFree(taught.tax_code)) backed.add(taught.match_text);
+      }
+    }
+  }
+  return rules.filter((r) => r.supplier_list_id !== supplier || !needed.has(r.match_text) || backed.has(r.match_text));
 }
 
 /**

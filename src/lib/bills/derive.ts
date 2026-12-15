@@ -14,6 +14,7 @@ import type { ExtractedInvoice, ExtractedLine } from "@/lib/extract/types";
 import { dollarsToCents } from "@/lib/money";
 import { normaliseDescription } from "@/lib/text";
 import type { AppSettings, BillDocType, Cents, LineMode, NewBill, NewBillLine, RefData, SupplierLineRule, SupplierSettings } from "@/lib/types";
+import { readsAsEarlierBalance } from "./balances";
 import { findTaxCode, GST_RATE_PERCENT, gstAtRate, isWorkableCents, MAX_CENTS, rateFor, splitInclusive, spreadGst, taxableAmountForGst } from "./gst";
 
 export interface DeriveContext {
@@ -690,7 +691,29 @@ export function gstFreeOnDocument(inv: unknown, figures: ReadingFigures, ctx: Pi
 export function gstFreeLinesOnDocument(inv: unknown, figures: ReadingFigures, ctx: Pick<DeriveLinesContext, "refData" | "settings">): Cents[] {
   const held = linesAgainst(inv, figures, ctx);
   if (held === null || !held.lines.reconciled) return [];
-  return held.lines.ex.filter((_, i) => held.lines.raw[i].treatment === "gst_free");
+  // A row that reads as money carried over from another invoice marks nothing, however it is marked: it is not part of
+  // this invoice at all (lib/bills/balances; second repair round, LINES-GSTFREE).
+  return held.lines.ex.filter((_, i) => held.lines.raw[i].treatment === "gst_free" && !readsAsEarlierBalance(held.lines.raw[i].description));
+}
+
+/**
+ * The rows of the stored reading that read as money carried over from another invoice (lib/bills/balances): a balance
+ * brought forward, an amount overdue, a payment received. Each with its wording and its amount as printed, in the
+ * order printed; rows with no amount are left out. Empty when there is no reading. Never throws.
+ *
+ * Validation asks this for a summary bill, whose lines are made from the total and the GST alone: when the reading's
+ * lines bear that total out and one of them is such a row, the total holds money that is not this invoice's.
+ */
+export function earlierBalancesRead(inv: unknown): Array<{ description: string; amountCents: Cents }> {
+  if (!inv || typeof inv !== "object" || Array.isArray(inv)) return [];
+  const out: Array<{ description: string; amountCents: Cents }> = [];
+  for (const l of readableLines(inv as ExtractedInvoice)) {
+    const printed = readCents(l.amount);
+    if (printed === null || printed === 0) continue;
+    const description = tidy(l.description) ?? tidy(l.product_code) ?? "";
+    if (readsAsEarlierBalance(description)) out.push({ description, amountCents: printed });
+  }
+  return out;
 }
 
 /** The reading's lines worked out against a bill's own total and GST, knowing nothing about the supplier. Null: nothing to work out. */

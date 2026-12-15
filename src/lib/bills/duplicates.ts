@@ -19,8 +19,8 @@
  */
 import type { Ctx } from "@/lib/app/ctx";
 import { addDays, isIsoDate, melbourneToday } from "@/lib/dates";
-import type { Bill, BillLine } from "@/lib/types";
-import { CHECKED_IN_RECKON_EVENT, totalMismatchMessage } from "./inReckon";
+import type { Bill } from "@/lib/types";
+import { CHECKED_IN_RECKON_EVENT, totalsNoteIn } from "./inReckon";
 import { reckonLandingCandidates, type ReckonLandings } from "./validate";
 
 /** How far back, by invoice date, another bill of the supplier is still looked at. */
@@ -52,34 +52,33 @@ export async function billsToCheckAgainst(ctx: Ctx, bill: Asked): Promise<Bill[]
   return [...sameRef, ...recent.filter((b) => !seen.has(b.id))];
 }
 
-/** The most of the supplier's bills in Reckon for another total that are looked up, of each kind. */
+/** The most of the supplier's bills checked in Reckon whose history is looked up. */
 const MOST_LANDINGS_LOOKED_UP = 20;
 
 /**
  * What lib/bills/validate needs to know about the supplier's bills among `others` that went into Reckon for a total
- * other than their own, to tell a difference the supplier's own tax code could have made from one with another cause
- * (ValidateContext.landings): the lines of each, and when a person marked one "Checked in Reckon" on the note that
- * Reckon had worked the GST out itself. Nothing is looked up when no such bill still has that note open, which is the
- * usual case. Only for the checks a reviewer sees: the last look before a send needs none of it.
+ * other than their own (ValidateContext.landings): when a person marked one "Checked in Reckon" on the note that
+ * Reckon had worked the GST out itself, for the notes that did not put the difference down to the bill's accounts
+ * (inReckon totalsNoteIn). Nothing is looked up when no such bill still has that note open, which is the usual case;
+ * then the history of the 20 most recently sent checked ones is read.
+ *
+ * Whether a bill's accounts explained its difference was decided when its note was written (lib/bills/posting
+ * recordPosted) and is read from the note, so no bill's lines are looked up and none is judged against the accounts
+ * as they are today (second repair round, R3-EVIDENCE, after the second attack). Only for the checks a reviewer sees:
+ * the last look before a send needs none of it.
  */
 export async function reckonLandings(ctx: Ctx, bill: Pick<Bill, "id" | "supplier_list_id">, others: readonly Bill[]): Promise<ReckonLandings> {
-  const lines = new Map<string, readonly BillLine[]>();
   const checkedAt = new Map<string, string>();
   const { open, checked } = reckonLandingCandidates(bill, others);
-  if (open.length === 0) return { lines, checkedAt };
-  const toCheck = checked.slice(0, MOST_LANDINGS_LOOKED_UP);
-  await Promise.all([
-    ...[...open.slice(0, MOST_LANDINGS_LOOKED_UP), ...toCheck].map(async (b) => {
-      const full = await ctx.repo.getBill(b.id);
-      if (full) lines.set(b.id, full.lines);
-    }),
-    ...toCheck.map(async (b) => {
-      const note = totalMismatchMessage(b, b.reckon_total_cents ?? 0);
-      if (note === null) return;
-      const marked = (await ctx.repo.listEvents(b.id)).filter((e) => e.type === CHECKED_IN_RECKON_EVENT && typeof e.detail === "string" && e.detail.includes(note));
+  if (open.length === 0) return { checkedAt };
+  await Promise.all(
+    checked.slice(0, MOST_LANDINGS_LOOKED_UP).map(async (b) => {
+      const marked = (await ctx.repo.listEvents(b.id)).filter(
+        (e) => e.type === CHECKED_IN_RECKON_EVENT && typeof e.detail === "string" && totalsNoteIn(b, e.detail) === "totals",
+      );
       const at = marked.map((e) => e.created_at).sort().pop();
       if (at) checkedAt.set(b.id, at);
     }),
-  ]);
-  return { lines, checkedAt };
+  );
+  return { checkedAt };
 }

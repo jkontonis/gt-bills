@@ -24,7 +24,8 @@ import { BillNotEditableError, SAVEABLE_STATUSES, StaleVersionError, type BillPa
 import type { Bill, BillStatus, BillWithLines, Issue, NewBillLine } from "@/lib/types";
 import { deriveLines, figuresRead, summaryLinesAfterCorrection, type FiguresRead } from "./derive";
 import { billsToCheckAgainst, reckonLandings } from "./duplicates";
-import { aliasFromBill, defaultsFromBill, rulesFromBill, type SupplierDefaults } from "./learn";
+import { rateFor } from "./gst";
+import { aliasFromBill, defaultsFromBill, rulesFromBill, rulesStillTaught, type SupplierDefaults } from "./learn";
 import { duplicateInReckonIssue } from "./posting";
 import { matchSupplier, ownBusinessFrom } from "./supplierMatch";
 import { DUPLICATE_IN_APP, inAppDuplicateKey, reckonDuplicateStands, tickCode, tickKey, tickedCodes, unticked as untickedWarnings } from "./ticks";
@@ -146,7 +147,8 @@ async function check(ctx: Ctx, bill: BillWithLines) {
     duplicates: others,
     today: melbourneToday(ctx.now()),
     businessName: ownBusinessFrom(ctx.env).businessName ?? undefined,
-    rules,
+    // only those an approval still stands behind: one taken back, or a bill since discarded, vouches for nothing
+    rules: await rulesStillTaught(bill, rules, others, (id) => repo.getBill(id), (code) => !!code?.trim() && rateFor(code, refData.taxCodes) === 0),
     // what is known of the supplier's bills in Reckon for another total, for the warning that Reckon may work the GST out
     landings: await reckonLandings(ctx, bill, others),
   });
