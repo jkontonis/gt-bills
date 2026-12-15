@@ -10,7 +10,7 @@ import { SEARCH_MAX_LENGTH, inboxTabHref, type InboxTabId } from "./tabs";
  * The search box on the In Reckon and Discarded tabs. What is typed goes into the address bar (?q=) a moment after
  * the typing stops, and the server page lists the matches; Enter searches at once, Escape clears the box.
  *
- * The server matches the supplier's name (in Reckon or as printed) and the invoice number, ignoring case.
+ * The server matches the supplier's name (in Reckon or as printed), the invoice number and the Ref No., ignoring case.
  *
  * Give it `key={tabId}` so that it starts afresh on each tab. It does not follow later changes to `initial`: what the
  * person is typing always wins over a page that arrives late.
@@ -47,7 +47,7 @@ export default function SearchBox({ tabId, initial, label }: { tabId: InboxTabId
         spellCheck={false}
         maxLength={SEARCH_MAX_LENGTH}
         className="field field-sm pl-9 pr-9"
-        placeholder="Supplier or invoice number"
+        placeholder="Supplier or Ref No."
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {

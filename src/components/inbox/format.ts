@@ -128,6 +128,11 @@ export function billNote(tabId: InboxTabId, bill: InboxBill): BillNote | null {
   return null;
 }
 
+/** What the Ready to send tab says when nothing is ticked: "The bill is not ticked.", "None of the 3 bills are ticked." */
+export function noneTickedWords(n: number): string {
+  return n === 1 ? "The bill is not ticked." : `None of the ${count(n, "bill")} are ticked.`;
+}
+
 type Totalled = Pick<BillListItem, "doc_type" | "total_cents">;
 
 /**

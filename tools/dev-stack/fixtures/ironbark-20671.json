@@ -1,0 +1,42 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Ironbark Packaging Supplies Pty Ltd",
+      "supplier_abn": "18 087 654 321",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "INV-20671",
+      "invoice_date_printed": "09/12/2026",
+      "invoice_date": "2026-12-09",
+      "due_date_printed": "08/01/2027",
+      "due_date": "2027-01-08",
+      "po_number": "PO 4522",
+      "currency": "",
+      "subtotal_ex_gst": 185,
+      "gst_total": 18.5,
+      "total_inc_gst": 203.5,
+      "amount_due": null,
+      "bank_bsb": "063-245",
+      "bank_account": "1045 8832",
+      "lines": [
+        {
+          "description": "Carton 15kg, waxed",
+          "product_code": "CTN15W",
+          "quantity": 100,
+          "unit": "ea",
+          "unit_price": 1.85,
+          "amount": 185,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

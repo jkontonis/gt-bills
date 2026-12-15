@@ -56,6 +56,17 @@ export function stepStates(status: ReckonStatusResponse, opts: { needsRetest?: b
   return out;
 }
 
+/**
+ * What step 2 says and what its button reads while the app has no sign-in: the first time, "Connect to Reckon"; once
+ * Reckon has ended a sign-in that worked (run out, or revoked: connected_at outlives it, only Disconnect clears it),
+ * that it has ended and "Connect again", the words the setup guide and the inbox use.
+ */
+export function connectStepWords(status: Pick<ReckonStatusResponse, "connected_at">): { summary: string; button: string } {
+  return status.connected_at
+    ? { summary: "Reckon has ended the app's sign-in, so nothing can be sent. Connect again: the company file details below are kept.", button: "Connect again" }
+    : { summary: "Sign in to Reckon once so the app can send bills for you.", button: "Connect to Reckon" };
+}
+
 /** True when every step is done: bills can be sent. */
 export function allDone(states: Record<StepId, StepState>): boolean {
   return STEP_ORDER.every((id) => states[id] === "done");

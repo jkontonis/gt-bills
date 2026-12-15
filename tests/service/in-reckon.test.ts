@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { billNote } from "@/components/inbox/format";
-import { outcomeDetail, outcomeWords, summarise, toCheckInReckon } from "@/components/inbox/sendSummary";
+import { finishedText, outcomeDetail, outcomeWords, summarise, toCheckInReckon } from "@/components/inbox/sendSummary";
 import type { SentBill } from "@/components/inbox/sendStore";
 import { INBOX_TABS, inboxTab, inboxTabCount, inboxTabNeedsAttention, toInboxBill, type InboxBill } from "@/components/inbox/tabs";
 import type { PostResult } from "@/lib/api/types";
@@ -134,6 +134,23 @@ describe("how a finished send is reported", () => {
     expect(toCheckInReckon(result(1, { status: "post_failed", check_in_reckon: DIFFERS }))).toBe(false);
     expect(toCheckInReckon(result(1, { check_in_reckon: "" }))).toBe(false);
     expect(toCheckInReckon(null)).toBe(false);
+  });
+
+  it("still says a harmless remark on a bill in Reckon, so a person who sent it again is told why it was not sent again", () => {
+    const harmless = result(1, { message: HARMLESS });
+    const one = summarise(job([harmless]));
+    expect(one.remarks.map((o) => o.bill.id)).toEqual(["bill-1"]);
+    expect(finishedText(one)).toBe(`The bill is in Reckon. ${HARMLESS}`);
+    // among others: counted with neither the problems nor the all-clear, and named
+    const some = summarise(job([result(1), result(2, { message: HARMLESS }), result(3, { message: "  " })]));
+    expect(some).toMatchObject({ kind: "ok", others: [], title: "All 3 bills are in Reckon" });
+    expect(some.remarks.map((o) => o.bill.id)).toEqual(["bill-2"]);
+    expect(finishedText(some)).toBe("All 3 bills are in Reckon. There is a note about one of them at the top of the inbox.");
+    // a bill to check is a problem, not a remark, and the remark rule does not hide it
+    const flagged = summarise(job([result(1, { message: HARMLESS, check_in_reckon: DIFFERS })]));
+    expect(flagged.remarks).toEqual([]);
+    expect(finishedText(flagged)).toBe("The bill is in Reckon, but it needs checking there. The details are at the top of the inbox.");
+    expect(finishedText(summarise(job([result(1)])))).toBe("The bill is in Reckon.");
   });
 
   it("words each bill's outcome, with what to check before any other remark", () => {

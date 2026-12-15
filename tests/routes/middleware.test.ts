@@ -1,6 +1,7 @@
 /**
- * The first lock on the door: the middleware sends anyone who is not signed in to the sign-in screen, for every page
- * and every API route the app has, except what signing in itself needs and /api/cron (which has its own key).
+ * The first lock on the door: the middleware turns away anyone who is not signed in, for every page and every API
+ * route the app has, except what signing in itself needs and /api/cron (which has its own key). A visit goes to the
+ * sign-in screen; a screen's call to the API is answered "signed out" (401), as the route itself would answer it.
  *
  * The pages and routes are read from src/app, so a route added later is covered without touching this file, and one
  * added to the public list by mistake fails here.
@@ -45,10 +46,34 @@ function matched(pathname: string): boolean {
   return config.matcher.some((source) => new RegExp(`^${source}$`).test(pathname));
 }
 
-async function visit(pathname: string, method = "GET"): Promise<{ status: number; location: string | null; passed: boolean }> {
-  const response = await middleware(new NextRequest(`${SITE}${pathname}`, { method }));
+/** How a browser asks when it goes to an address itself: a link, a typed address, Reckon sending the admin back. */
+const PAGE_VISIT = { "sec-fetch-mode": "navigate", accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" };
+/** How a screen's script asks (fetch). */
+const SCRIPT_CALL = { "sec-fetch-mode": "cors", accept: "application/json" };
+
+async function visit(pathname: string, method = "GET", headers: Record<string, string> = PAGE_VISIT): Promise<{ status: number; location: string | null; passed: boolean; body: unknown }> {
+  const response = await middleware(new NextRequest(`${SITE}${pathname}`, { method, headers }));
   const location = response.headers.get("location");
-  return { status: response.status, location, passed: response.headers.get("x-middleware-next") === "1" };
+  const body = response.headers.get("content-type")?.includes("application/json") ? await response.json() : null;
+  return { status: response.status, location, passed: response.headers.get("x-middleware-next") === "1", body };
+}
+
+/** Sent to the sign-in page, and back to this address afterwards. */
+function expectSignIn(answer: Awaited<ReturnType<typeof visit>>, address: string) {
+  expect(answer.passed).toBe(false);
+  expect(answer.status).toBeGreaterThanOrEqual(300);
+  expect(answer.status).toBeLessThan(400);
+  const to = new URL(answer.location!);
+  expect(to.pathname).toBe("/login");
+  expect(to.searchParams.get("next")).toBe(address);
+}
+
+/** Refused as signed out, with the route's own answer: nothing of the route runs, and no sign-in page comes back. */
+function expectSignedOut(answer: Awaited<ReturnType<typeof visit>>) {
+  expect(answer.passed).toBe(false);
+  expect(answer.status).toBe(401);
+  expect(answer.location).toBeNull();
+  expect(answer.body).toEqual({ error: "Your sign-in has run out. Sign in again, then try that once more.", code: "signed_out" });
 }
 
 /** What may be opened without signing in, and nothing else. */
@@ -86,21 +111,31 @@ describe("the middleware", () => {
       const address = concrete(path);
       expect(matched(address), "the middleware runs for this address").toBe(true);
       for (const method of kind === "page" ? ["GET"] : ["GET", "POST", "PUT", "DELETE"]) {
-        const answer = await visit(address, method);
-        if (open) {
-          expect(answer.passed).toBe(true);
-          expect(answer.location).toBeNull();
-        } else {
-          expect(answer.passed).toBe(false);
-          expect(answer.status).toBeGreaterThanOrEqual(300);
-          expect(answer.status).toBeLessThan(400);
-          const to = new URL(answer.location!);
-          expect(to.pathname).toBe("/login");
-          expect(to.searchParams.get("next")).toBe(address);
+        for (const asked of [PAGE_VISIT, SCRIPT_CALL, {}]) {
+          const answer = await visit(address, method, asked);
+          if (open) {
+            expect(answer.passed).toBe(true);
+            expect(answer.location).toBeNull();
+          } else if (kind === "route" && asked !== PAGE_VISIT) {
+            // a screen's call to the API (or a caller that says nothing about itself): refused as signed out
+            expectSignedOut(answer);
+          } else {
+            expectSignIn(answer, address);
+          }
         }
       }
     });
   }
+
+  it("tells a visit from a script's call by how the browser asks, and by what it asks for when the browser does not say", async () => {
+    expectSignIn(await visit("/api/reckon/callback", "GET", { accept: "text/html,*/*" }), "/api/reckon/callback");
+    expectSignedOut(await visit("/api/bills", "GET", { accept: "*/*" }));
+    // what the browser says about how it asks wins over the Accept header
+    expectSignedOut(await visit("/api/bills", "GET", { "sec-fetch-mode": "cors", accept: "text/html" }));
+    expectSignIn(await visit("/api/reckon/connect", "GET", { "sec-fetch-mode": "navigate", accept: "*/*" }), "/api/reckon/connect");
+    // a page is always a visit
+    expectSignIn(await visit("/settings", "GET", SCRIPT_CALL), "/settings");
+  });
 
   it("lets a signed-in person through to everything, and straight past the sign-in screen", async () => {
     h.user = { id: "7b0c5a3e-52d1-4d0e-9a36-0c7f1e2d3a4b" };
@@ -115,6 +150,7 @@ describe("the middleware", () => {
     for (const sneaky of ["/api/bills/x.png", "/api/reckon/log/a.svg", "/bills/7b0c5a3e.jpg", "/settings/logo.png", "/api/documents/1/read.webp", "/suppliers/x.ico", "/api/x.webmanifest"]) {
       expect(matched(sneaky), sneaky).toBe(true);
       expect(new URL((await visit(sneaky)).location!).pathname).toBe("/login");
+      if (sneaky.startsWith("/api/")) expectSignedOut(await visit(sneaky, "GET", SCRIPT_CALL));
     }
     for (const lookalike of ["/login-as-admin", "/api/cronjobs", "/api/allowlist", "/auth/callbacks", "/not-staff", "/api", "/auth"]) {
       expect(isPublicPath(lookalike), lookalike).toBe(false);

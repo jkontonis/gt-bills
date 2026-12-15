@@ -410,3 +410,32 @@ describe("PreferencesQuery and CompanyQuery", () => {
     expect(toTaxPreferences(send(bySupplier, [preferencesQueryRq("p")])[0]).usesVendorTaxCode).toBe(true);
   });
 });
+
+describe("setActive: a list entry made inactive in Reckon's own screens", () => {
+  it("makes a supplier or account inactive, so a bill that uses it is refused, and active again", () => {
+    const company = newCompany();
+    const before = company.vendors.find((v) => v.name === "Mallee Transport & Logistics");
+    const changed = company.setActive("vendors", "mallee transport & logistics", false);
+    expect(changed).toMatchObject({ name: "Mallee Transport & Logistics", isActive: false });
+    expect(changed.timeModified).not.toBe(before?.timeModified);
+    const [refused] = send(company, [billAddRq(bill())]);
+    expect(refused.statusSeverity).toBe("Error");
+    expect(refused.statusMessage).toContain('The list element "Mallee Transport & Logistics" is inactive.');
+    const [listed] = send(company, [vendorQueryRq({ requestId: "v", activeStatus: "InactiveOnly" })]);
+    expect(toVendors(listed).map((v) => v.name)).toContain("Mallee Transport & Logistics");
+
+    company.setActive("vendors", "Mallee Transport & Logistics", true);
+    company.setActive("accounts", "Freight:Inbound", false);
+    const [noAccount] = send(company, [billAddRq(bill())]);
+    expect(noAccount.statusMessage).toContain('The list element "Freight:Inbound" is inactive.');
+    company.setActive("accounts", "Freight:Inbound", true);
+    expect(send(company, [billAddRq(bill())])[0].statusSeverity).toBe("Info");
+    expect(company.bills).toHaveLength(1);
+  });
+
+  it("refuses a list or name it does not have", () => {
+    const company = newCompany();
+    expect(() => company.setActive("vendors", "Nobody Pty Ltd", false)).toThrow(/no entry called "Nobody Pty Ltd"/);
+    expect(() => company.setActive("planets" as "vendors", "Mars", false)).toThrow(/no list called planets/);
+  });
+});

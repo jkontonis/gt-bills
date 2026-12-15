@@ -1,6 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { isPublicPath } from "@/lib/publicPaths";
+import { isPageVisit, SIGNED_OUT_MESSAGE } from "@/lib/signedOut";
 import { publishableKey, supabaseUrl } from "@/lib/supabase/keys";
 
 export async function middleware(request: NextRequest) {
@@ -30,6 +31,11 @@ export async function middleware(request: NextRequest) {
   const isPublic = isPublicPath(pathname);
 
   if (!user && !isPublic) {
+    // A screen's call to the API is told it is signed out (the same answer the route itself gives), not handed the
+    // sign-in page's HTML; a visit to any address, an API one included, goes to the sign-in page.
+    if (pathname.startsWith("/api/") && !isPageVisit(request.headers)) {
+      return NextResponse.json({ error: SIGNED_OUT_MESSAGE, code: "signed_out" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+    }
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("next", pathname);

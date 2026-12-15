@@ -1,0 +1,53 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Mallee Transport & Logistics Pty Ltd",
+      "supplier_abn": "43 111 222 333",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "MTL-31150",
+      "invoice_date_printed": "06/12/2026",
+      "invoice_date": "2026-12-06",
+      "due_date_printed": "05/01/2027",
+      "due_date": "2027-01-05",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 1670.9,
+      "gst_total": 167.09,
+      "total_inc_gst": 1837.99,
+      "amount_due": null,
+      "bank_bsb": "033-088",
+      "bank_account": "410 226",
+      "lines": [
+        {
+          "description": "Refrigerated linehaul, Laverton to Thomastown",
+          "product_code": "",
+          "quantity": 4,
+          "unit": "load",
+          "unit_price": 385,
+          "amount": 1540,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Fuel levy 8.5%",
+          "product_code": "",
+          "quantity": 1,
+          "unit": "",
+          "unit_price": 130.9,
+          "amount": 130.9,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

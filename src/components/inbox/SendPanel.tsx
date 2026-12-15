@@ -7,7 +7,7 @@ import Banner from "@/components/ui/Banner";
 import EmptyState from "@/components/ui/EmptyState";
 import Spinner from "@/components/ui/Spinner";
 import BillsTable, { type BillSelection } from "./BillsTable";
-import { count, describeBatch } from "./format";
+import { count, describeBatch, noneTickedWords } from "./format";
 import { ReckonCopyMissed, ReckonNotReady, useReckonReadiness } from "./ReckonReadiness";
 import SendConfirm from "./SendConfirm";
 import { useSendJob } from "./sendStore";
@@ -82,7 +82,7 @@ export default function SendPanel({ bills, notSent, toCheck }: { bills: InboxBil
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 min-h-[2.4rem]">
         <p className="text-sm text-ink-2" role="status" aria-live="polite">
           {chosen.length === 0
-            ? <>None of the {count(bills.length, "bill")} {bills.length === 1 ? "is" : "are"} ticked.</>
+            ? <>{noneTickedWords(bills.length)}</>
             : <>
                 <span className="font-semibold text-ink num">{chosen.length} of {bills.length}</span> ticked: <span className="num">{describeBatch(chosen)}</span>
               </>}

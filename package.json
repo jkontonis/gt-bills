@@ -13,6 +13,7 @@
     "test:repo": "bash tools/dev-stack/test-repo.sh",
     "check:schema": "bash tools/check-schema.sh",
     "check:app": "node tools/dev-stack/app-check.mjs --full",
+    "e2e": "bash tools/e2e/run.sh",
     "check": "eslint && tsc --noEmit && vitest run",
     "mock:reckon": "tsx tools/mock-reckon.ts",
     "stack:start": "bash tools/dev-stack/start.sh",

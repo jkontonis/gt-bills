@@ -10,10 +10,10 @@ import { findTaxCode, rateFor } from "@/lib/bills/gst";
 import { Refusal } from "@/lib/bills/service";
 import type { AppSettings, RefData } from "@/lib/types";
 
-/** A send may not be written off as "never arrived" sooner than this: Reckon can sit on a request for a long while. */
-export const MIN_GRACE_MINUTES = 30;
-/** A week. Longer than that and a lost send would never be noticed. */
-export const MAX_GRACE_MINUTES = 7 * 24 * 60;
+import { MAX_GRACE_MINUTES, MIN_GRACE_MINUTES } from "@/lib/graceMinutes";
+
+/** The limits on the wait for an unconfirmed send, shared with Settings > Bills (lib/graceMinutes). */
+export { MAX_GRACE_MINUTES, MIN_GRACE_MINUTES };
 
 const GROSS_REFUSED =
   "This version of the app always sends amounts excluding GST, with the GST stated on each line. Reckon only accepts amounts that include GST when a company preference is switched on, so that choice is not offered. Leave the setting as it is.";

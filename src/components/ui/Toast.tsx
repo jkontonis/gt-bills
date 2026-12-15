@@ -13,6 +13,8 @@ import { CheckCircle2, AlertTriangle, Info, X } from "lucide-react";
  *   toast({ kind: "info", text: "2 bills are ready to send.", href: "/?tab=send", hrefLabel: "Show them" });
  *
  * An error stays for 8 seconds, anything else for 4.5; each can be dismissed. `toast` is stable between renders.
+ * They appear at the top right, under the header: at the bottom they covered the bill screen's Save and Approve buttons
+ * for those seconds, just when the next press was due.
  */
 type Toast = { id: number; kind: "ok" | "error" | "info"; text: string; href?: string; hrefLabel?: string };
 type Ctx = { toast: (t: Omit<Toast, "id">) => void };
@@ -34,9 +36,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastContext.Provider value={{ toast }}>
       {children}
-      <div className="fixed bottom-[calc(4.2rem+env(safe-area-inset-bottom))] sm:bottom-4 right-4 z-[80] flex flex-col gap-2 w-[min(92vw,380px)]">
+      <div className="fixed top-[calc(4.25rem+env(safe-area-inset-top))] right-4 z-[80] flex flex-col gap-2 w-[min(92vw,380px)]">
         {items.map((t) => (
-          <div key={t.id} className="card p-3 flex items-start gap-2.5 fade-in">
+          // read out as it appears (an error at once), the way it is seen appearing in the corner
+          <div key={t.id} role={t.kind === "error" ? "alert" : "status"} className="card p-3 flex items-start gap-2.5 fade-in">
             {t.kind === "ok" && <CheckCircle2 size={18} className="text-ok shrink-0 mt-0.5" />}
             {t.kind === "error" && <AlertTriangle size={18} className="text-danger shrink-0 mt-0.5" />}
             {t.kind === "info" && <Info size={18} className="text-info shrink-0 mt-0.5" />}

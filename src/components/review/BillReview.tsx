@@ -76,6 +76,12 @@ export default function BillReview({ id, initial, toCheck, stamp }: BillReviewPr
   const [problem, setProblem] = useState<{ text: string; gone: boolean } | null>(null);
   const [attempt, setAttempt] = useState(0);
 
+  // Each bill opens at its top. Going from one bill straight to the next (Approve and next, Discard) left the window
+  // scrolled to where the last one ended, by the action bar at the foot of the form, so the next bill opened halfway
+  // down with its supplier and Ref No. out of sight: Next.js leaves the scroll alone when the top of the new page is
+  // already on screen, and the short loading outline it shows first always is. (Found by tools/e2e, A3.)
+  useEffect(() => { window.scrollTo(0, 0); }, [id]);
+
   // the server page could not load the bill the first time but has now
   useEffect(() => {
     if (initial) setFirst((have) => have ?? initial);

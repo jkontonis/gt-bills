@@ -13,7 +13,9 @@ import { redirect, unstable_rethrow } from "next/navigation";
 import InFlightWatcher from "@/components/shell/InFlightWatcher";
 import Logo from "@/components/shell/Logo";
 import Nav from "@/components/shell/Nav";
+import { refDataIsEmpty } from "@/components/shell/emptyNotice";
 import { RefDataEmptyNotice, RefDataProvider } from "@/components/shell/RefDataProvider";
+import ScreenBoundary from "@/components/shell/ScreenBoundary";
 import { StaffProvider } from "@/components/shell/StaffProvider";
 import ReloadButton from "@/components/ui/ReloadButton";
 import { ToastProvider } from "@/components/ui/Toast";
@@ -27,6 +29,8 @@ interface ShellData {
   settings: AppSettings;
   toCheck: number;
   inFlight: number;
+  /** Only looked up while the lists are empty (a new installation): null otherwise, or when it could not be found out. */
+  reckonConnected: boolean | null;
 }
 
 async function loadShellData(): Promise<ShellData | null> {
@@ -40,7 +44,11 @@ async function loadShellData(): Promise<ShellData | null> {
       repo.listDocuments({ status: DOCUMENT_IN_FLIGHT_STATUSES }),
     ]);
     const inFlightBills = IN_FLIGHT_STATUSES.reduce((sum, status) => sum + (counts[status] ?? 0), 0);
-    return { refData, settings, toCheck: counts.needs_review ?? 0, inFlight: inFlightBills + busyDocuments.length };
+    // the strip shown while the lists are empty says whether Reckon is connected at all; a failed look is not a failed page
+    const reckonConnected = refDataIsEmpty(refData)
+      ? await repo.getConnection().then((c) => c.refresh_token_enc !== null, () => null)
+      : null;
+    return { refData, settings, toCheck: counts.needs_review ?? 0, inFlight: inFlightBills + busyDocuments.length, reckonConnected };
   } catch (e) {
     unstable_rethrow(e); // Next's own signals (a redirect, "this page is dynamic") must pass straight through
     console.error("[gt-bills] The app could not load its data for the page frame.", e);
@@ -75,8 +83,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           <Nav toCheck={data.toCheck} />
           <InFlightWatcher initialInFlight={data.inFlight} />
           <main className="mx-auto max-w-[1600px] px-3 sm:px-5 py-4 pb-[calc(4.2rem+env(safe-area-inset-bottom))] sm:pb-4">
-            <RefDataEmptyNotice />
-            {children}
+            <RefDataEmptyNotice reckonConnected={data.reckonConnected} />
+            <ScreenBoundary>{children}</ScreenBoundary>
           </main>
         </RefDataProvider>
       </ToastProvider>

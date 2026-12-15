@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
@@ -17,6 +17,9 @@ const openDialogs: symbol[] = [];
  *     ...the form...
  *   </Dialog>
  *
+ * The title names the dialog (aria-labelledby), so a screen reader says "Add a supplier to Reckon, dialog" rather than
+ * just "dialog".
+ *
  * When one dialog is opened on top of another (a ConfirmDialog over a form), Escape closes only the top one, and the
  * page behind stays locked until the last one has closed.
  *
@@ -31,6 +34,7 @@ export default function Dialog({ open, onClose, title, children, wide, narrow, f
   // the newest onClose, without re-registering (and so re-ordering) the dialog every time its parent draws again
   const onCloseRef = useRef(onClose);
   useEffect(() => { onCloseRef.current = onClose; });
+  const titleId = useId();
 
   useEffect(() => {
     if (!open) return;
@@ -48,11 +52,11 @@ export default function Dialog({ open, onClose, title, children, wide, narrow, f
   }, [open]);
   if (!open || typeof document === "undefined") return null;
   return createPortal(
-    <div className="fixed inset-0 m-0 z-[70] flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true">
+    <div className="fixed inset-0 m-0 z-[70] flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <div className="absolute inset-0 bg-black/70 backdrop-blur-[2px]" onClick={onClose} />
       <div className={`relative card w-full ${wide ? "max-w-5xl" : narrow ? "max-w-md" : "max-w-2xl"} max-h-[96dvh] sm:max-h-[92dvh] flex flex-col fade-in rounded-b-none sm:rounded-b-xl`}>
         <div className="flex items-center gap-3 px-5 py-3.5 border-b border-line">
-          <h2 className="font-semibold text-base flex-1 truncate">{title}</h2>
+          <h2 id={titleId} className="font-semibold text-base flex-1 truncate">{title}</h2>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close"><X size={16} /></button>
         </div>
         <div className="overflow-y-auto px-5 py-4 flex-1">{children}</div>

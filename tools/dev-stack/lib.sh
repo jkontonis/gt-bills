@@ -12,6 +12,10 @@
 #                      (brew install postgrest) is used without setting this: the macOS download from PostgREST's
 #                      releases page needs a library a Mac does not have, and stops with "Abort trap: 6".
 #   POSTGREST_ARCHIVE  a postgrest-<version>-....tar.xz you already downloaded; it is unpacked instead of downloading
+#   DEV_STACK_ENV      another settings file to read instead of tools/dev-stack/dev.env, for a second copy of the stack
+#                      on other ports (tools/e2e/e2e.env is one). Copy dev.env and change the ports; give the copy its
+#                      own DEV_STACK_DATA too, or the two copies share one database folder. The Node programs
+#                      (lib.mjs) read the same file.
 
 STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$STACK_DIR/../.." && pwd)"
@@ -36,11 +40,18 @@ RUN="$DATA/run"
 PGDATA_DIR="$DATA/pg"
 STORAGE_DIR="$DATA/storage"
 
+# The settings file: dev.env, or the copy DEV_STACK_ENV names (a second stack on other ports). Its values win over
+# variables of the same name already in the environment, so an exported DEV_GATEWAY_PORT does not move one port alone.
+DEV_ENV_FILE="${DEV_STACK_ENV:-$STACK_DIR/dev.env}"
+[ -f "$DEV_ENV_FILE" ] || { printf 'DEV_STACK_ENV is set to %s, which is not a file.\n' "$DEV_ENV_FILE" >&2; exit 1; }
+DEV_ENV_FILE="$(cd "$(dirname "$DEV_ENV_FILE")" && pwd)/$(basename "$DEV_ENV_FILE")"
 set -a
-# shellcheck disable=SC1091
-. "$STACK_DIR/dev.env"
+# shellcheck disable=SC1090
+. "$DEV_ENV_FILE"
 set +a
 export DEV_STACK_DATA="$DATA"
+# the Node programs these scripts start (gateway.mjs, fake-anthropic.mjs) read the same file
+export DEV_STACK_ENV="$DEV_ENV_FILE"
 
 # shellcheck disable=SC1091
 . "$ROOT/tools/find-postgres.sh"

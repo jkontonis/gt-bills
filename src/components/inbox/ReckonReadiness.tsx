@@ -31,7 +31,16 @@ export function judgeReadiness(s: ReckonStatusResponse, now: number): Readiness 
     return { phase: "blocked", title: "Reckon has not been set up for this app yet", body: "The app is missing the details it needs to talk to Reckon, so nothing can be sent.", inSettings: true, lastError: null };
   }
   if (!s.connected) {
-    return { phase: "blocked", title: "Reckon is not connected", body: "Bills can be checked and approved, but nothing can be sent until Reckon is connected.", inSettings: true, lastError: null };
+    // connected_at outlives a sign-in that Reckon has ended (run out, or revoked); only Disconnect clears it
+    return s.connected_at
+      ? {
+          phase: "blocked",
+          title: "The connection to Reckon has run out",
+          body: "Reckon has ended the app's sign-in. It does that after 12 months, after 45 days without use, or when the sign-in is removed in Reckon. Bills can still be checked and approved, and they stay where they are, but nothing can be sent until an admin connects to Reckon again.",
+          inSettings: true,
+          lastError: null,
+        }
+      : { phase: "blocked", title: "Reckon is not connected", body: "Bills can be checked and approved, but nothing can be sent until Reckon is connected.", inSettings: true, lastError: null };
   }
   if (!s.file_path) {
     return { phase: "blocked", title: "No Reckon company file has been chosen", body: "The app is signed in to Reckon but does not know which company file the bills belong in.", inSettings: true, lastError: null };

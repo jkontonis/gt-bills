@@ -1,0 +1,53 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Red Gum Poultry Farm Pty Ltd",
+      "supplier_abn": "53 004 085 616",
+      "supplier_list_id": "",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "RG-1043",
+      "invoice_date_printed": "02/12/2026",
+      "invoice_date": "2026-12-02",
+      "due_date_printed": "16/12/2026",
+      "due_date": "2026-12-16",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 17938.5,
+      "gst_total": 23.4,
+      "total_inc_gst": 17961.9,
+      "amount_due": null,
+      "bank_bsb": "063-510",
+      "bank_account": "1088 4402",
+      "lines": [
+        {
+          "description": "Live broilers, batch 52",
+          "product_code": "LB",
+          "quantity": 12210,
+          "unit": "kg",
+          "unit_price": 1.45,
+          "amount": 17704.5,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "unknown"
+        },
+        {
+          "description": "Chick cartons, replacement",
+          "product_code": "CTN",
+          "quantity": 36,
+          "unit": "ea",
+          "unit_price": 6.5,
+          "amount": 234,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

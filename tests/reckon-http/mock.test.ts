@@ -198,6 +198,48 @@ describe("mock Hosted API: POST v4", () => {
     expect(posts(mock).map((c) => c.status)).toEqual([null, 200, 503, 200]);
   });
 
+  it("dropNextAdd loses the next bill or credit sent, and only that: after it is made, before it is not, late it is made later", async () => {
+    const BILL_RQ = COMPANY_RQ.replace("<CompanyQueryRq/>", "<BillAddRq requestID=\"1\"><BillAdd/></BillAddRq>");
+    const CREDIT_RQ = COMPANY_RQ.replace("<CompanyQueryRq/>", "<VendorCreditAddRq requestID=\"1\"><VendorCreditAdd/></VendorCreditAddRq>");
+    mock.setBehaviour({ dropNextAdd: "after" });
+    // a query (a send's duplicate check) goes through as usual and leaves the switch set
+    expect((await post(goodBody())).status).toBe(200);
+    await expect(post(goodBody({ Operation: BILL_RQ }))).rejects.toThrow();
+    expect(mock.processed).toEqual([COMPANY_RQ, BILL_RQ]);
+    expect((await post(goodBody({ Operation: BILL_RQ }))).status).toBe(200); // one-shot
+
+    mock.setBehaviour({ dropNextAdd: "before" });
+    await expect(post(goodBody({ Operation: CREDIT_RQ }))).rejects.toThrow();
+    expect(mock.processed).toEqual([COMPANY_RQ, BILL_RQ, BILL_RQ]); // never reached the company file
+    expect((await post(goodBody({ Operation: CREDIT_RQ }))).status).toBe(200);
+
+    mock.setBehaviour({ dropNextAdd: "late", lateWriteMs: 150 });
+    await expect(post(goodBody({ Operation: BILL_RQ }))).rejects.toThrow();
+    expect(mock.processed).toHaveLength(4); // not yet
+    for (let i = 0; i < 40 && mock.processed.length < 5; i++) await sleep(25);
+    expect(mock.processed).toEqual([COMPANY_RQ, BILL_RQ, BILL_RQ, CREDIT_RQ, BILL_RQ]);
+    expect(posts(mock).map((c) => c.status)).toEqual([200, null, 200, null, 200, null]);
+
+    const refused = await fetch(`${mock.url}/__mock/behaviour`, { method: "POST", body: JSON.stringify({ dropNextAdd: "sometimes" }) });
+    expect(refused.status).toBe(400);
+  });
+
+  it("revokeTokens forgets every token handed out, once: the old ones are refused, new ones work", async () => {
+    const old = mock.issueTokens();
+    mock.setBehaviour({ revokeTokens: true });
+    expect((await post(goodBody())).status).toBe(401);
+    const refresh = await fetch(`${mock.url}/connect/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: old.refreshToken ?? "", client_id: mock.config.clientId, client_secret: mock.config.clientSecret }).toString(),
+    });
+    expect(refresh.status).toBe(400);
+    expect(await refresh.json()).toEqual({ error: "invalid_grant" });
+    token = mock.issueTokens().accessToken;
+    expect((await post(goodBody())).status).toBe(200);
+    expect(((await (await fetch(`${mock.url}/__mock/behaviour`)).json()) as { revokeTokens: boolean }).revokeTokens).toBe(false);
+  });
+
   it("answers anything else under /RAH with the documented 404", async () => {
     const res = await post(goodBody(), { path: "/rah/v24" });
     expect(res.status).toBe(404);
@@ -232,6 +274,46 @@ describe("mock Hosted API: the other endpoints", () => {
     expect((await fetch(`${mock.url}/__mock/behaviour`, { method: "POST", body: JSON.stringify({ processingMs: "soon" }) })).status).toBe(400);
     expect((await fetch(`${mock.url}/__mock/behaviour`, { method: "POST", body: JSON.stringify({ forceStatus: 502, forceBody: "x" }) })).status).toBe(200);
     expect(mock.calls.map((c) => c.path)).toEqual(["/RAH/v4"]);
+  });
+
+  it("shows what the company file holds at /__mock/company (GET only, not recorded), and is a 404 without inspect", async () => {
+    expect((await fetch(`${mock.url}/__mock/company`)).status).toBe(404);
+    const held = { bills: [{ txnId: "1-1", refNumber: "INV-1" }], vendorCredits: [], vendors: [] };
+    const shown = await startTestMock({ inspect: () => held });
+    try {
+      const res = await fetch(`${shown.url}/__mock/company`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(held);
+      expect((await fetch(`${shown.url}/__mock/company`, { method: "POST", body: "{}" })).status).toBe(405);
+      expect(shown.calls).toEqual([]);
+    } finally {
+      await shown.close();
+    }
+  });
+
+  it("takes a change made in Reckon's own screens at POST /__mock/company when it has edit, and is not recorded", async () => {
+    const asked: unknown[] = [];
+    const editable = await startTestMock({
+      inspect: () => ({ asked }),
+      edit: (body) => {
+        if ((body as { bad?: boolean }).bad) throw new Error("no such supplier");
+        asked.push(body);
+        return { done: true };
+      },
+    });
+    try {
+      const ok = await fetch(`${editable.url}/__mock/company`, { method: "POST", body: JSON.stringify({ setActive: { list: "vendors", name: "X", active: false } }) });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ done: true });
+      const bad = await fetch(`${editable.url}/__mock/company`, { method: "POST", body: JSON.stringify({ bad: true }) });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: "no such supplier" });
+      expect((await fetch(`${editable.url}/__mock/company`, { method: "POST", body: "not json" })).status).toBe(400);
+      expect(await (await fetch(`${editable.url}/__mock/company`)).json()).toEqual({ asked: [{ setActive: { list: "vendors", name: "X", active: false } }] });
+      expect(editable.calls).toEqual([]);
+    } finally {
+      await editable.close();
+    }
   });
 });
 

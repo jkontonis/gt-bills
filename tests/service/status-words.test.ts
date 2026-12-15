@@ -22,9 +22,11 @@ describe("afterRecheck", () => {
     }
   });
 
-  it("says a bill Reckon does not have is not sent, and how to send it", () => {
-    expect(afterRecheck("post_failed")).toEqual({ kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. Check it over, then approve it again to send it." });
-    expect(afterRecheck("post_failed", true)).toEqual({ kind: "ok", text: "Marked as not sent. Check it over, then approve it again to send it." });
+  it("says a bill Reckon does not have is not sent, and how to send it: Send again, as it is still approved", () => {
+    expect(afterRecheck("post_failed")).toEqual({ kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. It is safe to send it again from Sending and problems." });
+    expect(afterRecheck("post_failed", true)).toEqual({ kind: "ok", text: "Marked as not sent. It is safe to send it again from Sending and problems." });
+    // not "approve it again": the bill is still approved, and Send again sends it as it stands
+    for (const giveUp of [false, true]) expect(afterRecheck("post_failed", giveUp).text).not.toMatch(/approve/i);
   });
 
   it("never suggests sending again while the bill is still with Reckon", () => {

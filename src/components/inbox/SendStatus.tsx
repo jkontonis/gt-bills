@@ -6,7 +6,7 @@ import { Loader2, type LucideIcon, type LucideProps } from "lucide-react";
 import Banner, { type BannerKind } from "@/components/ui/Banner";
 import { useToast } from "@/components/ui/Toast";
 import { billHref, count, formatClock } from "./format";
-import { outcomeDetail, outcomeWords, summarise } from "./sendSummary";
+import { finishedText, outcomeDetail, outcomeWords, summarise } from "./sendSummary";
 import { dismissSend, useSendJob, type SendJob } from "./sendStore";
 import { inboxTabHref } from "./tabs";
 
@@ -44,7 +44,7 @@ export default function SendStatus() {
     toast({
       // a bill that is in Reckon but needs checking there is not good news: it is said as loudly as one that was not sent
       kind: sum.kind === "danger" ? "error" : sum.kind,
-      text: sum.others.length > 0 ? `${sum.title}. The details are at the top of the inbox.` : `${sum.title}.`,
+      text: finishedText(sum),
     });
   }, [job, stage, toast]);
 
@@ -88,7 +88,7 @@ function Failed({ job }: { job: SendJob }) {
  * to check.
  */
 function Done({ job }: { job: SendJob }) {
-  const { n, needCheck, stillGoing, notSent, others, title, kind: summaryKind } = summarise(job);
+  const { n, needCheck, stillGoing, notSent, others, remarks, title, kind: summaryKind } = summarise(job);
   const kind: BannerKind = summaryKind;
 
   return (
@@ -98,8 +98,9 @@ function Done({ job }: { job: SendJob }) {
       onDismiss={dismissSend}
       action={others.length > 0 ? <Link href={inboxTabHref("problems")} className="btn btn-sm text-[15px] font-normal">See Sending and problems</Link> : undefined}
     >
+      {others.length === 0 && n === 1 && remarks.length === 1 && <span className="block">{outcomeDetail(remarks[0].result)}</span>}
       {others.length === 0 && (n === 1 ? "Nothing more to do for it here." : "Nothing more to do for them here.")}
-      {others.length > 0 && (
+      {(others.length > 0 || (n > 1 && remarks.length > 0)) && (
         <>
           {stillGoing > 0 && notSent === 0 && <span className="block">The app keeps checking with Reckon and will not send anything twice. This page updates by itself.</span>}
           {needCheck > 0 && (
@@ -110,7 +111,7 @@ function Done({ job }: { job: SendJob }) {
             </span>
           )}
           <ul className="mt-1 space-y-1">
-            {others.slice(0, LISTED).map(({ bill, result }) => (
+            {[...others, ...remarks].slice(0, LISTED).map(({ bill, result }) => (
               <li key={bill.id}>
                 <Link href={billHref(bill.id)} className="link">{bill.supplier}{bill.ref ? `, Ref No. ${bill.ref}` : ""}</Link>
                 {": "}
@@ -120,6 +121,9 @@ function Done({ job }: { job: SendJob }) {
             ))}
           </ul>
           {others.length > LISTED && <span className="block mt-1">And {others.length - LISTED} more under Sending and problems.</span>}
+          {others.length <= LISTED && others.length + remarks.length > LISTED && (
+            <span className="block mt-1">And {others.length + remarks.length - LISTED} more, already in Reckon.</span>
+          )}
         </>
       )}
     </Banner>

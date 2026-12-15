@@ -23,8 +23,11 @@ export function dataDir() {
   return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "gt-bills-dev-stack");
 }
 
-/** dev.env as an object. A variable of the same name in the environment wins (the shell scripts export them all). */
-export function loadDevEnv(file = join(STACK_DIR, "dev.env")) {
+/**
+ * dev.env as an object, or the copy DEV_STACK_ENV names (a second stack on other ports, as tools/e2e runs). A variable
+ * of the same name in the environment wins (the shell scripts export them all, from the same file).
+ */
+export function loadDevEnv(file = process.env.DEV_STACK_ENV?.trim() || join(STACK_DIR, "dev.env")) {
   const out = {};
   for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
     const m = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line.trim());

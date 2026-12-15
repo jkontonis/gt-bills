@@ -1,0 +1,53 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "O'Brien's Refrigeration Services",
+      "supplier_abn": "62 555 000 111",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "8915",
+      "invoice_date_printed": "09/12/2026",
+      "invoice_date": "2026-12-09",
+      "due_date_printed": "23/12/2026",
+      "due_date": "2026-12-23",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 560,
+      "gst_total": 56,
+      "total_inc_gst": 616,
+      "amount_due": null,
+      "bank_bsb": "013-442",
+      "bank_account": "2981 04417",
+      "lines": [
+        {
+          "description": "Quarterly service, coolroom 2 refrigeration plant",
+          "product_code": "",
+          "quantity": 1,
+          "unit": "ea",
+          "unit_price": 320,
+          "amount": 320,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Refrigerant top-up R404A",
+          "product_code": "R404A",
+          "quantity": 2.5,
+          "unit": "kg",
+          "unit_price": 96,
+          "amount": 240,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

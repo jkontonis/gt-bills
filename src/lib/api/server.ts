@@ -13,6 +13,7 @@
  * handle() answers with the returned value as JSON (nothing returned: 204; a Response: sent as it is). The real cause
  * of a failure nobody planned for is written to the server log and never sent to the browser.
  */
+import { SIGNED_OUT_MESSAGE } from "@/lib/signedOut";
 import { NextResponse } from "next/server";
 import { z, ZodError } from "zod";
 import { storableDeep } from "@/lib/outsideText";
@@ -45,7 +46,6 @@ const NO_STORE = { "Cache-Control": "no-store" } as const;
 
 const GENERIC_FAILURE = "Something went wrong on the server. Try again in a moment; if it keeps happening, let an admin know.";
 const COULD_NOT_ACCEPT = "The app sent something the server could not accept. Refresh the page and try again.";
-const SIGNED_OUT = "Your sign-in has run out. Sign in again, then try that once more.";
 const NOT_STAFF = "Your sign-in is not on the staff list for this app. Ask an admin to add you.";
 const ADMIN_ONLY = "Only an admin can do that. Ask an admin to do it for you.";
 const WRONG_ORIGIN = "That request did not come from this app, so it was not carried out. Open the app in your browser and try again.";
@@ -110,7 +110,7 @@ export async function requireStaff(): Promise<Staff> {
     throw new ApiFailure(503, e.userMessage, "unavailable");
   }
   const { staff, email } = who;
-  if (!staff && !email) throw new ApiFailure(401, SIGNED_OUT, "signed_out");
+  if (!staff && !email) throw new ApiFailure(401, SIGNED_OUT_MESSAGE, "signed_out");
   if (!staff || staff.active !== true) throw new ApiFailure(403, NOT_STAFF, "not_staff");
   return staff;
 }

@@ -9,13 +9,11 @@ import Spinner from "@/components/ui/Spinner";
 import { useToast } from "@/components/ui/Toast";
 import { api, apiErrorMessage } from "@/lib/api/client";
 import type { SettingsResponse } from "@/lib/api/types";
+import { graceMinutesProblem, USUAL_GRACE_MINUTES } from "@/lib/graceMinutes";
 import type { AppSettings, ReckonTaxCode } from "@/lib/types";
 import ChoiceCard from "./ChoiceCard";
 import { useEdits } from "./useEdits";
 
-/** What the app starts with; shorter than this and a slow answer from Reckon could be mistaken for a failure. */
-const USUAL_GRACE_MINUTES = 65;
-const MAX_GRACE_MINUTES = 1440;
 
 const collator = new Intl.Collator("en-AU", { sensitivity: "base", numeric: true });
 
@@ -82,10 +80,7 @@ export default function BillSettingsTab({ settings }: { settings: AppSettings })
   const apListed = !v.ap_account_list_id || payables.some((a) => a.list_id === v.ap_account_list_id);
 
   const minutesShown = minutesText ?? String(v.unknown_grace_minutes);
-  const minutesProblem = minutesText === null ? null
-    : !/^\d{1,5}$/.test(minutesText.trim()) ? "Enter a whole number of minutes."
-    : Number(minutesText.trim()) < 1 || Number(minutesText.trim()) > MAX_GRACE_MINUTES ? `Enter a number of minutes from 1 to ${MAX_GRACE_MINUTES}.`
-    : null;
+  const minutesProblem = minutesText === null ? null : graceMinutesProblem(minutesText);
   const minutesShort = !minutesProblem && v.unknown_grace_minutes < USUAL_GRACE_MINUTES;
 
   const valid = !minutesProblem;
@@ -210,7 +205,7 @@ export default function BillSettingsTab({ settings }: { settings: AppSettings })
                 const text = e.target.value;
                 setMinutesText(text);
                 const clean = text.trim();
-                if (/^\d{1,5}$/.test(clean) && Number(clean) >= 1 && Number(clean) <= MAX_GRACE_MINUTES) form.set("unknown_grace_minutes", Number(clean));
+                if (graceMinutesProblem(clean) === null) form.set("unknown_grace_minutes", Number(clean));
               }}
               aria-invalid={!!minutesProblem || undefined}
               aria-describedby={`${uid}-minutes-note`}

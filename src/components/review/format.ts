@@ -51,6 +51,24 @@ export function formatWhen(iso: string | null | undefined, now: Date = new Date(
   return `${date}, ${time}`;
 }
 
+/**
+ * The facts at the top of a bill that is in Reckon: when it went in, the number Reckon gave it (its transaction ID,
+ * which is what Reckon's support and the app use to find it there), who approved it and who sent it.
+ *   "Created in Reckon on 15 Dec, 2:47 pm, as transaction 1F4-1734245678. Approved by Sam. Sent by Jo."
+ */
+export function postedFacts(
+  { postedAt, txnId, approver, sender }: { postedAt: string | null; txnId: string | null; approver: string | null; sender: string | null },
+  now: Date = new Date(),
+): string {
+  const when = formatWhen(postedAt, now);
+  const id = txnId?.trim();
+  return [
+    `Created in Reckon${when ? ` on ${when}` : ""}${id ? `, as transaction ${id}` : ""}.`,
+    approver ? `Approved by ${approver}.` : "",
+    sender ? `Sent by ${sender}.` : "",
+  ].filter(Boolean).join(" ");
+}
+
 /** "ABN 51 824 753 556", or "" when there is none. */
 export function abnLabel(abn: string | null | undefined): string {
   const text = (abn ?? "").trim();

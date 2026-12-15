@@ -745,6 +745,32 @@ export class FakeCompanyFile {
     return structuredClone(this.taxItemList);
   }
 
+  /**
+   * Makes a supplier, account, item, class or tax code active or inactive, as someone would in Reckon's own lists (the
+   * mock has no qbXML Mod requests). Found by its name (an account or item by its full name), in any case. Returns the
+   * entry as it now is; throws FakeCompanyError when there is no such entry.
+   */
+  setActive(list: "vendors" | "accounts" | "items" | "classes" | "taxCodes", name: string, active: boolean): ListRecord & { name?: string; fullName?: string } {
+    const lists: Record<typeof list, Array<ListRecord & { name?: string; fullName?: string }>> = {
+      vendors: this.vendorList,
+      accounts: this.accountList,
+      items: this.itemList,
+      classes: this.classList,
+      taxCodes: this.taxCodeList,
+    };
+    const entries = lists[list];
+    if (!entries) throw new FakeCompanyError(`There is no list called ${String(list)}.`);
+    const found = entries.find((e) => sameName(e.fullName ?? e.name ?? "", name));
+    if (!found) throw new FakeCompanyError(`There is no entry called "${name}" in ${list}.`);
+    if (found.isActive !== active) {
+      const when = this.options.now();
+      found.isActive = active;
+      found.timeModified = stamp(when);
+      found.editSequence = String(Math.floor(when.getTime() / 1000));
+    }
+    return structuredClone(found);
+  }
+
   /** Back to the company file as it was built: seeded lists, no bills, no credits, no added suppliers. */
   reset(): void {
     const seed = this.seed;

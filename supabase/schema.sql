@@ -791,7 +791,8 @@ $$;
 
 -- The inbox / history list: bills newest first, each with the supplier's name in Reckon (the printed name when the
 -- supplier has not been matched) and the file name of its document. Returned as one JSON array.
--- p_search is matched as plain text, ignoring case, against the supplier name, the printed name and the invoice number.
+-- p_search is matched as plain text, ignoring case, against the supplier name, the printed name, the invoice number and
+-- the Ref No. (which the lists show, and which a person may have changed from the invoice number printed).
 create or replace function public.list_bills(
   p_status   text[] default null,
   p_supplier text   default null,
@@ -813,7 +814,8 @@ returns jsonb language sql stable set search_path = public as $$
          and (coalesce(p_search, '') = ''
               or strpos(lower(coalesce(s.name, '')), lower(p_search)) > 0
               or strpos(lower(coalesce(b.supplier_name_printed, '')), lower(p_search)) > 0
-              or strpos(lower(coalesce(b.invoice_number, '')), lower(p_search)) > 0)
+              or strpos(lower(coalesce(b.invoice_number, '')), lower(p_search)) > 0
+              or strpos(lower(coalesce(b.ref_number, '')), lower(p_search)) > 0)
        order by b.created_at desc, b.id desc
        limit greatest(coalesce(p_limit, 200), 0) offset greatest(coalesce(p_offset, 0), 0)
     ) x

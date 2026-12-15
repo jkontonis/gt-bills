@@ -1,0 +1,89 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [7 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Length 2274 >>
+stream
+BT /F2 16 Tf 50 790 Td (Bass Coast Energy Ltd) Tj ET
+BT /F1 10 Tf 50 773 Td (Locked Bag 4100) Tj ET
+BT /F1 10 Tf 50 760 Td (Wonthaggi VIC 3995) Tj ET
+BT /F1 10 Tf 50 747 Td (ABN 18 640 209 876) Tj ET
+BT /F1 10 Tf 50 734 Td (13 00 555 106) Tj ET
+BT /F2 14 Tf 449.52 790 Td (TAX INVOICE) Tj ET
+BT /F1 10 Tf 360 760 Td (Invoice number) Tj ET
+BT /F2 10 Tf 460 760 Td (BCE-88120519) Tj ET
+BT /F1 10 Tf 360 746 Td (Date) Tj ET
+BT /F2 10 Tf 460 746 Td (08/12/2026) Tj ET
+BT /F1 10 Tf 360 732 Td (Due date) Tj ET
+BT /F2 10 Tf 460 732 Td (22/12/2026) Tj ET
+BT /F2 10 Tf 50 690 Td (Bill to:) Tj ET
+BT /F1 10 Tf 50 676 Td (G&T Chickens Pty Ltd) Tj ET
+BT /F1 10 Tf 50 663 Td (Accounts Payable) Tj ET
+BT /F1 10 Tf 50 650 Td (1 Plant Road, Thomastown VIC 3074) Tj ET
+BT /F2 10 Tf 50 628 Td (Electricity: processing plant, 3 Plant Road \(NMI 6305 0041 802\)) Tj ET
+0.6 w 50 614 m 545 614 l S
+BT /F2 10 Tf 50 600 Td (Description) Tj ET
+BT /F2 10 Tf 327 600 Td (Qty) Tj ET
+BT /F2 10 Tf 352 600 Td (Unit) Tj ET
+BT /F2 10 Tf 435 600 Td (Price) Tj ET
+BT /F2 10 Tf 509 600 Td (Amount) Tj ET
+0.6 w 50 594 m 545 594 l S
+BT /F1 10 Tf 50 578 Td (Peak usage) Tj ET
+BT /F3 10 Tf 327 578 Td (865) Tj ET
+BT /F1 10 Tf 352 578 Td (kWh) Tj ET
+BT /F3 10 Tf 429 578 Td (0.3100) Tj ET
+BT /F3 10 Tf 509 578 Td (268.15) Tj ET
+BT /F1 10 Tf 50 562 Td (Off-peak usage) Tj ET
+BT /F3 10 Tf 315 562 Td (1,210) Tj ET
+BT /F1 10 Tf 352 562 Td (kWh) Tj ET
+BT /F3 10 Tf 429 562 Td (0.1250) Tj ET
+BT /F3 10 Tf 509 562 Td (151.25) Tj ET
+BT /F1 10 Tf 50 546 Td (Daily supply charge) Tj ET
+BT /F3 10 Tf 333 546 Td (30) Tj ET
+BT /F1 10 Tf 352 546 Td (day) Tj ET
+BT /F3 10 Tf 441 546 Td (1.95) Tj ET
+BT /F3 10 Tf 515 546 Td (58.50) Tj ET
+0.6 w 50 536 m 545 536 l S
+BT /F1 10 Tf 330 516 Td (Subtotal \(ex GST\)) Tj ET
+BT /F3 10 Tf 509 516 Td (477.90) Tj ET
+BT /F1 10 Tf 330 500 Td (GST) Tj ET
+BT /F3 10 Tf 515 500 Td (47.80) Tj ET
+BT /F2 11 Tf 330 484 Td (TOTAL \(inc GST\)) Tj ET
+BT /F3 11 Tf 505.4 484 Td (525.70) Tj ET
+BT /F1 10 Tf 50 454 Td (GST is worked out on each charge and rounded to the cent. Pay by BPAY. Biller code 55 1234, reference 8812 0519 4.) Tj ET
+BT /F3 8 Tf 50 40 Td (FIXTURE:basscoast-plant) Tj ET
+BT /F1 7 Tf 50 30 Td (A made-up document for trying gt-bills on your own machine. Not a real invoice.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 6 0 R >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000218 00000 n 
+0000000320 00000 n 
+0000000415 00000 n 
+0000002741 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+2887
+%%EOF

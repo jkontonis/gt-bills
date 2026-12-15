@@ -346,7 +346,7 @@ export function createMemoryRepo(opts: { now?: () => Date } = {}): MemoryRepo {
         .filter(
           (b) =>
             search === "" ||
-            [supplierName(b), b.supplier_name_printed, b.invoice_number].some((v) => (v ?? "").toLowerCase().includes(search)),
+            [supplierName(b), b.supplier_name_printed, b.invoice_number, b.ref_number].some((v) => (v ?? "").toLowerCase().includes(search)),
         )
         .sort(newestFirst((b) => b.created_at))
         .slice(f.offset, f.offset + f.limit)

@@ -318,7 +318,10 @@ begin
   perform gt_test.same(jsonb_array_length(public.list_bills(p_status => array['needs_review'], p_supplier => 'S-1')), 1, 'filters combine');
   perform gt_test.same(jsonb_array_length(public.list_bills(p_search => 'packaging pty')), 3, 'search matches the supplier name in Reckon, ignoring case');
   perform gt_test.same(jsonb_array_length(public.list_bills(p_search => 'ZED')), 1, 'search matches the printed name');
-  perform gt_test.same(jsonb_array_length(public.list_bills(p_search => 'inv-10')), 2, 'search matches the invoice number');
+  -- the lists show the Ref No., so the search covers it as well as the invoice number the reader saw
+  perform gt_test.same(jsonb_array_length(public.list_bills(p_search => 'inv-10')), 4, 'search matches the invoice number and the Ref No.');
+  perform gt_test.same((select array_agg(e ->> 'id') from jsonb_array_elements(public.list_bills(p_search => 'inv-10', p_status => array['approved'])) e), array[v_b2::text], 'search finds a bill by its Ref No. alone (b2''s invoice number is A_50%)');
+  perform gt_test.same((select array_agg(e ->> 'id') from jsonb_array_elements(public.list_bills(p_search => 'z-9')) e), array[v_b4::text], 'search finds a bill by its invoice number alone (b4''s Ref No. is INV-1001)');
   perform gt_test.same(jsonb_array_length(public.list_bills(p_search => '_50%')), 1, 'search treats % and _ as ordinary characters');
   perform gt_test.same(jsonb_array_length(public.list_bills(p_search => '%')), 1, 'a lone % only matches a real %');
   perform gt_test.same(jsonb_array_length(public.list_bills(p_search => 'no such thing')), 0, 'search with no match is empty');

@@ -1,0 +1,53 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "Bass Coast Energy Ltd",
+      "supplier_abn": "18 640 209 876",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "BCE-88120507",
+      "invoice_date_printed": "07/12/2026",
+      "invoice_date": "2026-12-07",
+      "due_date_printed": "21/12/2026",
+      "due_date": "2026-12-21",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 478.82,
+      "gst_total": 47.88,
+      "total_inc_gst": 526.7,
+      "amount_due": null,
+      "bank_bsb": "",
+      "bank_account": "",
+      "lines": [
+        {
+          "description": "Usage",
+          "product_code": "",
+          "quantity": 1480,
+          "unit": "kWh",
+          "unit_price": 0.284,
+          "amount": 420.32,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Daily supply charge",
+          "product_code": "",
+          "quantity": 30,
+          "unit": "day",
+          "unit_price": 1.95,
+          "amount": 58.5,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}

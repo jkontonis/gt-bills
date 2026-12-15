@@ -32,6 +32,7 @@ vi.mock("@/lib/reckon/sync", async (original) => ({
 import { POST as cronRoute } from "@/app/api/cron/route";
 import { GET as getSettingsRoute, PUT as putSettingsRoute } from "@/app/api/settings/route";
 import { MAX_GRACE_MINUTES, MIN_GRACE_MINUTES } from "@/app/api/settings/save";
+import { graceMinutesProblem } from "@/lib/graceMinutes";
 import { GET as getSupplierRoute, PUT as putSupplierRoute } from "@/app/api/suppliers/[listId]/route";
 import { DELETE as deleteRuleRoute } from "@/app/api/suppliers/rules/[id]/route";
 import type { SettingsResponse, SupplierDetail, SyncResponse, TickResponse } from "@/lib/api/types";
@@ -215,6 +216,19 @@ describe("PUT /api/settings", () => {
     for (const minutes of [MIN_GRACE_MINUTES, MAX_GRACE_MINUTES]) {
       expect((await read<SettingsResponse>(await putSettings({ unknown_grace_minutes: minutes }))).unknown_grace_minutes).toBe(minutes);
     }
+  });
+
+  it("Settings > Bills lets through exactly the waiting times the server takes, and says why it turns the others away", async () => {
+    // Settings once took 1 to 1440 minutes: 10 passed the screen and was then refused here, 2000 the other way round
+    for (const text of ["10", "1", "29", "30", "65", "1440", "2000", String(MAX_GRACE_MINUTES), String(MAX_GRACE_MINUTES + 1)]) {
+      const minutes = Number(text);
+      const screen = graceMinutesProblem(text);
+      const res = await putSettings({ unknown_grace_minutes: minutes });
+      expect({ text, screenTakesIt: screen === null }).toEqual({ text, screenTakesIt: res.status === 200 });
+      if (screen !== null) expect(screen).toBe("Enter a number of minutes from 30 to 10,080 (a week). Any shorter and a bill Reckon is still working on could be sent twice.");
+    }
+    for (const text of ["", "  ", "abc", "45.5", "-5", "1e3"]) expect(graceMinutesProblem(text)).toBe("Enter a whole number of minutes.");
+    expect(graceMinutesProblem(" 90 ")).toBeNull();
   });
 
   it("refuses a body that is not in the expected form, and drops fields it does not know", async () => {

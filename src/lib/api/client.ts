@@ -28,6 +28,7 @@
  *   and say nothing to the user.
  */
 
+import { SIGNED_OUT_MESSAGE } from "@/lib/signedOut";
 import type { ApiError } from "./types";
 
 export interface ApiInit {
@@ -54,7 +55,6 @@ export class ApiClientError extends Error {
 }
 
 const NETWORK_MESSAGE = "Could not reach the server. Check the internet connection and try again.";
-const SIGNED_OUT_MESSAGE = "Your sign-in has run out. Sign in again, then try that once more.";
 const UNREADABLE_MESSAGE = "The server sent back something the app could not read. Refresh the page and try again.";
 const GENERIC_MESSAGE = "Something went wrong. Try again in a moment.";
 

@@ -11,7 +11,7 @@ import { api, apiErrorMessage, isAbortError } from "@/lib/api/client";
 import type { ReckonStatusResponse, TestConnectionResponse } from "@/lib/api/types";
 import CompanyFileStep from "./CompanyFileStep";
 import { useCopyLists, useWhilePending } from "./copyLists";
-import { allDone, isPaused, reconnectBy, stepStates, type StepId } from "./reckonSteps";
+import { allDone, connectStepWords, isPaused, reconnectBy, stepStates, type StepId } from "./reckonSteps";
 import { Step, StepStrip } from "./Step";
 import { formatDay, formatWhen, formatWhenShort } from "./when";
 
@@ -323,7 +323,7 @@ export default function ReckonConnectionTab({ connectResult, onDismissConnectRes
             summary={
               status.connected
                 ? (status.connected_at ? `Connected since ${formatWhen(status.connected_at)}.` : "Connected.")
-                : off("connect") ? "Waiting for the keys (step 1)." : "Sign in to Reckon once so the app can send bills for you."
+                : off("connect") ? "Waiting for the keys (step 1)." : connectStepWords(status).summary
             }
           >
             {!status.connected && (
@@ -337,7 +337,7 @@ export default function ReckonConnectionTab({ connectResult, onDismissConnectRes
                 <div>
                   <button type="button" className="btn btn-primary" onClick={connect} disabled={off("connect") || leaving} aria-busy={leaving || undefined}>
                     {leaving ? <Spinner size={15} /> : <Link2 size={15} aria-hidden="true" />}
-                    Connect to Reckon
+                    {connectStepWords(status).button}
                   </button>
                 </div>
               </>

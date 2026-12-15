@@ -7,6 +7,7 @@ import Banner from "@/components/ui/Banner";
 import type { SelectOption } from "@/components/ui/SearchSelect";
 import { formatAbn } from "@/lib/abn";
 import type { AppSettings, ReckonAccount, ReckonClass, ReckonItem, ReckonSupplier, ReckonTaxCode, RefData } from "@/lib/types";
+import { emptyNoticeWords, refDataIsEmpty } from "./emptyNotice";
 import { useStaff } from "./StaffProvider";
 
 /**
@@ -74,23 +75,24 @@ export function RefDataProvider({ refData, settings, children }: { refData: RefD
 /**
  * The strip the layout shows on every screen (except Settings) while nothing has been copied from Reckon yet. Screens
  * do not need their own "connect Reckon first" message for the empty lists; they can read `isEmpty` to switch
- * controls off.
+ * controls off. `reckonConnected` (from the layout; null when it could not be found out) decides whether the strip
+ * says Reckon is not connected or only that the lists are missing (./emptyNotice).
  */
-export function RefDataEmptyNotice() {
+export function RefDataEmptyNotice({ reckonConnected = null }: { reckonConnected?: boolean | null }) {
   const { isEmpty } = useRefData();
   const staff = useStaff();
   const pathname = usePathname();
   if (!isEmpty || pathname.startsWith("/settings")) return null;
+  const admin = staff.role === "admin";
+  const words = emptyNoticeWords({ admin, reckonConnected });
   return (
     <Banner
       kind="warn"
       className="mb-4"
-      title="The lists from Reckon have not been copied in yet"
-      action={staff.role === "admin" ? <Link href="/settings" className="btn btn-sm">Open Settings</Link> : undefined}
+      title={words.title}
+      action={admin ? <Link href="/settings" className="btn btn-sm">Open Settings</Link> : undefined}
     >
-      {staff.role === "admin"
-        ? "Invoices can be added and read, but they cannot be coded or sent until Reckon is connected and its suppliers, accounts and tax codes are copied in."
-        : "Invoices can be added and read, but they cannot be coded or sent yet. Ask an admin to connect Reckon in Settings."}
+      {words.body}
     </Banner>
   );
 }
@@ -198,7 +200,7 @@ function build(refData: RefData, settings: AppSettings): RefDataValue {
     return found;
   };
 
-  const isEmpty = refData.suppliers.length === 0 && refData.accounts.length === 0 && refData.taxCodes.length === 0;
+  const isEmpty = refDataIsEmpty(refData);
 
   return {
     refData, settings, isEmpty,

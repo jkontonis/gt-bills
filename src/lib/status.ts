@@ -142,9 +142,10 @@ export function afterRecheck(status: BillStatus, giveUp = false): { kind: "ok" |
     case "posted":
       return { kind: "ok", text: "Reckon has this bill, so it is now marked In Reckon. Nothing was sent again." };
     case "post_failed":
+      // still approved as it stands, so it goes straight back with Send again: no need to approve it again
       return giveUp
-        ? { kind: "ok", text: "Marked as not sent. Check it over, then approve it again to send it." }
-        : { kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. Check it over, then approve it again to send it." };
+        ? { kind: "ok", text: "Marked as not sent. It is safe to send it again from Sending and problems." }
+        : { kind: "info", text: "Reckon does not have this bill, so it is marked as not sent. It is safe to send it again from Sending and problems." };
     case "post_unknown":
     case "posting":
       return giveUp

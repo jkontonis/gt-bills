@@ -58,8 +58,23 @@ export interface MockBehaviour {
   blockWindowMs: number;
   /** Every access token is treated as expired (401) while this is on. */
   tokenExpired: boolean;
+  /**
+   * One-shot: forget every access and refresh token handed out so far, as when the sign-in is revoked in Reckon or
+   * runs out (45 days unused, 12 months old). The app must then be connected again.
+   */
+  revokeTokens: boolean;
   /** One-shot: the next POST is processed, then the connection is cut without any answer. */
   dropResponse: boolean;
+  /**
+   * One-shot, for the next POST that adds a bill or a bill credit (a send's duplicate check before it goes through as
+   * usual): "after" Reckon creates it and the answer never arrives; "before" the connection is cut before the request
+   * reaches the company file, so nothing is created; "late" the connection is cut at once and the request is processed
+   * `lateWriteMs` later, as Reckon finishing a queued request after the app has stopped waiting (a lookup in between
+   * does not see it). null: off.
+   */
+  dropNextAdd: string | null;
+  /** For dropNextAdd "late": how long after the cut the company file takes the request. */
+  lateWriteMs: number;
   /** One-shot: the next API call gets this HTTP status (and forceBody) without being processed. */
   forceStatus: number | null;
   forceBody: string | null;
@@ -79,6 +94,17 @@ export interface MockReckonOptions extends Partial<MockBehaviour> {
   redirectUris?: string[];
   /** The company file and the company-file user that exist in the mock. */
   file?: FileCredentials;
+  /**
+   * What GET /__mock/company answers with: what the pretend company file holds now (its bills, credits and suppliers),
+   * so a browser test can check what a send really created. Not part of Reckon; leave it out and that address is a 404.
+   */
+  inspect?: () => unknown;
+  /**
+   * What POST /__mock/company does with its JSON body: a change made in Reckon's own screens (a supplier made inactive,
+   * a bill typed in by hand), so a browser test can stage what people do in Reckon behind the app's back. Answers
+   * with what it returns; a throw is a 400 with its message. Not part of Reckon; leave it out and POST is refused.
+   */
+  edit?: (body: unknown) => unknown;
 }
 
 export interface MockCall {
@@ -118,7 +144,10 @@ const DEFAULT_BEHAVIOUR: MockBehaviour = {
   blockAfterErrors: 3,
   blockWindowMs: 10 * 60_000,
   tokenExpired: false,
+  revokeTokens: false,
   dropResponse: false,
+  dropNextAdd: null,
+  lateWriteMs: 15_000,
   forceStatus: null,
   forceBody: null,
   accessTokenLifetimeSec: 10_800, // "expires_in": 10800 (180 minutes)
@@ -387,7 +416,18 @@ export async function startMockReckon(opts: MockReckonOptions): Promise<MockReck
     const username = text(fields.get("username"));
     if (username !== file.username || username.length > 21 || text(fields.get("password")) !== file.password) return refuse(401, MOCK_MESSAGES.e03);
 
-    const drop = behaviour.dropResponse;
+    const adds = /<(Bill|VendorCredit)AddRq\b/.test(operation);
+    const lost = adds ? behaviour.dropNextAdd : null;
+    if (lost !== null) behaviour.dropNextAdd = null;
+    if (lost === "before" || lost === "late") {
+      req.socket.destroy();
+      if (lost === "late") {
+        const later = wait(behaviour.lateWriteMs);
+        void later.done.then(() => startJob(fileKey, operation));
+      }
+      return;
+    }
+    const drop = behaviour.dropResponse || lost === "after";
     behaviour.dropResponse = false;
     const job = startJob(fileKey, operation);
     const deadline = wait(behaviour.pendingAfterMs);
@@ -473,6 +513,36 @@ export async function startMockReckon(opts: MockReckonOptions): Promise<MockReck
     reply(404, JSON.stringify({ Message: `No HTTP resource was found that matches the request URI '${baseUrl}${path}'.` }));
   }
 
+  /**
+   * Development window onto the company file, never recorded in `calls`: GET answers from opts.inspect, POST hands its
+   * JSON body to opts.edit (a change made in Reckon's own screens).
+   */
+  async function inspectCompany(req: IncomingMessage, res: ServerResponse) {
+    const answer = (status: number, body: unknown) => {
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(body, null, 2));
+    };
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method === "POST" && opts.edit) {
+      let body: unknown;
+      try {
+        body = JSON.parse((await readRequestBody(req)).text || "null");
+      } catch {
+        return answer(400, { error: "the body is not JSON" });
+      }
+      try {
+        return answer(200, (await opts.edit(body)) ?? { ok: true });
+      } catch (e) {
+        return answer(400, { error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    req.resume();
+    if (!opts.inspect || method !== "GET") {
+      return answer(opts.inspect ? 405 : 404, { error: opts.inspect ? (opts.edit ? "GET or POST only" : "GET only") : "this mock was started without a company file to show" });
+    }
+    answer(200, opts.inspect());
+  }
+
   /** Development switchboard: GET shows the current behaviour, POST changes it. Not part of Reckon. */
   async function control(req: IncomingMessage, res: ServerResponse) {
     if (req.method === "POST") {
@@ -484,6 +554,7 @@ export async function startMockReckon(opts: MockReckonOptions): Promise<MockReck
           const expected = DEFAULT_BEHAVIOUR[key as keyof MockBehaviour];
           const ok = expected === null ? value === null || typeof value === (key === "forceStatus" ? "number" : "string") : typeof value === typeof expected;
           if (!ok) throw new Error(`wrong kind of value for ${key}`);
+          if (key === "dropNextAdd" && value !== null && !["after", "before", "late"].includes(value as string)) throw new Error('dropNextAdd is "after", "before", "late" or null');
         }
         setBehaviour(patch as Partial<MockBehaviour>);
       } catch (e) {
@@ -501,6 +572,7 @@ export async function startMockReckon(opts: MockReckonOptions): Promise<MockReck
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const lower = path.toLowerCase();
     if (lower === "/__mock/behaviour") return control(req, res);
+    if (lower === "/__mock/company") return inspectCompany(req, res);
 
     const call: MockCall = { method: (req.method ?? "GET").toUpperCase(), path, status: null };
     calls.push(call);
@@ -520,6 +592,11 @@ export async function startMockReckon(opts: MockReckonOptions): Promise<MockReck
   function setBehaviour(patch: Partial<MockBehaviour>) {
     applyBehaviour(patch);
     if (patch.blocked === false) errorTimes.clear();
+    if (behaviour.revokeTokens) {
+      behaviour.revokeTokens = false;
+      accessTokens.clear();
+      refreshTokens.clear();
+    }
   }
 
   const server = http.createServer((req, res) => {

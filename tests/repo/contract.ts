@@ -620,11 +620,14 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         await expect(repo.listBills({ limit: "ten" as never })).rejects.toBeInstanceOf(RepoInputError);
       });
 
-      it("searches the supplier's name, the printed name and the invoice number as plain text", async () => {
+      it("searches the supplier's name, the printed name, the invoice number and the Ref No. as plain text", async () => {
         const { seed, b2, b3, b4 } = await fourBills();
         expect(ids(await repo.listBills({ search: "packaging pty" }))).toEqual([b3.id, b2.id, seed.id]);
         expect(ids(await repo.listBills({ search: "ZED" }))).toEqual([b4.id]);
-        expect(ids(await repo.listBills({ search: "inv-10" }))).toEqual([b3.id, seed.id]);
+        // b2 and b4 have the Ref No. INV-1001 though their invoice numbers are A_50% and Z-9: the lists show the Ref No.,
+        // so a search for what the list shows finds them (it once matched the invoice number only)
+        expect(ids(await repo.listBills({ search: "inv-10" }))).toEqual([b4.id, b3.id, b2.id, seed.id]);
+        expect(ids(await repo.listBills({ search: "z-9" }))).toEqual([b4.id]);
         expect(ids(await repo.listBills({ search: "  zed transport " }))).toEqual([b4.id]);
         // % and _ are ordinary characters, not wildcards
         expect(ids(await repo.listBills({ search: "_50%" }))).toEqual([b2.id]);
@@ -1287,7 +1290,8 @@ export function runRepoContract(name: string, makeRepo: () => Promise<Repo> | Re
         expect(ids(await repo.listBills({ search: "ärger müller" }))).toEqual([lower.id, upper.id]);
         expect(ids(await repo.listBills({ search: "ÄRGER MÜLLER" }))).toEqual([lower.id, upper.id]);
         expect(ids(await repo.listBills({ search: "café SEÑOR" }))).toEqual([lower.id]);
-        expect(ids(await repo.listBills({ search: "äb-9" }))).toEqual([upper.id]);
+        // the first by its Ref No. alone (it has no invoice number), the second by its invoice number and Ref No.
+        expect(ids(await repo.listBills({ search: "äb-9" }))).toEqual([lower.id, upper.id]);
         // an accented letter is still not the plain one
         expect(await repo.findBillsBySupplierRef("S-AE", "ab-9")).toEqual([]);
         expect(await repo.listBills({ search: "arger" })).toEqual([]);

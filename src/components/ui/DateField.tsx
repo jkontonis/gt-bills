@@ -1,6 +1,7 @@
 "use client";
 
 import { X } from "lucide-react";
+import { formatAuDate, isIsoDate } from "@/lib/dates";
 
 /**
  * A date box: the browser's own date picker, holding the date as yyyy-mm-dd (or null), with a clear button.
@@ -15,10 +16,13 @@ import { X } from "lucide-react";
  *   the Tab key (Backspace clears a date from the keyboard). `clearable={false}` removes it.
  * - `min` and `max` default to 2000-01-01 and 2099-12-31. `size="sm"` is the shorter box for table rows; `invalid`
  *   outlines it in red.
+ * - The box shows the date the way the browser's own language writes it, which on a computer set to US English is
+ *   month first (6 December shows as 12/06/2026). So under a full-size box the date is also written out, "6 Dec 2026",
+ *   which reads the same on every computer (`inWords`, on by default for size "md").
  */
 export default function DateField({
   id, value, onChange, min = "2000-01-01", max = "2099-12-31", size = "md", invalid, disabled, required, clearable = true,
-  autoFocus, name, className = "", onBlur,
+  autoFocus, name, className = "", onBlur, inWords,
   "aria-label": ariaLabel, "aria-labelledby": ariaLabelledBy, "aria-describedby": ariaDescribedBy,
 }: {
   id?: string;
@@ -35,13 +39,16 @@ export default function DateField({
   name?: string;
   className?: string;
   onBlur?: (e: React.FocusEvent<HTMLInputElement>) => void;
+  /** Write the date out under the box ("6 Dec 2026"). On by default for size "md". */
+  inWords?: boolean;
   "aria-label"?: string;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
 }) {
   const hasValue = !!value;
-  return (
-    <div className={`flex items-center gap-1 ${className}`}>
+  const showWords = inWords ?? size === "md";
+  const row = (
+    <div className={`flex items-center gap-1 ${showWords ? "" : className}`}>
       <input
         id={id}
         name={name}
@@ -78,6 +85,19 @@ export default function DateField({
       )}
     </div>
   );
+  if (!showWords) return row;
+  return (
+    <div className={className}>
+      {row}
+      {/* always one line high, so the form does not jump when a date is cleared or typed */}
+      <p className="mt-1 text-xs text-muted min-h-[1rem]">{dateInWords(value)}</p>
+    </div>
+  );
+}
+
+/** A complete date written out the same way on every computer ("6 Dec 2026"), or "" for no date or a half-typed one. */
+export function dateInWords(value: string | null | undefined): string {
+  return isIsoDate(value) ? formatAuDate(value) : "";
 }
 
 /** A year typed as "26" arrives from the browser as 0026: read it as 2026. */

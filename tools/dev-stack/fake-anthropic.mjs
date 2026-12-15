@@ -23,10 +23,15 @@
  *   busy       the API answers "overloaded" (HTTP 529)
  *   refusal    the model declines the document (stop_reason "refusal")
  *   garbled    the answer is not valid JSON
+ * A fixture named "<problem>-then-<anything>" (busy-then-ironbark-20701, say) has that problem the first time a file is
+ * read and is read normally from then on, so the app's "Try again" can be seen to work. The fake reader remembers which
+ * files it has turned away by their contents, until it is restarted.
  *
  * Optional settings (environment variables):
  *   FAKE_ANTHROPIC_DEFAULT    the fixture used when nothing matches (simple-gst)
  *   FAKE_ANTHROPIC_DELAY_MS   how long each answer takes, so the "reading" state can be seen in the app (400)
+ *   FAKE_ANTHROPIC_FIXTURES   the folder the readings are taken from (fixtures/ beside this file). tools/e2e points it
+ *                             at a set written by make-fixtures.mjs --date <today> --out <folder>
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -35,7 +40,7 @@ import { join } from "node:path";
 import { STACK_DIR, env } from "./lib.mjs";
 
 const PORT = Number(env.DEV_ANTHROPIC_PORT);
-const FIXTURES = join(STACK_DIR, "fixtures");
+const FIXTURES = (process.env.FAKE_ANTHROPIC_FIXTURES ?? "").trim() || join(STACK_DIR, "fixtures");
 const DEFAULT_FIXTURE = (process.env.FAKE_ANTHROPIC_DEFAULT ?? "").trim() || "simple-gst";
 const DELAY_MS = Math.max(0, Number(process.env.FAKE_ANTHROPIC_DELAY_MS ?? 400) || 0);
 const PROBLEMS = ["busy", "refusal", "garbled"];
@@ -44,6 +49,15 @@ const MAX_BODY = 80 * 1024 * 1024; // a 25 MB upload is about 34 MB as base64
 const log = (...parts) => console.log(new Date().toISOString(), ...parts);
 const fixtureNames = () => readdirSync(FIXTURES).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort();
 const known = (name) => PROBLEMS.includes(name) || existsSync(join(FIXTURES, `${name}.json`));
+/** The problem a "<problem>-then-<name>" fixture has on its first reading, or null. */
+const problemFirst = (name) => PROBLEMS.find((p) => name.startsWith(`${p}-then-`)) ?? null;
+/**
+ * How many problem answers each "<problem>-then-" file (by contents) has had. A file has its problem for the whole of
+ * its first read: a busy answer is asked again once by the app's own client (READER_MAX_RETRIES in src/lib/intake.ts),
+ * so "busy" is given twice; the other problems are not asked again, so once.
+ */
+const problemsGiven = new Map();
+const PROBLEM_ANSWERS_PER_READ = { busy: 2, refusal: 1, garbled: 1 };
 
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
@@ -206,9 +220,16 @@ async function messages(req, res) {
   log(`reading "${seen.fileName ?? "(no file name)"}" as ${choice.name} (${choice.why})${body.stream ? "" : " [not streamed]"}`);
   if (DELAY_MS) await new Promise((r) => setTimeout(r, DELAY_MS));
 
-  if (choice.name === "busy") return apiError(res, 529, "overloaded_error", "Overloaded (rehearsal: the file was named busy)");
-  if (choice.name === "refusal") return sendMessage(res, { model: body.model, text: "", stopReason: "refusal", stream: body.stream === true });
-  if (choice.name === "garbled") return sendMessage(res, { model: body.model, text: '{"invoices": [{"kind": "invoice", "supplier_na', stopReason: "end_turn", stream: body.stream === true });
+  const first = problemFirst(choice.name);
+  const given = first ? (problemsGiven.get(seen.contentHash) ?? 0) : 0;
+  const problem = first && given < PROBLEM_ANSWERS_PER_READ[first] ? first : PROBLEMS.includes(choice.name) ? choice.name : null;
+  if (first && problem) {
+    problemsGiven.set(seen.contentHash, given + 1);
+    log(`  (the first read of this file, so it gets the problem "${first}"; the next read goes normally)`);
+  }
+  if (problem === "busy") return apiError(res, 529, "overloaded_error", "Overloaded (rehearsal: the file was named busy)");
+  if (problem === "refusal") return sendMessage(res, { model: body.model, text: "", stopReason: "refusal", stream: body.stream === true });
+  if (problem === "garbled") return sendMessage(res, { model: body.model, text: '{"invoices": [{"kind": "invoice", "supplier_na', stopReason: "end_turn", stream: body.stream === true });
 
   let reading;
   try {

@@ -171,7 +171,7 @@ export default function InboxScreen({ tabId, bills, hasMore, counts, documents, 
               ) : (
                 <div className="card">
                   {search ? (
-                    <EmptyState icon={SearchX} title={`Nothing matches “${search}”`} body="Check the spelling, or try part of the supplier's name or the invoice number." />
+                    <EmptyState icon={SearchX} title={`Nothing matches “${search}”`} body="Check the spelling, or try part of the supplier's name or the Ref No." />
                   ) : tab.id === "done" ? (
                     <EmptyState icon={CheckCircle2} title="No bills are in Reckon yet" body="Bills show here once they have been sent to Reckon and Reckon has created them." />
                   ) : (

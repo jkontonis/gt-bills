@@ -24,6 +24,10 @@ Accounts Hosted.
 5. **Someone sends it.** They press **Send N to Reckon** (N is the number of bills chosen). The bill goes to Reckon.
 6. **Reckon confirms it.** The bill is now in Reckon. Nothing more needs doing.
 
+![The Inbox on the To check tab: five supplier bills waiting to be checked, with tabs for Ready to send, Sending and problems, In Reckon and Discarded](docs/screenshots/inbox-to-check.png)
+
+![Checking a bill: the supplier's invoice on the left, and on the right the bill's supplier, Ref No., dates and totals read from it, with Approve and Approve and next at the bottom](docs/screenshots/review.png)
+
 ### What each status means
 
 | Status | What it means | What staff do |

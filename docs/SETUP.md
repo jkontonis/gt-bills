@@ -554,6 +554,8 @@ accounts, tax codes, items and classes.
 
 Sign in to the app and open **Settings**. The **Reckon connection** tab walks through five steps.
 
+![Settings, Reckon connection tab: the five steps, each with a tick once it is done](screenshots/settings-reckon.png)
+
 1. **Keys installed.** This shows a tick when the Reckon keys, `SECRETS_KEY` and the callback address are all in
    Vercel. If it does not, it names what is missing: add it in Vercel and redeploy (section 4.4).
 2. **Connect to Reckon.** Press **Connect to Reckon**. Reckon's sign-in page opens. Sign in with your Reckon Hosted
@@ -706,6 +708,8 @@ the invoices attached to it.
 
 Open a bill from the **To check** tab. The original document is shown beside the bill.
 
+![A bill being checked: the original invoice on the left, the bill read from it on the right, and the Approve buttons along the bottom](screenshots/review.png)
+
 1. Compare the supplier, Ref No. (the supplier's invoice number), dates, lines, GST and total with the document. Fix
    anything wrong.
 2. If the supplier is not in Reckon yet, use **Not in Reckon yet? Add supplier**. This adds the supplier to Reckon
@@ -725,8 +729,11 @@ app's own user.
 2. Every bill starts ticked. Untick any you do not want to send now. (The box at the top unticks them all, or ticks
    them all again.)
 3. Press **Send N to Reckon**, then **Send N to Reckon** again in the box that asks you to confirm.
-4. The bills show **Sending**, then **In Reckon**. This usually takes under a minute, sometimes a few minutes. You
-   can keep working meanwhile.
+4. A strip at the top of the Inbox says **Sending N bills to Reckon**. The bills move to the **Sending and
+   problems** tab, shown as **Sending**, and then to **In Reckon**. This usually takes under a minute, sometimes a
+   few minutes. You can keep working meanwhile.
+
+![Ready to send: three approved bills, each ticked, the total of those ticked, and the Send 3 to Reckon button](screenshots/ready-to-send.png)
 
 To change a bill that is ready to send, open it and press **Change it**. It goes back to **To check**, to be checked
 and approved again.
@@ -734,6 +741,8 @@ and approved again.
 ### 9.5 Sending and problems
 
 This tab holds what needs attention after sending.
+
+![Sending and problems: one Ironbark bill that Reckon did not create, with Reckon's reason and a Send again button](screenshots/sending-and-problems.png)
 
 - **Not sent:** Reckon did not create the bill. The reason is shown on it. Fix the cause (open the bill if the bill
   itself needs changing, then approve it again), then press **Send again**, or **Send all N again** for several.
@@ -787,6 +796,8 @@ Items under **Must fix** block approval. Items under **Please confirm** need a t
 **Suppliers** in the menu lists the suppliers copied from Reckon. Search by name or ABN, and open one to see how its
 bills are coded:
 
+![One supplier's screen: how its bills are coded (One line, the usual account and the tax code), its reading notes, and the bank details last confirmed](screenshots/supplier.png)
+
 - **How bills are coded:** whether each bill comes across as **One line** or **Every line**; the **Usual account**
   (every bill from this supplier starts on it); a **Usual class**, if its bills always carry the same one; and the
   **Tax code when the invoice does not say**. Press **Save** after a change. The person checking a bill can still
@@ -798,6 +809,15 @@ bills are coded:
   are wrong.
 
 Nothing on this page changes Reckon.
+
+### 9.9 Bills already in Reckon
+
+The **In Reckon** tab lists the bills and bill credits the app has created in Reckon, newest first. Search it by the
+supplier's name or the Ref No. Open one to see when it was created in Reckon and as which transaction (Reckon's
+transaction ID, which Reckon support asks for), who approved it and who sent it, with the original document beside
+it. It cannot be changed in the app any more: to change it, change it in Reckon.
+
+![The In Reckon tab: three bills the app has created in Reckon, each with the day it was sent, and a search box](screenshots/in-reckon.png)
 
 ## 10. Troubleshooting
 
@@ -845,7 +865,8 @@ sends such a bill again on a guess. It asks Reckon for bills from that supplier 
    Settings > Bills has passed, the bill moves to **Not sent**, with a note that it is safe to send again.
 4. If it is still stuck after an hour or so, an admin can look in Reckon for a bill from that supplier with that Ref
    No. If it is there with a Memo starting `GTB-`, press **Check with Reckon again**. If it is definitely not there,
-   press **Mark as not sent** on the bill's page, then approve and send it again. If it is there but typed in by hand
+   press **Mark as not sent** on the bill's page, then send it again from **Sending and problems** (**Send again**:
+   it does not need approving again). If it is there but typed in by hand
    (no `GTB-` Memo), do not mark it: tell whoever looks after the books.
 
 Related messages:

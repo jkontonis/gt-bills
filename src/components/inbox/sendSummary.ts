@@ -7,7 +7,8 @@
  * A bill can be created in Reckon and still not be right (Reckon worked the GST out itself and the total differs,
  * say). The server says so in PostResult.check_in_reckon; such a bill is counted apart, named in the list with what
  * to check, and turns the strip red. PostResult.message alone is not the sign: for a bill in Reckon it may be a
- * harmless remark ("this was already in Reckon from an earlier send").
+ * harmless remark ("this was already in Reckon from an earlier send"). Such a remark is still said (SendSummary.remarks):
+ * a person who pressed Send and sees no new bill in Reckon must be told why it was not sent again.
  */
 import type { PostResult } from "@/lib/api/types";
 import { BILL_STATUS } from "@/lib/status";
@@ -50,6 +51,11 @@ export interface SendSummary {
   notSent: number;
   /** Every bill a person still has to look at or wait for, in the order it was sent. Empty only when all is well. */
   others: Outcome[];
+  /**
+   * Bills that are in Reckon with nothing to check there, but with something the server said about them all the same
+   * ("this was already in Reckon from an earlier send, so it was not sent again"): said, but not counted as a problem.
+   */
+  remarks: Outcome[];
   title: string;
   /** The colour of the strip: red when anything was not sent or needs checking in Reckon. */
   kind: "danger" | "info" | "ok";
@@ -66,6 +72,7 @@ export function summarise(job: Pick<SendJob, "bills" | "results">): SendSummary 
   const stillGoing = outcomes.filter((o) => o.result?.status === "posting" || o.result?.status === "post_unknown").length;
   const notSent = n - inReckon - stillGoing;
   const others = outcomes.filter((o) => o.result?.status !== "posted" || toCheckInReckon(o.result));
+  const remarks = outcomes.filter((o) => o.result?.status === "posted" && !toCheckInReckon(o.result) && !!o.result.message?.trim());
   let title: string;
   if (n === 1) {
     title = needCheck ? "The bill is in Reckon, but it needs checking there" : inReckon ? "The bill is in Reckon" : notSent ? "The bill was not sent" : "Reckon is still working on the bill";
@@ -80,5 +87,13 @@ export function summarise(job: Pick<SendJob, "bills" | "results">): SendSummary 
     ].filter(Boolean).join(", ");
   }
   const kind = notSent > 0 || needCheck > 0 ? "danger" : stillGoing > 0 ? "info" : "ok";
-  return { n, inReckon, needCheck, stillGoing, notSent, others, title, kind };
+  return { n, inReckon, needCheck, stillGoing, notSent, others, remarks, title, kind };
+}
+
+/** The message in the corner when a send finishes: the strip's title, and for a single bill what the server said about it. */
+export function finishedText(sum: SendSummary): string {
+  if (sum.others.length > 0) return `${sum.title}. The details are at the top of the inbox.`;
+  if (sum.remarks.length === 0) return `${sum.title}.`;
+  if (sum.n === 1) return `${sum.title}. ${sum.remarks[0].result?.message?.trim() ?? ""}`;
+  return `${sum.title}. There is a note about ${sum.remarks.length === 1 ? "one of them" : `${sum.remarks.length} of them`} at the top of the inbox.`;
 }

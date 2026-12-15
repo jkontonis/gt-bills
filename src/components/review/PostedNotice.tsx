@@ -29,7 +29,7 @@ import type { CheckedInReckonBody, SaveBillResponse } from "@/lib/api/types";
 import { CHECKED_IN_RECKON_EVENT, apartWords, reckonCheckNote, reckonCheckView, totalsApart } from "@/lib/bills/inReckon";
 import { formatMoney } from "@/lib/money";
 import { BILL_STATUS } from "@/lib/status";
-import { formatWhen } from "./format";
+import { formatWhen, postedFacts } from "./format";
 import type { BillEditor } from "./useBillEditor";
 
 export default function PostedNotice({ editor, approver, sender }: {
@@ -65,13 +65,7 @@ export default function PostedNotice({ editor, approver, sender }: {
     }
   }
 
-  const facts = (
-    <>
-      Created in Reckon{bill.posted_at ? ` on ${formatWhen(bill.posted_at)}` : ""}.
-      {approver ? ` Approved by ${approver}.` : ""}
-      {sender ? ` Sent by ${sender}.` : ""}
-    </>
-  );
+  const facts = postedFacts({ postedAt: bill.posted_at, txnId: bill.reckon_txn_id, approver, sender });
 
   // ----- nothing open against it -------------------------------------------------------------------------------------
   if (!note) {

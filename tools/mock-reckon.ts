@@ -13,6 +13,55 @@
  */
 import { FakeCompanyFile } from "@/lib/reckon/mock/company";
 import { startMockReckon } from "@/lib/reckon/mock/server";
+import { billAddRq, parseQbxml, serializeQbxml } from "@/lib/reckon/qbxml";
+
+const LISTS = ["vendors", "accounts", "items", "classes", "taxCodes"] as const;
+
+/**
+ * POST /__mock/company: what someone does in Reckon's own screens, behind the app's back (tools/e2e uses it).
+ *   { "setActive": { "list": "vendors", "name": "Mallee Transport & Logistics", "active": false } }
+ *       makes a supplier (or account, item, class, tax code) inactive or active again
+ *   { "typeBill": { "vendor": "Ironbark Packaging Supplies", "refNumber": "INV-1", "txnDate": "2026-12-01",
+ *                   "lines": [{ "account": "Cost of Goods Sold:Packaging", "amount": 10000, "taxCode": "NCG" }] } }
+ *       a bill typed in by hand (amounts in cents, before GST; no GTB- memo): answers with Reckon's TxnID
+ */
+function editCompany(company: FakeCompanyFile, body: unknown): unknown {
+  const asked = (body ?? {}) as Record<string, unknown>;
+  if (asked.setActive && typeof asked.setActive === "object") {
+    const { list, name, active } = asked.setActive as Record<string, unknown>;
+    if (!LISTS.includes(list as (typeof LISTS)[number]) || typeof name !== "string" || typeof active !== "boolean") {
+      throw new Error(`setActive needs list (${LISTS.join(", ")}), name and active (true or false)`);
+    }
+    const entry = company.setActive(list as (typeof LISTS)[number], name, active);
+    console.log(`   In Reckon's own screens: ${name} is now ${active ? "active" : "inactive"}`);
+    return entry;
+  }
+  if (asked.typeBill && typeof asked.typeBill === "object") {
+    const b = asked.typeBill as { vendor?: unknown; refNumber?: unknown; txnDate?: unknown; dueDate?: unknown; memo?: unknown; lines?: unknown };
+    const lines = Array.isArray(b.lines) ? (b.lines as Array<Record<string, unknown>>) : [];
+    if (typeof b.vendor !== "string" || typeof b.refNumber !== "string" || typeof b.txnDate !== "string" || lines.length === 0) {
+      throw new Error("typeBill needs vendor, refNumber, txnDate and at least one line { account, amount (cents), taxCode }");
+    }
+    const xml = serializeQbxml([
+      billAddRq({
+        requestId: "typed-by-hand",
+        vendor: { fullName: b.vendor },
+        txnDate: b.txnDate,
+        ...(typeof b.dueDate === "string" ? { dueDate: b.dueDate } : {}),
+        refNumber: b.refNumber,
+        ...(typeof b.memo === "string" ? { memo: b.memo } : {}),
+        isTaxIncluded: false,
+        expenseLines: lines.map((l) => ({ account: { fullName: String(l.account) }, amount: Number(l.amount), taxCode: String(l.taxCode) })),
+        itemLines: [],
+      }),
+    ]);
+    const [rs] = parseQbxml(company.process(xml));
+    if (!rs || rs.statusSeverity === "Error") throw new Error(`the pretend Reckon would not take that bill: ${rs?.statusMessage ?? "no answer"}`);
+    console.log(`   Typed into Reckon by hand: a bill from ${b.vendor}, Ref No. ${b.refNumber}`);
+    return { ok: true, statusMessage: rs.statusMessage, bills: company.bills.filter((x) => x.refNumber === b.refNumber).map((x) => x.txnId) };
+  }
+  throw new Error('POST /__mock/company takes { "setActive": {...} } or { "typeBill": {...} }');
+}
 
 function numberFromEnv(name: string, fallback: number): number {
   const raw = (process.env[name] ?? "").trim();
@@ -33,6 +82,10 @@ async function main() {
     redirectUris: [redirectUri],
     processingMs: numberFromEnv("MOCK_PROCESSING_MS", 0),
     pendingAfterMs: numberFromEnv("MOCK_PENDING_AFTER_MS", 150_000),
+    // GET /__mock/company: what the pretend company file holds now (tools/e2e checks every send against it)
+    inspect: () => ({ bills: company.bills, vendorCredits: company.vendorCredits, vendors: company.vendors, accounts: company.accounts }),
+    // POST /__mock/company: a change made in Reckon's own screens (see editCompany)
+    edit: (body) => editCompany(company, body),
     process: (qbxml) => {
       try {
         return company.process(qbxml);
@@ -68,9 +121,17 @@ async function main() {
     `   curl -X POST ${mock.url}/__mock/behaviour -d '{"singleUserMode":true}'`,
     "",
     "   singleUserMode, fileUserLoggedIn, fileAccessDenied, blocked, tokenExpired   true or false",
+    "   revokeTokens (true: every sign-in handed out so far stops working, as when it is revoked in Reckon)",
     "   processingMs, pendingAfterMs                                                milliseconds",
-    "   dropResponse (true: the next send is processed but never answered)",
+    "   dropResponse (true: the next request is processed but never answered)",
+    "   dropNextAdd (the next bill or credit sent: \"after\" created but never answered, \"before\" lost on the way,",
+    "                \"late\" not answered and created lateWriteMs later)",
     "   forceStatus (a number: the next call gets that HTTP status)",
+    "",
+    `To see what the pretend company file holds (its bills, credits, suppliers and accounts): curl ${mock.url}/__mock/company`,
+    `To change it as someone would in Reckon's own screens (make a supplier inactive, type a bill in by hand):`,
+    `   curl -X POST ${mock.url}/__mock/company -d '{"setActive":{"list":"vendors","name":"Quoll Stationery","active":false}}'`,
+    "   (tools/mock-reckon.ts, editCompany, lists what it takes)",
     "",
     "Requests as they arrive:",
   ];

@@ -1,0 +1,64 @@
+{
+  "invoices": [
+    {
+      "kind": "invoice",
+      "kind_note": "",
+      "page_from": 1,
+      "page_to": 1,
+      "supplier_name": "O'Brien's Refrigeration Services",
+      "supplier_abn": "62 555 000 111",
+      "supplier_list_id": "auto",
+      "bill_to_name": "G&T Chickens Pty Ltd",
+      "invoice_number": "8902",
+      "invoice_date_printed": "08/12/2026",
+      "invoice_date": "2026-12-08",
+      "due_date_printed": "22/12/2026",
+      "due_date": "2026-12-22",
+      "po_number": "",
+      "currency": "",
+      "subtotal_ex_gst": 494.5,
+      "gst_total": 49.45,
+      "total_inc_gst": 543.95,
+      "amount_due": null,
+      "bank_bsb": "013-442",
+      "bank_account": "2981 04417",
+      "lines": [
+        {
+          "description": "Service call, blast freezer door seal",
+          "product_code": "",
+          "quantity": 1,
+          "unit": "ea",
+          "unit_price": 180,
+          "amount": 180,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Labour",
+          "product_code": "",
+          "quantity": 2,
+          "unit": "hr",
+          "unit_price": 125,
+          "amount": 250,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        },
+        {
+          "description": "Door gasket 2100mm",
+          "product_code": "DG2100",
+          "quantity": 1,
+          "unit": "ea",
+          "unit_price": 64.5,
+          "amount": 64.5,
+          "amount_includes_gst": false,
+          "gst_amount": null,
+          "gst_treatment": "taxable"
+        }
+      ],
+      "note": "",
+      "confidence": "high"
+    }
+  ]
+}
