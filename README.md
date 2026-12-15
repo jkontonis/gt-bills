@@ -40,8 +40,12 @@ The Inbox has five tabs: **To check**, **Ready to send**, **Sending and problems
 "Sending and problems" holds the bills that are Sending, Checking with Reckon or Not sent. It also holds bills that
 are in Reckon but need a second look there.
 
-The original files have their own statuses: **Waiting to be read**, **Reading**, **Read**, **Not an invoice** (for
-example a statement) and **Could not be read** (with a reason and a way to try again).
+The files themselves show how far they have got, in the **Files you added** list on the Inbox: **Uploading**,
+**Waiting to be read**, **Reading**, then **Ready to check** (with a **Check it** button). A file can also show **Not an
+invoice** (for example a statement), **Already added**, or **Could not be read** (with the reason and **Try again**).
+
+The **Suppliers** page shows how each supplier's bills are coded, and the bank details last confirmed for it (see
+docs/SETUP.md, "The Suppliers page").
 
 ## What the app does not do
 
@@ -64,7 +68,7 @@ with the exchange rate, and GST may be added.
 
 | What | Plan | Cost |
 | --- | --- | --- |
-| Supabase (database, sign-in, file storage) | **Pro** | US$25 a month. This includes US$10 of computing credit, which covers the smallest database size the app uses. The Free plan pauses a project after 7 days of little use and has no backups you can download, so it is not suitable for live use. |
+| Supabase (database, sign-in, file storage) | **Pro** | US$25 a month for the organisation. That includes US$10 a month of computing credit, which covers one project at the smallest size (Micro). If the PO tracker's project is already in a Pro organisation, put gt-bills in the same one: the US$25 is already being paid, but the PO tracker uses up the credit, so gt-bills adds about US$10 a month. A separate organisation costs another US$25 a month. Check the figures on the organisation's Billing page. The Free plan pauses a project after 7 days of little use and has no automatic backups, so it is not suitable for live use. |
 | Vercel (runs the app) | **Pro** | Vercel's Hobby plan is for personal, non-commercial use only. G&T is a business, so you need Pro. Pro is charged per team member each month: check the current price at vercel.com/pricing. |
 | Anthropic (the AI reader) | Pay as you go, with prepaid credits | See the estimate below. |
 | Reckon API access | Free | Becoming a Reckon Developer Partner is free, according to Reckon's own getting-started page. Reckon has not published a charge for using the API. Ask Reckon to confirm this when they approve the application. You keep paying for Reckon Accounts Hosted as now. |
@@ -80,8 +84,9 @@ roughly four letters of text.
 
 Each read sends:
 
-- The reader's instructions and your supplier list: about 7,000 to 8,000 tokens with 150 suppliers. These are cached,
-  so they cost full price only for the first invoice in a few minutes and almost nothing after that.
+- The reader's instructions and your supplier list: about 7,000 to 8,000 tokens with 150 suppliers. These are cached.
+  The first invoice in a few minutes pays a little over full price for them (about 1.25 times), and the ones after
+  that pay about a twentieth.
 - The answer form the reader fills in: about 1,500 to 2,000 tokens.
 - The document: roughly 1,500 to 3,000 tokens a page.
 - The answer, including the reader's thinking: usually 2,000 to 8,000 tokens. The app caps it at 16,000.
@@ -113,19 +118,49 @@ brew install node postgresql@16 postgrest
 It worked if Terminal ends without the word "Error". If `brew` is not found, install Homebrew first from brew.sh,
 then run the line again.
 
-**2. Get the app ready (once).** Open Terminal in the gt-bills folder: type `cd ` (with a space), drag the gt-bills
-folder from Finder into the Terminal window, and press Return. Then:
+**2. Get the app ready.** Do this once, and again whenever the code has changed.
+
+If you do not have the gt-bills folder yet, get a copy from GitHub. On the repository's GitHub page, press the green
+**Code** button and copy the address. Open Terminal (it starts in your home folder) and run this, with
+`ADDRESS-FROM-GITHUB` replaced by that address:
+
+```bash
+git clone ADDRESS-FROM-GITHUB
+```
+
+It worked if there is now a gt-bills folder in your home folder (in Finder, **Go > Home**). If it asks you to sign in
+to GitHub, or says the repository was not found, ask whoever looks after the code to give you access.
+
+Open Terminal in the gt-bills folder: type `cd ` (with a space), drag the gt-bills folder from Finder into the
+Terminal window, and press Return.
+
+If you already had the folder from an earlier try, bring it up to date first:
+
+```bash
+git pull
+```
+
+It worked if it ends with "Already up to date." or a list of changed files. If it says your local changes would be
+overwritten, stop and ask whoever looks after the code.
+
+Then:
 
 ```bash
 npm install
 ```
 
+This takes a minute or two. It worked if one of the last lines says "added ... packages" (or "up to date"). It may
+also print lines starting "npm warn deprecated", and a note about "vulnerabilities" telling you to run
+`npm audit fix --force`. Ignore those, and **do not run `npm audit fix`**: it would swap parts of the app for versions
+it does not work with.
+
 ```bash
 cp .env.local.example .env.local
 ```
 
-`npm install` takes a minute or two and ends with a line about packages added. The second line makes your own
-settings file, `.env.local`, from the example. It holds only pretend values.
+This makes your own settings file, `.env.local`, from the example. It holds only pretend values. If you already have
+a `.env.local` from an earlier try, this replaces it. That is usually what you want, because the example may have
+changed. If you put a real Anthropic key in it, copy the key into your password manager first.
 
 **3. Start the pretend Supabase and the pretend reader.**
 
@@ -134,9 +169,17 @@ tools/dev-stack/start.sh
 ```
 
 It worked if it ends by printing the sign-ins and the addresses. If it says it cannot find PostgreSQL or PostgREST,
-go back to step 1. If it says a port is already in use by something else, another program has it (for example a
-Supabase stack from another project): quit that program, then run `start.sh` again. Running `start.sh` twice does no
-harm.
+go back to step 1. Running `start.sh` twice does no harm.
+
+If it says a port is already in use by something else, another program has it. Quit that program, then run
+`start.sh` again. If it is another project's Supabase (for example the PO tracker's), open Terminal in that project's
+folder and run:
+
+```bash
+npx supabase stop
+```
+
+Or quit Docker Desktop, which stops it too.
 
 **4. Start the pretend Reckon.** Open a second Terminal window (Shell > New Window), go to the gt-bills folder the
 same way as in step 2, and run:
@@ -145,15 +188,34 @@ same way as in step 2, and run:
 npm run mock:reckon
 ```
 
-Leave it running. It prints the pretend company file details.
+Leave it running. It prints some settings and the pretend company file details. The settings are already in your
+`.env.local`, so you do not need to add them.
 
-**5. Start the app.** Open a third Terminal window, go to the gt-bills folder the same way, and run:
+**5. Start the app.** Open a third Terminal window and go to the gt-bills folder the same way. First check that
+Terminal is not holding an AI reader address of its own:
+
+```bash
+echo $ANTHROPIC_BASE_URL
+```
+
+If that prints an empty line, start the app:
 
 ```bash
 npm run dev
 ```
 
+If it printed anything, start the app with this line instead. It makes the app use the pretend reader whatever
+Terminal holds. Without it, every sample would fail with "The AI reader is not connected".
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:54340 ANTHROPIC_API_KEY=dev npm run dev
+```
+
 Leave it running. When it says "Ready", open Safari at http://localhost:3000.
+
+If it says "Port 3000 is in use" and gives another port, press Control-C. Stop the other program that is using port
+3000 (for example the PO tracker's own app window), then start the app again. The pretend Reckon only works with
+port 3000.
 
 **6. Sign in.** Use one of these. No email is sent: the code is always `000000`.
 
@@ -161,6 +223,9 @@ Leave it running. When it says "Ready", open Safari at http://localhost:3000.
 | --- | --- |
 | `admin@gtbills.test` | Admin: everything, including Settings |
 | `user@gtbills.test` | Ordinary staff: checking, approving and sending |
+
+It worked if the Inbox opens with a yellow note saying the lists from Reckon have not been copied in yet. Step 7
+deals with that.
 
 **7. Connect the pretend Reckon.** As the admin, open **Settings**. On the **Reckon connection** tab, press
 **Connect to Reckon**. The pretend Reckon signs you straight in. Then enter the pretend company file:
@@ -171,10 +236,21 @@ Leave it running. When it says "Ready", open Safari at http://localhost:3000.
 | Company-file user name | `GT Bills` |
 | Password for that user | `mock-file-password` |
 
-Then press **Test the connection**, and then **Copy lists from Reckon**.
+Press **Save**. (Until then, **Test the connection** stays greyed out.)
 
-**8. Add the sample invoices.** They are in `tools/dev-stack/fixtures` inside the gt-bills folder. Drop any of the
-PDFs onto the Inbox page.
+Then press **Test the connection**. It worked if it says "The connection works" and names Demo Poultry Processors.
+
+Then press **Copy lists from Reckon**. It worked if the top of the tab says **Reckon is set up**, with a line starting
+"Copied 14 suppliers".
+
+**8. Add the sample invoices.** They are in `tools/dev-stack/fixtures` inside the gt-bills folder. To open that
+folder in Finder, run:
+
+```bash
+open tools/dev-stack/fixtures
+```
+
+Drag any of the PDFs onto the Inbox page.
 
 | File | What it shows |
 | --- | --- |
@@ -190,7 +266,18 @@ PDFs onto the Inbox page.
 each PDF (`simple-gst.json` for `simple-gst.pdf`, and so on). Any other file gets the `simple-gst` answer. To see
 how the app shows a failure, add a file called `busy.pdf`, `refusal.pdf` or `garbled.pdf`.
 
-**9. Stop it.** Press Control-C in the app's and the pretend Reckon's windows. Then:
+**9. Check, approve and send one.** Add `simple-gst.pdf` if you have not already.
+
+1. Open the **To check** tab and click the bill from **Ironbark Packaging Supplies**.
+2. Under **Must fix** it says the line has no account. In the line's account box (**Choose the account**), choose
+   **5020 · Cost of Goods Sold:Packaging**. Typing "Packaging" in the box finds it.
+3. Press **Approve and close**. (It reads **Approve and next** if another bill is waiting.)
+4. Open the **Ready to send** tab and press **Send 1 to Reckon**. Press **Send 1 to Reckon** again in the box that
+   asks you to confirm.
+
+It worked if the bill shows in the **In Reckon** tab within a few seconds. It went to the pretend Reckon only.
+
+**10. Stop it.** Press Control-C in the app's and the pretend Reckon's windows. Then:
 
 ```bash
 tools/dev-stack/stop.sh
@@ -207,6 +294,8 @@ To wipe the pretend database and files and start again with a clean slate:
 ```bash
 tools/dev-stack/reset.sh
 ```
+
+After a reset, do step 7 again to connect the pretend Reckon.
 
 More detail is in [tools/dev-stack/README.md](tools/dev-stack/README.md).
 
@@ -238,8 +327,9 @@ A note if you also use Claude Code: if Claude Code warns that its own sign-in (`
 ended, run `/login` in Claude Code first. Otherwise Claude Code can switch to this `ant` sign-in without asking, and
 its use is then billed to the Console organisation.
 
-**Second choice: an API key.** Make one in the Anthropic Console at
-https://platform.claude.com/keys/api-keys and put it in `.env.local` (see below). Do not paste it into chat or email.
+**Second choice: an API key.** Make a new key just for your Mac, named `gt-bills-local`, in the Anthropic Console at
+https://platform.claude.com/keys/api-keys. Never use the live app's `gt-bills-production` key here. Put it in
+`.env.local` (see below). Do not paste it into chat or email.
 
 **Then change `.env.local`.** Open it in TextEdit:
 
@@ -255,16 +345,30 @@ Find these two lines and put `# ` at the start of each, so they look like this:
 ```
 
 If you chose the API key, add a new line under them: `ANTHROPIC_API_KEY=` followed by your key. Save the file. Then
-stop the app (Control-C in its window) and start it again with `npm run dev`.
+stop the app (Control-C in its window).
 
-Check your Terminal is not holding an old setting:
+Before you start it again, check your Terminal is not holding an old setting:
 
 ```bash
 echo $ANTHROPIC_BASE_URL
 ```
 
-If that prints anything, close that Terminal window and start the app from a new one. To go back to the pretend
-reader, take the `# ` off the two lines again (and remove any real key), then restart the app.
+If that prints an empty line, start the app:
+
+```bash
+npm run dev
+```
+
+If it printed anything, start the app with this line instead. It makes the app ignore the address Terminal holds:
+
+```bash
+env -u ANTHROPIC_BASE_URL npm run dev
+```
+
+It worked if a document you add is read with your real invoice details, not the sample answer.
+
+To go back to the pretend reader, take the `# ` off the two lines again (and remove any real key), then restart the
+app as in step 5.
 
 ### On Linux
 

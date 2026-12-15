@@ -48,13 +48,19 @@ describe("supabase/cron.sql: the address the scheduled calls go to", () => {
     const check = sql.slice(sql.lastIndexOf("do $check$"));
     expect(sql.trimEnd().endsWith("$check$;")).toBe(true);
     expect(check).toMatch(/address ~\* '\\\.vercel\\\.app'/);
-    expect(check).toContain("YOUR-SITE-URL");
-    expect(check).toContain("secret = 'CRON_SECRET'");
+    // the placeholders are compared without being written out, so a "Replace All" of them leaves the check as it is
+    expect(check).not.toContain("YOUR-SITE-URL");
+    expect(check).not.toContain("CRON_SECRET");
+    expect(check).toContain("'https://YOUR' || '-SITE-URL'");
+    expect(check).toContain("'CRON' || '_SECRET'");
+    expect(check).toContain("secret = secret_placeholder");
     expect(check).toMatch(/perform net\.http_post\([\s\S]*'\{"job": "tick"\}'::jsonb/);
     // and tools/check-schema.sh runs the file against stand-ins for pg_cron and pg_net, refusals included
     const checkSchema = read("tools/check-schema.sh");
     expect(checkSchema).toContain("tools/cron_stub.sql");
     expect(checkSchema).toMatch(/cron_refused "the production \.vercel\.app address"/);
+    expect(checkSchema).toContain("cron.sql filled in with Replace All is accepted");
+    expect(checkSchema).toContain("refuses a short secret without showing it");
   });
 });
 

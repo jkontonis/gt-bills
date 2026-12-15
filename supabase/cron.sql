@@ -94,6 +94,10 @@ declare
   addresses  text[] := '{}';
   secrets    text[] := '{}';
   custom     constant text := 'https://bills.gtchickens.com';
+  -- The two placeholders are put together from halves, so that a "Replace All" of them in the jobs above leaves this
+  -- check as it is (it would otherwise refuse the right values and show the secret in its message).
+  site_placeholder   constant text := 'https://YOUR' || '-SITE-URL';
+  secret_placeholder constant text := 'CRON' || '_SECRET';
 begin
   for job in select jobname, command from cron.job where jobname in ('gt-bills-tick', 'gt-bills-sync') order by jobname loop
     address := substring(job.command from $re$url := '(.*)/api/cron'$re$);
@@ -101,8 +105,8 @@ begin
     if address is null or secret is null then
       raise exception 'The job % has lost its address or its "Authorization": "Bearer ..." line. Start again from a fresh copy of supabase/cron.sql.', job.jobname;
     end if;
-    if address like '%YOUR-SITE-URL%' then
-      raise exception 'Replace https://YOUR-SITE-URL in both jobs with the app''s own address, %. Nothing has been scheduled.', custom;
+    if position(substring(site_placeholder from 9) in address) > 0 then
+      raise exception 'Replace % in both jobs with the app''s own address, %. Nothing has been scheduled.', site_placeholder, custom;
     end if;
     if address ~* '\.vercel\.app' then
       raise exception '% is a .vercel.app address. Vercel sends calls there on to the custom domain, and a call sent on that way arrives without its secret, so the app would turn every one away. Use %. Nothing has been scheduled.', address, custom;
@@ -110,11 +114,11 @@ begin
     if address !~* '^https://[a-z0-9-]+(\.[a-z0-9-]+)+$' then
       raise exception 'The address % is not right: it must be https:// and the domain alone, with no slash on the end, like %. Nothing has been scheduled.', address, custom;
     end if;
-    if secret = 'CRON_SECRET' then
-      raise exception 'Replace CRON_SECRET in both jobs with the value of the CRON_SECRET setting on Vercel (made with: openssl rand -hex 32). Keep "Bearer " in front of it. Nothing has been scheduled.';
+    if secret = secret_placeholder then
+      raise exception 'Replace % in both jobs with the value of the % setting on Vercel (made with: openssl rand -hex 32). Keep "Bearer " in front of it. Nothing has been scheduled.', secret_placeholder, secret_placeholder;
     end if;
     if secret !~ '^[0-9A-Za-z]{32,}$' then
-      raise exception 'The secret after "Bearer " must be the value made with openssl rand -hex 32 (64 letters and digits), exactly as in the CRON_SECRET setting on Vercel. Nothing has been scheduled.';
+      raise exception 'The secret after "Bearer " must be the value made with openssl rand -hex 32 (64 letters and digits), exactly as in the % setting on Vercel. Nothing has been scheduled.', secret_placeholder;
     end if;
     addresses := addresses || address;
     secrets := secrets || secret;

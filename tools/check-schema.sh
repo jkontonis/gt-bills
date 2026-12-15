@@ -279,6 +279,52 @@ cron_refused "a short secret" "openssl rand -hex 32" \
 cron_refused "a different address in each job" "different address or secret" \
   "$GOOD_SITE" "$CRON_SECRET_OK" "https://other.gtchickens.com"
 
+# A person may fill the placeholders with "Replace All" in an editor, which also rewrites every other place the words
+# appear (the notes at the top included). The closing check must still accept the right values, and a refusal must
+# never show the secret that was typed.
+replace_all_cron_sql() { # $1 what replaces YOUR-SITE-URL (the domain, without https://), $2 what replaces CRON_SECRET
+  sed -e '/^create extension if not exists pg_cron;/d' -e '/^create extension if not exists pg_net;/d' \
+      -e "s#YOUR-SITE-URL#$1#g" -e "s#CRON_SECRET#$2#g" "$ROOT/supabase/cron.sql"
+}
+replace_all_cron_sql "${GOOD_SITE#https://}" "$CRON_SECRET_OK" >"$WORK/cron-replace-all.sql"
+if ! "${PSQL[@]}" -d "$DB" --single-transaction -f "$WORK/cron-replace-all.sql" >"$WORK/cron-replace-all.out" 2>&1; then
+  echo "FAIL  cron.sql filled in with Replace All was refused:" >&2
+  sed 's/^/      /' "$WORK/cron-replace-all.out" >&2
+  cron_failed=1
+else
+  got="$("${PSQL[@]}" -d "$DB" -At -F '|' -c "
+    select count(*) filter (where command like '%url := ''$GOOD_SITE/api/cron''%'
+                              and command like '%\"Authorization\": \"Bearer $CRON_SECRET_OK\"%')
+    from cron.job")"
+  if [ "$got" = "2" ]; then
+    echo "ok    cron.sql filled in with Replace All is accepted, and both jobs hold the address and the secret"
+    cron_ok=$((cron_ok + 1))
+  else
+    echo "FAIL  cron.sql filled in with Replace All: $got of the 2 jobs hold the address and the secret" >&2
+    cron_failed=1
+  fi
+fi
+SHORT_SECRET="notlongenough42"
+replace_all_cron_sql "${GOOD_SITE#https://}" "$SHORT_SECRET" >"$WORK/cron-replace-all-bad.sql"
+before="$(cron_state)"
+if "${PSQL[@]}" -d "$DB" --single-transaction -f "$WORK/cron-replace-all-bad.sql" >"$WORK/cron-replace-all-bad.out" 2>&1; then
+  echo "FAIL  cron.sql filled in with Replace All and a short secret ran; it must refuse" >&2
+  cron_failed=1
+elif ! grep -q "openssl rand -hex 32" "$WORK/cron-replace-all-bad.out"; then
+  echo "FAIL  cron.sql filled in with Replace All and a short secret was refused, but not by the secret check:" >&2
+  sed 's/^/      /' "$WORK/cron-replace-all-bad.out" >&2
+  cron_failed=1
+elif grep -q "$SHORT_SECRET" "$WORK/cron-replace-all-bad.out"; then
+  echo "FAIL  cron.sql's refusal shows the secret that was typed" >&2
+  cron_failed=1
+elif [ "$before" != "$(cron_state)" ]; then
+  echo "FAIL  cron.sql filled in with Replace All and a short secret changed the jobs or sent a call" >&2
+  cron_failed=1
+else
+  echo "ok    cron.sql filled in with Replace All refuses a short secret without showing it"
+  cron_ok=$((cron_ok + 1))
+fi
+
 if [ "$cron_failed" -ne 0 ]; then
   echo "cron.sql checks FAILED." >&2
   exit 1

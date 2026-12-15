@@ -1,10 +1,13 @@
 # Reckon API application: what to submit
 
-Reckon's API is free to use, but each integration has to be approved first. Reckon then emails the keys this app
-needs. Approval time is not published, so send this first.
+Joining Reckon's Developer Partner programme is free, and each integration has to be approved first. Reckon's pages
+do not say whether there is any charge for using the API once it is live, so ask when you apply. Once it approves,
+Reckon emails the keys this app needs. Approval time is not published, so send this first.
 
-**Where:** developer.reckon.com → *Get Started* → *application form*. One form per Reckon product; choose
-**Reckon Accounts Hosted**.
+**Where:** go to developer.reckon.com and press **Get Started**. First **Sign up** for a free Developer Partner
+account, from your gtchickens.com address. Then open **API Products** on the same site. In the Reckon Accounts Hosted
+section, follow the link to submit your application. The form takes one Reckon product at a time: choose **Reckon
+Accounts Hosted**. Check the exact link names on the site.
 
 **Send it from a gtchickens.com mailbox.** Reckon's form says it does not accept Gmail, Outlook.com, Hotmail or
 other non-business addresses.
@@ -26,9 +29,9 @@ other non-business addresses.
 | What type of data do you wish to integrate/share with Reckon products? | Write: Bills and Bill Credits (supplier invoices and credit notes); occasionally a new Supplier. Read: Suppliers, Chart of Accounts, Tax Codes, Items, Classes, and existing Bills (to check for duplicates). |
 | Pre-existing data connections | None |
 | Deployment model | Cloud (web application; server-to-server calls to the Reckon API) |
-| Existing Reckon Accounts Hosted account | *(your Hosted **User ID**, the number that looks like 1234567-1, not your username)* |
+| Existing Reckon Accounts Hosted account | Read "About the existing account question" below before you answer. If you answer Yes, give your Hosted **User ID** (the number that looks like 1234567-1), not your username. If you do not know it, sign in to the Reckon Accounts Hosted dashboard and open **Control Panel > Manage Users**. |
 | OAuth 2.0 redirect / callback URLs | `https://bills.gtchickens.com/api/reckon/callback` and `http://localhost:3000/api/reckon/callback` |
-| OAuth flow | Authorization Code (the default), scopes `openid read write offline_access` |
+| OAuth flow (only if the form asks) | Authorization Code (Reckon's default). The app asks for the scopes `openid read write offline_access` itself, so nothing else is needed. |
 
 If you would rather host the app at a different address than `bills.gtchickens.com`, change the first callback URL to
 match before you submit. It can be changed later by asking Reckon support, but it must match exactly.
@@ -51,13 +54,28 @@ fallback is a paid add-on such as Billsy, or importing bills by file (see SETUP.
 
 1. **Client ID** and **Client Secret** (by email).
 2. An invitation to the **developer portal**. Your **subscription key** is under *Profile* there (use the primary key).
+3. An email saying the application was successful, with a **Customer ID** and a **PIN**. Reckon says you need these
+   for your dealings with Reckon. The app does not use them.
 
-Do not expect a separate practice account. The answer above gives your existing Hosted account, and Reckon's form
-says that it then marks that account as a free Dev account for building and testing; it only creates a new Dev
-account when that question is answered No. Either way, the app is pointed at the real G&T company file, so the first
-test is one small bill sent with care (SETUP.md, "The first live test").
+Keep all of these in your password manager. The Client ID, Client Secret and subscription key go into the app's
+hosting settings (see SETUP.md). Never put any of them into chat or email.
 
-Keep these somewhere safe. They go into the app's hosting settings (see SETUP.md), never into chat or email.
+### About the existing account question
+
+The form asks "Do you have an existing Accounts Hosted account?". Reckon's help says:
+
+- **Yes**, with your Hosted User ID: Reckon marks that account as a free Dev account.
+- **No**: Reckon creates a new free Dev account for you.
+
+Before you answer Yes, ask Reckon (a support ticket under *Reckon API*) what marking G&T's paid account as a Dev
+account changes, if anything.
+
+Answering No gives you a separate practice account. Ask Reckon whether it comes with a sample company file. You could
+connect the app to it first and try a few bills there. Then press **Connect again** in Settings and sign in with G&T's
+own User ID (SETUP.md, section 7.2).
+
+If you answer Yes, the app is pointed at the real G&T company file from the start. The first test is then one small
+bill sent with care (SETUP.md, "The first live test").
 
 ## While you wait: prepare the company file
 
