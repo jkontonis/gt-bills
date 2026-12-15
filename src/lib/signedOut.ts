@@ -1,6 +1,6 @@
 /**
- * What the app says to someone whose sign-in has run out, and how the middleware tells a page visit from a call a
- * screen makes to the API. Kept apart from lib/api so that the middleware, which runs before every request, loads
+ * What the app says to someone whose sign-in has run out, and how the proxy (src/proxy.ts) tells a page visit from a
+ * call a screen makes to the API. Kept apart from lib/api so that the proxy, which runs before every request, loads
  * nothing else.
  */
 export const SIGNED_OUT_MESSAGE = "Your sign-in has run out. Sign in again, then try that once more.";

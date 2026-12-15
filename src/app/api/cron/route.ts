@@ -1,7 +1,7 @@
 /**
  * POST /api/cron  { job: "tick" | "sync" }   what the database's scheduled jobs call (supabase/cron.sql).
  *
- * Not for browsers: there is no sign-in here (the middleware lets this path through), so the caller must send
+ * Not for browsers: there is no sign-in here (the proxy, src/proxy.ts, lets this path through), so the caller must send
  * "Authorization: Bearer <CRON_SECRET>", the same arrangement as the PO tracker's /api/notify.
  *   tick   the housekeeping of /api/reckon/tick.                              Answers { job, tick: TickResponse }.
  *   sync   the housekeeping first, so nothing is left outstanding with Reckon, then a fresh copy of the lists,

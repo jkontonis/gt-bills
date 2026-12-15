@@ -1,7 +1,7 @@
 /**
  * A quiet outline of a screen (a title, a strip and a list) shown inside the page frame while a screen's data is being
  * fetched, so the header stays put and nothing jumps when the real screen arrives. It is what src/app/(app)/loading.tsx
- * shows, and what ScreenBoundary shows when a screen is changed for another.
+ * shows.
  */
 export default function ScreenOutline() {
   return (

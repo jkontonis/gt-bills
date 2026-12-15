@@ -71,7 +71,10 @@ check_tools() {
     [ -x "$PGBIN/$tool" ] || die "Cannot find $tool in $PGBIN. $(pgbin_missing_hint)"
   done
   export PGBIN
-  command -v node >/dev/null 2>&1 || die "Cannot find node. Install Node.js 20 or later."
+  command -v node >/dev/null 2>&1 || die "Cannot find node. Install Node.js 20.9 or later."
+  # Next.js 16 will not start on anything older
+  node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 20 || (a === 20 && b >= 9) ? 0 : 1)' ||
+    die "This Node.js is $(node --version), and the app needs 20.9 or later. Install a newer one (on a Mac: brew upgrade node)."
   command -v curl >/dev/null 2>&1 || die "Cannot find curl, which these scripts use to check that each service answers."
 }
 

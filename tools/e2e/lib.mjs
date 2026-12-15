@@ -273,7 +273,10 @@ export function cornerMessage(page, text) {
  * for good. Each round: `open(i)` loads the starting screen, `act(i)` does the thing straight away, then up to
  * `timeout` ms is allowed for `arrived(i)` (a locator) to show. Returns { lost, rounds, slowest, details, shot }:
  * details says, for each lost round, the address and whether the tab strip was still waiting (aria-busy), and the
- * first lost round is photographed.
+ * first lost round is photographed. `slowest` runs from just before act(i) to arrived(i) showing, so it includes
+ * Playwright's own click or tap, which can take most of a second by itself: for a Settings tab the click() call
+ * returned after about 0.9 s while the page showed the new tab 20 to 30 ms after the press. It says how long a round
+ * took here, not how quick the app is.
  */
 export async function repeatedMoves(t, page, { name, rounds, open, act, arrived, timeout = 10_000 }) {
   let lost = 0;

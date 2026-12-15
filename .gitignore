@@ -6,6 +6,8 @@ out
 .env*.local
 *.tsbuildinfo
 next-env.d.ts
+# written by next dev for its security reminders (next.config.ts)
+AGENTS.md
 .DS_Store
 /tmp
 

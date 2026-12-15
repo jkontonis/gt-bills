@@ -1,6 +1,6 @@
 /**
  * Where to send someone once they have signed in. The sign-in screen is given the page they were trying to open as
- * `?next=...` (the middleware puts it there), and that value travels three ways: into the address the sign-in
+ * `?next=...` (the proxy puts it there), and that value travels three ways: into the address the sign-in
  * email's link comes back to, into the browser's address bar after the code is typed in, and into the redirect
  * /auth/callback answers with. Anyone can put anything in an address, so all three go through safeNext() first.
  *

@@ -10,7 +10,7 @@
  *   /rest/v1/*                                  every supabase.from(...) and supabase.rpc(...): passed to PostgREST
  *                                               unchanged, so row-level security decides exactly as it does on Supabase
  *
- *   GET    /auth/v1/user                        auth.getUser() (the middleware and currentStaff call it on every request)
+ *   GET    /auth/v1/user                        auth.getUser() (the proxy and currentStaff call it on every request)
  *   POST   /auth/v1/token?grant_type=refresh_token   the session renewal auth-js does when the access token is about to run out
  *   POST   /auth/v1/token?grant_type=pkce       auth.exchangeCodeForSession(code)   (/auth/callback, after the emailed link)
  *   POST   /auth/v1/otp                         auth.signInWithOtp({ email, options: { shouldCreateUser: false } })

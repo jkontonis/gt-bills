@@ -27,13 +27,17 @@ const nextConfig: NextConfig = {
     return [{ source: "/:path*", headers: SECURITY_HEADERS }];
   },
   serverExternalPackages: ["@anthropic-ai/sdk", "@kenjiuno/msgreader"],
+  // No notes for coding agents in AGENTS.md: the repository's own docs are the notes.
+  //
+  // Next's security reminders (experimental.agentUpgrade, "security" unless set) are left on on purpose. When the
+  // installed Next has a known security advisory (Next asks npm), `npm run dev` says so in the terminal and in its
+  // DevTools, and README.md tells the owner what to do about it. When a coding agent runs `next dev` or `next build`
+  // (tools/e2e/run.sh included), the first reminder stops the command with a note to report; running it again within
+  // five minutes carries on. Vercel's build is never stopped. They also have `next dev` write a short AGENTS.md, which
+  // .gitignore leaves out.
+  agentRules: false,
   experimental: {
     serverActions: { bodySizeLimit: "30mb" },
-  },
-  webpack: (config) => {
-    // pdf.js ships an ESM worker; let webpack treat it as an asset URL
-    config.resolve.alias = { ...config.resolve.alias, canvas: false };
-    return config;
   },
 };
 

@@ -19,7 +19,7 @@ export async function supabaseServer() {
           try {
             cookiesToSet.forEach(({ name, value, options }) => cookieStore.set(name, value, options));
           } catch {
-            // Called from a Server Component: the middleware refreshes sessions instead.
+            // Called from a Server Component: the proxy (src/proxy.ts) refreshes sessions instead.
           }
         },
       },

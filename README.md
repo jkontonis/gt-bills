@@ -217,6 +217,11 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:54340 ANTHROPIC_API_KEY=dev npm run dev
 
 Leave it running. When it says "Ready", open Safari at http://localhost:3000.
 
+If the window shows a note that the installed Next.js (what the app is built on) has a security problem, with a choice
+of **Upgrade now** or **Skip**, choose **Skip** (it skips by itself after ten seconds) and tell whoever looks after the
+code. Do not choose Upgrade now: the update is theirs to make and check, like the `npm audit fix` above. Starting the
+app also writes a small file called `AGENTS.md` into the folder, for the same reminders. Leave it there.
+
 If it says "Port 3000 is in use" and gives another port, press Control-C. Stop the other program that is using port
 3000 (for example the PO tracker's own app window), then start the app again. The pretend Reckon only works with
 port 3000.
@@ -378,15 +383,17 @@ app as in step 5.
 
 The same steps work on Linux, with these differences:
 
-- Install Node 20 or later and PostgreSQL 16 with your system's package manager. On Ubuntu 24.04, PostgreSQL 16 is:
+- Install Node 20.9 or later and PostgreSQL 16 with your system's package manager. On Ubuntu 24.04, PostgreSQL 16 is:
 
   ```bash
   sudo apt-get install postgresql-16
   ```
 
-  Older systems need PostgreSQL's own package source (postgresql.org/download).
+  Older systems need PostgreSQL's own package source (postgresql.org/download). Ubuntu 24.04's own Node is 18, which
+  is too old for Next.js 16: take Node from nodejs.org/download instead.
 - You do not install PostgREST. The first `start.sh` downloads the pinned version.
-- Open http://localhost:3000 in any browser.
+- Open http://localhost:3000 in Chrome, Edge or Firefox 111 or later (the oldest the app works in, as
+  docs/SETUP.md part 8 says).
 - To install `ant`, follow the Linux steps on Anthropic's CLI quickstart page (platform.claude.com/docs).
 
 ## Where things live

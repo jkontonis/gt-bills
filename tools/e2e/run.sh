@@ -16,7 +16,8 @@
 #   6. stops everything it started, whatever happened, and exits non-zero if any check failed
 #
 # Needs: what the local stack needs (tools/dev-stack/README.md), and Playwright with Chromium (require('playwright')).
-# It builds into .next, as `npm run build` does: do not run it while `npm run dev` is running in this folder.
+# It builds into .next, as `npm run build` does. `npm run dev` may be left running in this folder: since Next 16 it keeps
+# its own files in .next/dev, which a build leaves alone (but see E2E_NEXT_DEV).
 #
 # Optional settings (environment variables):
 #   E2E_DATA        the stack's data folder (default /var/tmp/gt-bills-dev-e2e as root, else
@@ -28,8 +29,10 @@
 #                   source has changed since.
 #   E2E_HEADED      1: show the browser (needs a display).
 #   E2E_NEXT_DEV    1: run the app with next dev instead of a production build, to get React's full error messages
-#                   (a hydration error then says which element differed). Slower, timings differ from production,
-#                   and it leaves a development build in .next: the next run must build again (no E2E_SKIP_BUILD).
+#                   (a hydration error then says which element differed). Slower, and timings differ from production.
+#                   next dev keeps its files in .next/dev and leaves the production build in .next as it was. Next lets
+#                   only one next dev run in a folder, so stop `npm run dev` first ("Another next dev server is already
+#                   running" in the app's log).
 #   E2E_KEEP        1: leave the stack, the pretend Reckon and the app running after the scenarios, with what they
 #                   left behind, until this script is stopped (Ctrl+C, or a TERM signal to it). For looking at the
 #                   screens by hand, or for running one scenario again with
@@ -140,8 +143,7 @@ app_env() {
   export NEXT_TELEMETRY_DISABLED=1
 }
 if [ "${E2E_NEXT_DEV:-0}" = "1" ]; then
-  echo "Running the app with next dev (E2E_NEXT_DEV=1): the next run must build again"
-  rm -f .next/BUILD_ID # so that E2E_SKIP_BUILD=1 cannot pick up this development build
+  echo "Running the app with next dev (E2E_NEXT_DEV=1)"
   (app_env; exec setsid "$ROOT/node_modules/.bin/next" dev -p "$E2E_APP_PORT") >"$OUT/logs/app.log" 2>&1 </dev/null &
 else
   if [ "${E2E_SKIP_BUILD:-0}" = "1" ] && [ -f .next/BUILD_ID ]; then

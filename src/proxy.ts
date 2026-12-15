@@ -4,7 +4,7 @@ import { isPublicPath } from "@/lib/publicPaths";
 import { isPageVisit, SIGNED_OUT_MESSAGE } from "@/lib/signedOut";
 import { publishableKey, supabaseUrl } from "@/lib/supabase/keys";
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   let response = NextResponse.next({ request });
 
   const supabase = createServerClient(

@@ -3,11 +3,12 @@
  * sent with Enter, a Settings tab pressed, each many times over, each straight after the screen has loaded.
  *
  * Each of these used to be lost now and then: about 2 tab presses in 100 left the pressed tab lit over the old tab's
- * screen for good, and about 1 search in 20 left the search box spinning over the old list for good. The cause is in
- * React, as Next 15.5 ships it (src/components/shell/TransitionWaker.tsx explains it, and how the app gets round it);
- * this is the check that the cure holds. Each must show within FEW_SECONDS: normally it takes well under one, and one
- * caught by the problem and rescued by TransitionWaker under two. A8 does the same for a supplier opened from the
- * list (ScreenBoundary's part). Nothing here changes any bill.
+ * screen for good, and about 1 search in 20 left the search box spinning over the old list for good. The cause was in
+ * the React that Next 15.5 shipped: a wake-up that came while React was part-way through drawing was dropped
+ * (pingSuspendedRoot, in react-dom-client), so the move waited for something else on the page to change. The React in
+ * Next 16 keeps that wake-up, and the app has nothing of its own for it any more; this is the check that it stays
+ * that way. Each must show within FEW_SECONDS: normally it takes well under one. A8 does the same for a supplier
+ * opened from the list. Nothing here changes any bill.
  */
 import { APP, db, repeatedMoves } from "../lib.mjs";
 

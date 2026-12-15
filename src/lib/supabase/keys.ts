@@ -1,6 +1,6 @@
 /**
  * Where the app finds Supabase: the project's address and its two API keys, read here and nowhere else (the
- * middleware, the browser and server clients, and the service-role Repo all come through this file).
+ * proxy (src/proxy.ts), the browser and server clients, and the service-role Repo all come through this file).
  *
  *   NEXT_PUBLIC_SUPABASE_URL               the project's address
  *   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY   the publishable key, sb_publishable_... (Supabase: Project Settings > API Keys).
@@ -108,7 +108,7 @@ export function supabaseUrl(): string {
   return url;
 }
 
-/** The key the browser, the middleware and the signed-in server client use (row-level security applies). */
+/** The key the browser, the proxy and the signed-in server client use (row-level security applies). */
 export function publishableKey(): string {
   const current = filled(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
   const old = filled(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);

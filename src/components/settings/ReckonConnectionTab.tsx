@@ -101,6 +101,8 @@ export default function ReckonConnectionTab({ connectResult, onDismissConnectRes
   function connect() {
     if (leaving) return;
     setLeaving(true);
+    // a whole-page visit on purpose: the route answers with a redirect to Reckon's own sign-in, which the router cannot follow
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
     window.location.assign("/api/reckon/connect");
   }
 

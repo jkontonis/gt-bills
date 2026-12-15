@@ -285,7 +285,8 @@ If you change one, redeploy the app (section 4.4) for it to take effect.
    Vercel's Hobby plan is for personal, non-commercial use only, and G&T is a business.
 2. Press **Add New...**, then **Project**. Under **Import Git Repository**, find the gt-bills repository and press
    **Import**. If it is not listed, follow Vercel's link to let it see that repository on GitHub.
-3. Vercel should find **Next.js** by itself. Leave the other build settings as they are.
+3. Vercel should find **Next.js** by itself. Leave the other build settings as they are. (The app needs Node.js
+   20.9 or later, and every Node.js version Vercel offers is later than that.)
 4. You can enter the settings (section 4.2) on this screen, or press **Deploy** now and add them afterwards. A
    deployment made without them shows **Ready**, but every page shows an error until you add the settings and
    redeploy (end of section 4.2). That is expected.
@@ -671,6 +672,11 @@ their sign-in.
 their row (it says "Remove from the list" when you rest the pointer on it), then press **Remove** to confirm. Anyone
 who has signed in can only be switched off, so the history of who did what stays complete.
 
+**Phones and computers.** The app needs a browser from 2023 or later: on an iPhone or iPad, iOS 16.4 or later
+(**Settings > General > Software Update**); on a computer or an Android phone, Safari 16.4, or Chrome, Edge or Firefox
+111, or later. An iPhone 6s, 7 or first SE, or an iPad Air 2, cannot go past iOS 15, so it cannot use the app. On an
+older browser the page may show, but nothing on it works: pressing a button does nothing.
+
 **Notes:**
 
 - You cannot switch yourself off, take away your own admin role or remove yourself. Another admin can. It is wise to
@@ -687,8 +693,9 @@ who has signed in can only be switched off, so the history of who did what stays
 ### 9.1 Adding invoices
 
 Press **Add invoices** at the top of the screen, or drop files anywhere on the Inbox page. On a phone, **Add
-invoices** lets you take a photo or choose files. When the To check tab is empty, the page also shows its own button
-(**Choose files** on a computer, **Take a photo or choose files** on a phone).
+invoices** lets you take a photo or choose files (an iPhone needs iOS 16.4 or later: see part 8). When the To check
+tab is empty, the page also shows its own button (**Choose files** on a computer, **Take a photo or choose files** on
+a phone).
 
 The app takes a PDF, a photo (JPEG, PNG, WebP or GIF) or a saved email (.eml or .msg), up to 25 MB each. In practice
 the reader takes files up to about 21 MB: split or rescan anything bigger.
