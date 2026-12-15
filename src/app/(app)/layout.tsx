@@ -1,6 +1,8 @@
 /**
  * The frame around every signed-in screen: who is signed in, the lists copied from Reckon, the app settings, the
- * header, toasts, and the watcher that keeps the screen up to date while anything is with Reckon or being read.
+ * header, toasts, and the watcher that keeps the screen up to date while anything is with Reckon or being read. Two
+ * pieces make sure a tab pressed, a search or a refresh always ends with the new screen drawn: ScreenBoundary (a
+ * boundary of its own for each screen) and TransitionWaker (see each for the React problem they get round).
  *
  * Screens under (app) get all of this for free:
  *   useStaff()        components/shell/StaffProvider      the signed-in staff member
@@ -17,6 +19,7 @@ import { refDataIsEmpty } from "@/components/shell/emptyNotice";
 import { RefDataEmptyNotice, RefDataProvider } from "@/components/shell/RefDataProvider";
 import ScreenBoundary from "@/components/shell/ScreenBoundary";
 import { StaffProvider } from "@/components/shell/StaffProvider";
+import TransitionWaker from "@/components/shell/TransitionWaker";
 import ReloadButton from "@/components/ui/ReloadButton";
 import { ToastProvider } from "@/components/ui/Toast";
 import { serverRepo } from "@/lib/repo";
@@ -82,6 +85,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         <RefDataProvider refData={data.refData} settings={data.settings}>
           <Nav toCheck={data.toCheck} />
           <InFlightWatcher initialInFlight={data.inFlight} />
+          <TransitionWaker />
           <main className="mx-auto max-w-[1600px] px-3 sm:px-5 py-4 pb-[calc(4.2rem+env(safe-area-inset-bottom))] sm:pb-4">
             <RefDataEmptyNotice reckonConnected={data.reckonConnected} />
             <ScreenBoundary>{children}</ScreenBoundary>

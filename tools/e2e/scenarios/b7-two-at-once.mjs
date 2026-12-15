@@ -53,7 +53,9 @@ async function outcomeTold(page, myId, sentBy) {
   const expectedToast = still > 0
     ? `${expectedTitle}. The details are at the top of the inbox.`
     : remarks === 0 ? `${expectedTitle}.` : `${expectedTitle}. There is a note about ${remarks === 1 ? "one of them" : `${remarks} of them`} at the top of the inbox.`;
-  return { title, expectedTitle, expectedToast, wrong, strip: [title, ...items].join(" / ") };
+  // each listed bill's outcome: the words after "Ref No. ...:" ("Reckon is still working on it. ...", "Not sent", ...)
+  const outcomes = items.map((x) => x.slice(x.indexOf(":") + 1).trim());
+  return { title, expectedTitle, expectedToast, wrong, outcomes, strip: [title, ...items].join(" / ") };
 }
 
 export async function run(t) {
@@ -160,7 +162,10 @@ export async function run(t) {
       const told = await outcomeTold(page, staffIds[email], sentBy);
       t.check(told.wrong.length === 0, `${who} is told each bill's outcome rightly`, told.wrong.join("; "));
       t.equal(told.title, told.expectedTitle, `${who}'s strip sums it up`);
-      t.check(!/not sent/i.test(told.strip), `${who} is never told in the strip that a bill was not sent`, told.strip);
+      // the app's own words for a bill that did not go: "2 not sent" in the title, "Not sent..." as a bill's outcome (the
+      // note "so it was not sent a second time" under a bill the other person is sending is right, and allowed)
+      t.check(!/\bnot sent\b/i.test(told.title) && !told.outcomes.some((o) => /^not sent/i.test(o)),
+        `${who} is never told in the strip that a bill was not sent`, told.strip);
       t.equal(ended[i].corner, [told.expectedToast], `${who}'s message in the corner says so too`);
     }
   } finally {

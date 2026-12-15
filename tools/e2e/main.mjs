@@ -8,7 +8,9 @@
  *   node tools/e2e/main.mjs A4         the scenarios up to and including A4 (the ones before it are what it stands on)
  *   node tools/e2e/main.mjs --only B3  B3 alone, against an app the earlier ones have already been through (run.sh
  *                                      with E2E_KEEP=1 leaves one running): for working on one scenario. The B
- *                                      scenarios make their own bills, so they can run again on the same stack.
+ *                                      scenarios make their own bills, but from sample documents of their own that
+ *                                      a stack takes once (a second copy is "Already added"), so each runs once on
+ *                                      a stack; to run one again, start the stack again (A10 alone can repeat).
  *   node tools/e2e/main.mjs --only A1 G1  several, in name order. G1 (the guide's pictures) is marked onRequest: it
  *                                      runs only when named like this, on a fresh stack (see the file).
  *

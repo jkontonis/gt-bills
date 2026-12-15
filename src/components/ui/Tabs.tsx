@@ -42,7 +42,8 @@ interface TabsProps {
  *   shows the default tab as open.
  * - Every other parameter in the address is kept when a tab is pressed, except those named in `drop`.
  * - The pressed tab lights up at once and its badge pulses while the server works; the page underneath stays on
- *   screen until the new content is ready, so nothing jumps.
+ *   screen until the new content is ready, so nothing jumps. (Now and then React would leave a press waiting for
+ *   good, the old tab's screen up under the lit tab: components/shell/TransitionWaker, in the page frame, sees to it.)
  * - Pressing a tab replaces the history entry, so Back leaves the screen rather than stepping through tabs (`push`
  *   changes that). Ctrl-click and middle-click open the tab in a new browser tab, as with any link.
  * - On a narrow screen the strip scrolls sideways rather than wrapping.

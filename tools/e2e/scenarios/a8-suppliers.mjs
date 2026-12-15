@@ -2,7 +2,7 @@
  * A8. The supplier list and one supplier's screen. The list shows what has been learnt; a supplier's usual coding is
  * set on its own screen (Mallee Transport: every line, to Freight:Inbound), and the next document read from that
  * supplier (mallee-freight.pdf) arrives coded that way. A supplier clicked the moment the list appears opens (that click
- * used to be lost about 1 time in 3: see src/app/(app)/suppliers/loading.tsx).
+ * used to be lost about 1 time in 3: see src/components/shell/ScreenBoundary.tsx; A10 does the same for tabs and searches).
  */
 import { APP, accountId, addFiles, billIdOf, billInDb, billLines, boxValue, db, openBill, openInbox, reading, toast, uploadRow } from "../lib.mjs";
 

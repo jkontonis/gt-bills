@@ -267,6 +267,37 @@ export function cornerMessage(page, text) {
   return all.filter({ has: page.locator("div.text-sm > div:first-child", { hasText: words }) });
 }
 
+/**
+ * Does one thing many times over, each time the moment a screen has loaded, and counts the times its result never
+ * showed: for a move (a tab pressed, a search sent) that used to be lost now and then, with the old screen left up
+ * for good. Each round: `open(i)` loads the starting screen, `act(i)` does the thing straight away, then up to
+ * `timeout` ms is allowed for `arrived(i)` (a locator) to show. Returns { lost, rounds, slowest, details, shot }:
+ * details says, for each lost round, the address and whether the tab strip was still waiting (aria-busy), and the
+ * first lost round is photographed.
+ */
+export async function repeatedMoves(t, page, { name, rounds, open, act, arrived, timeout = 10_000 }) {
+  let lost = 0;
+  let shot = null;
+  const took = [];
+  const details = [];
+  for (let i = 0; i < rounds; i++) {
+    await open(i);
+    const started = Date.now();
+    await act(i);
+    const ok = await arrived(i).first().waitFor({ timeout }).then(() => true, () => false);
+    if (ok) {
+      took.push(Date.now() - started);
+      continue;
+    }
+    lost++;
+    const busy = await page.locator("nav.tabs[aria-busy=true]").count().catch(() => -1);
+    details.push(`round ${i + 1} at ${page.url().replace(APP, "")}${busy > 0 ? ", tab strip still waiting" : ""}`);
+    if (!shot) shot = await t.shot(page, `${name}-lost`);
+  }
+  took.sort((a, b) => a - b);
+  return { lost, rounds, slowest: took.at(-1) ?? null, details: details.join("; ") + (shot ? ` (picture: ${shot})` : ""), shot };
+}
+
 /** The inbox on one tab: check, send, problems, done, discarded. */
 export async function openInbox(page, tab = "check") {
   await page.goto(`${APP}/?tab=${tab}`);
