@@ -10,13 +10,17 @@
  * /api and /auth addresses, becomes "/" (the inbox).
  *
  * It is idempotent: safeNext(safeNext(x)) === safeNext(x), so it does not matter how many of the three places run it.
- * No imports, so the sign-in screen (in the browser) and the callback route (on the server) share it.
+ * No imports, so the sign-in screen (in the browser) and the callback route (on the server) share it, and the proxy
+ * its length cap.
  */
 
 /** A stand-in origin to resolve against. Any fixed https origin would do: only "did it stay on it?" matters. */
 const HERE = "https://this-app.invalid";
-/** Longer than any page address the app has; a longer one is not worth the risk of reading. */
-const MAX_LENGTH = 2000;
+/**
+ * Longer than any page address the app has; a longer one is not worth the risk of reading. The proxy leaves a longer
+ * one off the sign-in address altogether, since it would come back here as "/" anyway.
+ */
+export const MAX_NEXT_LENGTH = 2000;
 
 /** True for a path the browser reads as this site's own: one "/", then not "/" or "\" (which browsers treat as "/"). */
 function plainPath(path: string): boolean {
@@ -24,7 +28,7 @@ function plainPath(path: string): boolean {
 }
 
 export function safeNext(value: unknown): string {
-  if (typeof value !== "string" || value === "" || value.length > MAX_LENGTH) return "/";
+  if (typeof value !== "string" || value === "" || value.length > MAX_NEXT_LENGTH) return "/";
   // Browsers drop tabs and line breaks from an address and read "\" as "/", so "/\t/evil" and "/\evil" are
   // "//evil" to them. None of these belong in a page address the app makes, so any of them is refused outright.
   if (/[\u0000-\u001f\u007f\\]/.test(value)) return "/";
@@ -42,7 +46,7 @@ export function safeNext(value: unknown): string {
   // Check it again, so what comes out is what any browser would read as a path here, and feeding it back in gives
   // the same answer.
   const path = `${url.pathname}${url.search}${url.hash}`;
-  if (!plainPath(path) || path.includes("\\") || path.length > MAX_LENGTH) return "/";
+  if (!plainPath(path) || path.includes("\\") || path.length > MAX_NEXT_LENGTH) return "/";
 
   // Signing in is for opening pages. The app's API and sign-in addresses are not pages to land on.
   const lower = url.pathname.toLowerCase();

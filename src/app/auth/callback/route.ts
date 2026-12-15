@@ -11,7 +11,8 @@ const TOKEN_TYPES = new Set(["email", "magiclink", "signup"]);
  * person was trying to reach (`next`, checked by safeNext, so it is always a page on this site).
  *
  * When the link does not work, the sign-in screen is opened with a short code (`/login?error=link_expired`), never
- * with the sign-in service's own words: the screen shows only its own sentences (lib/signInMessages).
+ * with the sign-in service's own words: the screen shows only its own sentences (lib/signInMessages). It keeps the
+ * checked `next`, so signing in with the code from the same email still lands on that page.
  */
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -24,7 +25,7 @@ export async function GET(request: Request) {
   const next = safeNext(searchParams.get("next"));
 
   const home = (path: string) => NextResponse.redirect(new URL(path, origin));
-  const problem = (why: SignInProblem) => home(`/login?error=${why}`);
+  const problem = (why: SignInProblem) => home(`/login?${new URLSearchParams(next === "/" ? { error: why } : { error: why, next })}`);
 
   // the sign-in service refused the link itself (run out, already used) and says so on the address
   if (!code && !tokenHash && (searchParams.get("error") || searchParams.get("error_code"))) {

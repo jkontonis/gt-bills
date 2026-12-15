@@ -15,16 +15,25 @@ type Renewed = Array<{ name: string; value: string; options: Record<string, unkn
 const h = vi.hoisted(() => ({
   user: null as { id: string } | null,
   made: [] as Array<{ url: string; key: string }>,
-  /** Cookies getUser() writes, as @supabase/ssr does when it has just renewed the session (null: nothing renewed). */
+  /**
+   * Cookies getUser() writes, as @supabase/ssr does when it has just renewed the session, or cleared it because it
+   * could not be renewed (null: nothing written).
+   */
   renewed: null as Renewed | null,
+  /** A second write in the same getUser(), after `renewed` (null: none). */
+  again: null as Renewed | null,
 }));
+/** The headers @supabase/ssr hands setAll with the first cookies it writes (cookies.js in @supabase/ssr 0.12). */
+const SUPABASE_CACHE_HEADERS = { "Cache-Control": "private, no-cache, no-store, must-revalidate, max-age=0", Expires: "0", Pragma: "no-cache" };
 vi.mock("@supabase/ssr", () => ({
-  createServerClient: (url: string, key: string, options: { cookies: { setAll: (cookies: Renewed) => void } }) => {
+  createServerClient: (url: string, key: string, options: { cookies: { setAll: (cookies: Renewed, headers: Record<string, string>) => void } }) => {
     h.made.push({ url, key });
     return {
       auth: {
         getUser: async () => {
-          if (h.renewed) options.cookies.setAll(h.renewed);
+          if (h.renewed) options.cookies.setAll(h.renewed, SUPABASE_CACHE_HEADERS);
+          // @supabase/ssr hands its headers over only with a client's first write (hasSentHeaders in cookies.js)
+          if (h.again) options.cookies.setAll(h.again, {});
           return { data: { user: h.user }, error: null };
         },
       },
@@ -34,6 +43,7 @@ vi.mock("@supabase/ssr", () => ({
 
 import { NextRequest } from "next/server";
 import { PUBLIC_PATHS, isPublicPath } from "@/lib/publicPaths";
+import { SIGNED_OUT_MESSAGE } from "@/lib/signedOut";
 import { config, proxy } from "@/proxy";
 
 const SITE = "https://bills.test";
@@ -79,6 +89,7 @@ function expectSignIn(answer: Awaited<ReturnType<typeof visit>>, address: string
   expect(answer.status).toBeLessThan(400);
   const to = new URL(answer.location!);
   expect(to.pathname).toBe("/login");
+  expect([...to.searchParams.keys()]).toEqual(["next"]);
   expect(to.searchParams.get("next")).toBe(address);
 }
 
@@ -97,6 +108,7 @@ beforeEach(() => {
   h.user = null;
   h.made = [];
   h.renewed = null;
+  h.again = null;
   // D-2: the proxy reads its settings through lib/supabase/keys, which refuses to run without them
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://project.supabase.test");
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", "sb_publishable_proxy-test");
@@ -211,6 +223,8 @@ describe("the proxy", () => {
     expect(setCookie[0]).toContain("Max-Age=34560000");
     expect(setCookie[0]).toMatch(/SameSite=lax/i);
     expect(setCookie[0]).not.toMatch(/HttpOnly/i);
+    // with the headers @supabase/ssr asks for alongside a new cookie, so no shared cache keeps this answer
+    for (const [key, value] of Object.entries(SUPABASE_CACHE_HEADERS)) expect(response.headers.get(key)).toBe(value);
   });
 
   it("passes the request on unchanged and sets no cookie when the session did not need renewing", async () => {
@@ -219,6 +233,174 @@ describe("the proxy", () => {
     expect(response.headers.get("x-middleware-next")).toBe("1");
     expect(response.headers.get("x-middleware-request-cookie")).toBe("sb-project-auth-token=base64-old");
     expect(response.headers.getSetCookie()).toEqual([]);
+  });
+
+  it("sends someone who is not signed in to sign in carrying only `next`: the page they asked for, with its query", async () => {
+    for (const address of [
+      "/?tab=check",
+      "/?tab=send&page=2",
+      "/bills/7b0c5a3e-52d1-4d0e-9a36-0c7f1e2d3a4b?from=send",
+      "/settings?tab=staff",
+      "/suppliers?q=Ingham%27s%20%26%20Co",
+      // the page's own `next`, `error` or anything else stays inside the one `next`, and cannot become the sign-in
+      // page's own (safeNext checks the whole value on the way back)
+      "/?next=%2F%2Fevil.example",
+      "/?next=//evil.example&error=link_failed",
+      "/?tab=check&next=javascript:alert(1)",
+    ]) {
+      const answer = await visit(address);
+      expectSignIn(answer, address);
+      expect(answer.location).toBe(`${SITE}/login?${new URLSearchParams({ next: address })}`);
+    }
+    // a page with no query: just the page
+    expect((await visit("/settings")).location).toBe(`${SITE}/login?next=%2Fsettings`);
+    // the part after "#" never reaches a server, and is not carried if a caller sends one
+    expectSignIn(await visit("/?tab=check#INV-1"), "/?tab=check");
+    // an API address opened as a page keeps its query too (the sign-in page then sends the person to the inbox)
+    expectSignIn(await visit("/api/reckon/connect?again=1"), "/api/reckon/connect?again=1");
+  });
+
+  it("leaves `next` off an address too long for safeNext to keep, so the sign-in address stays one the server takes", async () => {
+    // safeNext turns a `next` over 2000 characters into "/" (the inbox), which is where /login with no `next` goes too.
+    // Carried anyway, encoding makes it longer (an "&", "=" or "/" becomes three characters or more), and an address
+    // the server took could redirect to a sign-in address it refuses (431).
+    const longest = `/?q=${"a".repeat(1996)}`;
+    expect(longest).toHaveLength(2000);
+    expectSignIn(await visit(longest), longest);
+    const dense = `/?${"&".repeat(1998)}`; // the most a `next` the proxy carries can grow when encoded: three times
+    const answer = await visit(dense);
+    expectSignIn(answer, dense);
+    expect(answer.location!.length).toBeLessThanOrEqual(`${SITE}/login?next=`.length + 3 * 2000);
+
+    for (const address of [
+      `${longest}a`,
+      `/?${"a=b&".repeat(3000)}`, // 12,002 characters, which came back as a 24,037-character sign-in address
+      `/settings?q=${"/".repeat(1990)}`,
+      `/${"a/".repeat(1500)}a`, // a path too long on its own
+    ]) {
+      const signIn = await visit(address);
+      expect(signIn.passed).toBe(false);
+      expect(signIn.status).toBe(307);
+      expect(signIn.location, address.slice(0, 30)).toBe(`${SITE}/login`);
+    }
+  });
+
+  describe("hands the browser whatever Supabase wrote, on every answer", () => {
+    const options = { path: "/", sameSite: "lax", httpOnly: false, maxAge: 34560000 };
+    /** A session getUser() has just renewed. */
+    const RENEWED: Renewed = [{ name: "sb-project-auth-token", value: "base64-renewed", options }];
+    /** A session getUser() could not renew (the refresh token was spent or revoked): each piece of the cookie cleared. */
+    const CLEARED: Renewed = [
+      { name: "sb-project-auth-token.0", value: "", options: { ...options, maxAge: 0 } },
+      { name: "sb-project-auth-token.1", value: "", options: { ...options, maxAge: 0 } },
+    ];
+    const SIGNED_IN = { id: "7b0c5a3e-52d1-4d0e-9a36-0c7f1e2d3a4b" };
+    const OLD = "sb-project-auth-token.0=base64-old0; sb-project-auth-token.1=old1";
+
+    async function answerTo(pathname: string, asked: Record<string, string> = PAGE_VISIT): Promise<Response> {
+      return proxy(new NextRequest(`${SITE}${pathname}`, { headers: { ...asked, cookie: OLD } }));
+    }
+
+    /** The Set-Cookie lines, each as its name, value and attributes (attribute names in lower case). */
+    function cookiesSent(response: Response) {
+      return response.headers.getSetCookie().map((line) => {
+        const [pair, ...attributes] = line.split("; ");
+        const at = pair.indexOf("=");
+        return {
+          name: pair.slice(0, at),
+          value: pair.slice(at + 1),
+          attributes: Object.fromEntries(attributes.map((a) => {
+            const i = a.indexOf("=");
+            return i < 0 ? [a.toLowerCase(), true] : [a.slice(0, i).toLowerCase(), a.slice(i + 1)];
+          })),
+        };
+      });
+    }
+
+    /** Exactly these cookies, with the options @supabase/ssr chose, and its no-caching headers. */
+    function expectWritten(response: Response, written: Renewed) {
+      const sent = cookiesSent(response);
+      expect(sent.map((c) => [c.name, c.value])).toEqual(written.map((c) => [c.name, c.value]));
+      sent.forEach((c, i) => {
+        expect(c.attributes.path).toBe(written[i].options.path);
+        expect(c.attributes["max-age"]).toBe(String(written[i].options.maxAge));
+        expect(String(c.attributes.samesite).toLowerCase()).toBe(written[i].options.sameSite);
+        expect(c.attributes.httponly).toBeUndefined();
+      });
+      for (const [key, value] of Object.entries(SUPABASE_CACHE_HEADERS)) expect(response.headers.get(key)).toBe(value);
+    }
+
+    it("a session renewed while a signed-in person opens the sign-in page goes with them to the inbox", async () => {
+      h.user = SIGNED_IN;
+      h.renewed = RENEWED;
+      const response = await answerTo("/login?next=%2Fsettings");
+      expect(response.headers.get("x-middleware-next")).toBeNull();
+      expect(new URL(response.headers.get("location")!).toString()).toBe(`${SITE}/`);
+      expectWritten(response, RENEWED);
+    });
+
+    it("a session that could not be renewed is cleared in the browser on the way to the sign-in page", async () => {
+      h.renewed = CLEARED;
+      for (const address of ["/settings", "/?tab=check", "/api/reckon/connect"]) {
+        const response = await answerTo(address);
+        expect(new URL(response.headers.get("location")!).pathname).toBe("/login");
+        expect(new URL(response.headers.get("location")!).searchParams.get("next")).toBe(address);
+        expectWritten(response, CLEARED);
+      }
+    });
+
+    it("and with the 401 a screen's call to the API is given", async () => {
+      h.renewed = CLEARED;
+      for (const method of ["GET", "POST"]) {
+        const response = await proxy(new NextRequest(`${SITE}/api/bills`, { method, headers: { ...SCRIPT_CALL, cookie: OLD } }));
+        expect(response.status).toBe(401);
+        expect(await response.json()).toEqual({ error: SIGNED_OUT_MESSAGE, code: "signed_out" });
+        expectWritten(response, CLEARED);
+        expect(response.headers.get("Cache-Control")).toContain("no-store");
+      }
+    });
+
+    it("and on the sign-in page itself, which anyone may open", async () => {
+      h.renewed = CLEARED;
+      const response = await answerTo("/login?next=%2Fsettings");
+      expect(response.headers.get("x-middleware-next")).toBe("1");
+      expectWritten(response, CLEARED);
+      // the sign-in page reads the cleared cookies, not the dead ones
+      const forwarded = response.headers.get("x-middleware-request-cookie") ?? "";
+      expect(forwarded).not.toContain("base64-old0");
+      expect(forwarded).not.toContain("old1");
+    });
+
+    it("every time Supabase writes in the one check, the later write winning for a cookie written twice", async () => {
+      // @supabase/ssr can write more than once in one getUser(): the renewed session, then (when the sign-in service
+      // says that session is gone after all) the cleared one. It hands its headers over with the first write only.
+      // Each write stands on its own: all of them reach the browser, with the headers.
+      h.renewed = [
+        { name: "sb-project-auth-token.0", value: "base64-renewed", options },
+        CLEARED[1], // the renewed session fits in one piece, so the old second piece goes
+      ];
+      h.again = [CLEARED[0]];
+      const visited = await answerTo("/?tab=check");
+      expect(new URL(visited.headers.get("location")!).pathname).toBe("/login");
+      expectWritten(visited, CLEARED);
+      const called = await answerTo("/api/bills", SCRIPT_CALL);
+      expect(called.status).toBe(401);
+      expectWritten(called, CLEARED);
+    });
+
+    it("and sets no cookie on any answer when Supabase wrote none", async () => {
+      for (const [user, address, asked] of [
+        [null, "/settings", PAGE_VISIT],
+        [null, "/api/bills", SCRIPT_CALL],
+        [SIGNED_IN, "/login", PAGE_VISIT],
+        [SIGNED_IN, "/settings", PAGE_VISIT],
+      ] as const) {
+        h.user = user;
+        const response = await answerTo(address, asked);
+        expect(response.headers.getSetCookie(), address).toEqual([]);
+        expect(response.headers.get("Pragma"), address).toBeNull();
+      }
+    });
   });
 
   it("does not run for the app's own static files, which hold nothing private", () => {

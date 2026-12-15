@@ -36,9 +36,9 @@ const nextConfig: NextConfig = {
   // five minutes carries on. Vercel's build is never stopped. They also have `next dev` write a short AGENTS.md, which
   // .gitignore leaves out.
   agentRules: false,
-  experimental: {
-    serverActions: { bodySizeLimit: "30mb" },
-  },
+  // No request body size settings. Files go from the browser straight to Supabase storage (lib/upload.ts), so the
+  // app's own routes only ever take small JSON bodies. (serverActions.bodySizeLimit governs Server Actions only, and the
+  // app has none: nothing says "use server".)
 };
 
 export default nextConfig;
