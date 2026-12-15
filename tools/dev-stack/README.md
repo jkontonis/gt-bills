@@ -2,8 +2,8 @@
 
 Runs the app on your own machine with stand-ins for Supabase, Anthropic and Reckon. No Docker, no accounts, no real keys.
 
-1. Once: install PostgreSQL 16 and Node 20 or later, run `npm install`, then `cp .env.local.example .env.local`.
-2. `tools/dev-stack/start.sh` starts Postgres with the app's schema, PostgREST, the Supabase gateway and the fake Anthropic API. The first run downloads PostgREST (pinned and checksummed in `dev.env`).
+1. Once: install PostgreSQL 16, PostgREST and Node 20 or later, run `npm install`, then `cp .env.local.example .env.local`. On a Mac: `brew install node postgresql@16 postgrest` (the PostgREST download from its releases page does not start on a Mac, so Homebrew's is used). On Linux: PostgreSQL 16 from your package manager (`apt-get install postgresql-16` on Debian or Ubuntu); PostgREST is downloaded by `start.sh`.
+2. `tools/dev-stack/start.sh` starts Postgres with the app's schema, PostgREST, the Supabase gateway and the fake Anthropic API. On Linux the first run downloads PostgREST (pinned in `dev.env`; on x86-64 its checksum is checked too).
 3. `npm run mock:reckon` in a second terminal starts the pretend Reckon on port 4010.
 4. `npm run dev` in a third terminal, then open http://localhost:3000.
 5. Sign in as `admin@gtbills.test` (admin) or `user@gtbills.test` (ordinary user). No email is sent: the code is always `000000`. As on the real project, signing in never makes a sign-in: someone you add in Settings > Staff can sign in straight away, because adding them makes it.

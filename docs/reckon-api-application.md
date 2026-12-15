@@ -45,16 +45,19 @@ after applying) so the answer is on record:
 
 We could not read Reckon's API terms page from here (it refuses automated readers), so this has not been checked
 against the wording. Read https://www.reckon.com/au/terms/api/ yourself before you rely on it. If Reckon says no, the
-fallback is a paid add-on such as Billsy, or importing bills by file (see README, "If Reckon says no").
+fallback is a paid add-on such as Billsy, or importing bills by file (see SETUP.md, "If Reckon says no").
 
 ## What Reckon sends back
 
 1. **Client ID** and **Client Secret** (by email).
 2. An invitation to the **developer portal**. Your **subscription key** is under *Profile* there (use the primary key).
-3. A **developer Hosted account** with a sample company file. Use this for the first test posts before pointing the
-   app at the real G&T file.
 
-Keep all three somewhere safe. They go into the app's hosting settings (see SETUP.md), never into chat or email.
+Do not expect a separate practice account. The answer above gives your existing Hosted account, and Reckon's form
+says that it then marks that account as a free Dev account for building and testing; it only creates a new Dev
+account when that question is answered No. Either way, the app is pointed at the real G&T company file, so the first
+test is one small bill sent with care (SETUP.md, "The first live test").
+
+Keep these somewhere safe. They go into the app's hosting settings (see SETUP.md), never into chat or email.
 
 ## While you wait: prepare the company file
 
